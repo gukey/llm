@@ -1,388 +1,320 @@
 # Architecture
 
-Deep implementation detail: read this when changing the request path, the agent loop, the tool
-registry, the extension host or the terminal presentation. `docs/extensions.md` covers the plugin
-surface; this file is where the *how* lives — request flow, loop discipline, tool and approval
-rules, the extension host, the rendering contract.
+Deep implementation detail: read this when changing the request path, the agent loop, the tool registry, the extension host or the terminal presentation. `docs/extensions.md` owns the plugin wire protocol; this file owns the *how*: the request path, loop discipline, tool and approval rules, the extension host, and the rendering contract.
 
-Model resolution is one shared chain, `providers::resolve_run_model` (`-m` > `LLM_MODEL` > the
-session's model > the stored default; a bare model name served by more than one provider errors
-listing the `provider/model` candidates instead of silently taking the first in config order), and
-every provider `/models` fetch plus the messages API build headers through
-`providers::auth_headers(kind, key)` (Anthropic: `x-api-key` + `anthropic-version`; openai-compat:
-Bearer).
+## Model resolution and discovery
 
-Request flow: `main.rs::dispatch(argv)` routes to a command module → the command resolves a model
-from config → `providers::ResolvedModel::stream()` dispatches on the config `kind` (`openai-compat`
-or `anthropic`) → `http.rs` does sync POST + SSE parsing under a codex-shaped, deliberately lean
-error taxonomy (`HttpError::class()`: Connection/RateLimited/Server retry, Auth/InvalidRequest
-fatal, ContextTooLarge sniffed from 400 bodies — OpenAI "maximum context length", Anthropic "prompt
-is too long", Google "exceed context limit" — PayloadTooLarge for a 413 (whose body is usually a
-gateway wrapper naming nothing, so the size we sent and the shrink-the-attachments remedy are
-appended to it), Stream for post-start drops, Interrupted for esc); each adapter's `run` builds its
-body and hands it to `providers::check_request_body` first, which refuses a body past
-`input.max_request_bytes` — `http::MAX_REQUEST_BYTES` (32MB, the documented provider ceiling)
-unless `agent.max_request_bytes` in config.json lowers it, since a gateway in front may refuse far
-less — while it can still name the
-attachments that filled it: compaction prunes tool results, never attachment payloads, and a resumed
-thread reloads every attachment it stored, so the remedy has to reach the user;
-retries resend with ±10%-jittered backoff (1s→30s for responses, a separate 5s→60s×6 budget for
-connection failures — bounded for an attended terminal: ≈ three minutes of automatic fighting, then
-the error surfaces), honoring a server Retry-After when sent, sleeping in 50ms interruptible slices
-with a dim `retrying in Ns` notice, extracting `x-request-id`/`cf-ray` into the error text, and
-never replaying after output was already handed out — a mid-stream drop instead keeps the partial
-answer as a real assistant message and continues from it (assistant-last is a prefill for both wire
-shapes), bounded at 5 recoveries per run before the error surfaces with the partial in history; a
-drop that arrives before any output — no text, no reasoning, no tool call — is resent unchanged
-(nothing was handed out, so nothing can duplicate), sharing the same 5-recovery budget; a
-stream that ends without a completion marker (`[DONE]`/`message_stop`) is surfaced as truncation
-rather than a clean turn (a clean FIN on a half-delivered answer must not be stored as a finished
-round), and an Anthropic `message_start` seeds the input/cached token counts that the edge merges
-with the `message_delta` output counts — every field an event omits keeps the value an earlier one
-established, so a delta repeating only `input_tokens` cannot drop the cached halves it was already
-given. A stream silent past 300s is an idle error, not a hung task.
-The body read runs on its own thread with 100ms `recv_timeout` slices checking the interrupt flag,
-so esc works during silent thinking stretches — and the whole blocking request phase (DNS, TCP, TLS,
-body upload, response headers, plus attachment GETs) runs on a worker polled the same way
-(`send_raw_interruptible`/`get_with`), because a connect black-holed by a dead network offers no
-other hook for the flag: esc used to sit ignored until OS defaults gave up (Linux SYN retransmits ≈
-2min; a TLS handshake to a black-holed host, the 1800s global ceiling). The dial itself is bounded
-too — `timeout_resolve(5s)`/`timeout_connect(10s)` on the shared agent (ureq leaves them unlimited)
-so a dead endpoint fails into the retry path in seconds, while a real stream is untouched (those
-bound dialing only, the global 1800s still covers generation) → events flow back as `http::Event`
-(`Delta` / `ReasoningDelta` / `Done { usage }`), consumed by `term/render.rs::TaskView`, the
-presentation shared by the REPL and the one-shot agent — spinner (the redraw thread is
-`term/ticker.rs`) plus the typewriter heartbeat (`DrainTicker` in the same file): settled stream
-text lands in a backlog and drains in one time-gated installment per 16ms tick — base 2 chars
-(≈125/s, readable), one more per 24 waiting, capped at 24 per tick so no frame ever dumps a chunk;
-bursts read as fast typing that decelerates into the base rate, a keeping-up stream never paces, and
-everything stays write-once (no erase, no redraw — pacing only decides when bytes are written); any
-non-interrupt keystroke sets `screen().flush_now` and the next tick prints the whole backlog at once
-(the user is watching), a single dim `thinking ... end` trace line (reasoning is never streamed
-anywhere), and the dim `secs · this task: input N · output N · cache N% read · N% write` footer.
-Every field is the task's own rounds summed — a re-sent prompt per round, so never a context size,
-and `input` counts the cached reads in, which makes the absolute number meaningless as a bill: the
-shares are what it cost, the read half billed at a tenth of the input price and the written half at
-a premium. `Usage::write_percent` rides along only on wires that report a write count (Anthropic;
-the automatic-caching openai-compat ones keep none), and `cache_label` is the one formatter behind
-both this footer and `/status`. `/status` shows the pair for the whole session — seeded from a
-resumed thread's stored turns, so it describes the conversation rather than the process — plus the
-last round's read share whenever it differs: one round reading nothing back is what a compaction or
-a prefix change looks like from the outside, and the session average lags behind it. The context
-occupancy lives there too; answers stream character-immediately and styled pi-like in a left-indent-2 block
-on a TTY through `StyleStream` (`core/render_md/`), write-once — no erase, no redraw: each line
-classifies from its first chars (heading, quote, list, fence, table, rule) and the settled prefix
-streams, while an unclosed inline marker (`**`, `` ` ``, `~~`, `[`) holds only its own span until it
-resolves or the line ends (then it flushes literally — the one physical cost of write-once styled
-output); rows hard-wrap at the terminal width (re-read at every line start, so a resize applies from
-the next row; unicode-width cells, tabs advancing to the next 8-column stop from the absolute
-column; a space within the last few cells breaks early so word middles are usually spared), open SGR
-spans re-open after each break, list/quote/fence continuation rows align under the content, `|`
-table rows pass through verbatim (live and replay alike — the simple way: column widths need the
-whole table and write-once output cannot restyle printed rows), and an unclosed inline marker holds
-at most 80 bytes before degrading to literal text so a prose bracket or stray backtick never stalls
-the stream so wrapped continuation rows keep the margin instead of soft-wrapping to column 0 (only
-the `>` prompt and `$` tool chrome sit at column 0), and the spinner never starts over a dangling
-partial row (`Renderer::has_dangling` guards it), paints its first frame only after one tick and
-retracts only a row it painted — a wait that ends at once (the round after a settled answer) must
-not blink a frame under printed text, and `turn_end` restarts it only when one is already up (the
-tool cycle's `resume_running`/`resume_wait` cover the waits): everything the answer area shows is
-append-only, which `ci_repl.py` asserts by rejecting any erase sequence after the answer's first
-byte; replay (`render_once`) runs the same engine over whole lines — h1
-color+bold+underline, h3+ keep their `### ` prefix, visible ``` fences (the border always prints as
-three backticks, and a fence may be indented — the common shape inside a list item — in which case
-its closing run must still close the block: the live stream holds a line that is only whitespace and
-backticks until it knows, or the whole rest of the answer would render as code), `│ ` quotes,
-four-space list nesting, `[x]` task markers, setext headings, `min(80, width)` rules — and for
-well-formed (single-blank-separated) markdown the streamed answer and the replay are byte-identical;
-pipes stay raw and unstyled. The agent loop feeds TaskView `AgentUpdate`s and keeps its tool `$`
-chrome and approvals locally. Every outbound request carries a real `user-agent` (`llm/<version>`,
-never ureq's library default — `http::identity_headers()`, merged in `send_raw`/`get_with`); the
-provider adapters add the vendor half on top (`providers::gateway_headers(url)`, also on the
-catalog's /models fetch): for `opencode.ai` hosts the `x-opencode-session` conversation id OpenCode
-Go/Zen demands with a 400 `MissingSessionID` when it is absent — one ulid per process, pinnable
-across processes with `LLM_SESSION_ID`.
+Model resolution is one shared chain, `providers::resolve_run_model`:
 
-- The agent is the whole CLI: `main.rs::dispatch` routes only `--version`/`--help`; **everything
-  else is `commands/agent.rs::run(argv)`** — bare `llm` on a terminal is the interactive REPL, text
-  and piped stdin are one-shot tasks (pi's shape; there is no typo guard, an unknown word is a
-  task). Remaining subcommand modules are `pub fn run(argv: &[String]) -> i32` parsing their own
-  flags via `args.rs` specs; only two are left: the package commands (`commands/pkg.rs`: `install
-  git:github.com/user/repo[@ref]` clones into `~/.llm/pkg/<name>`, `-l` project-local into
-  `.llm/pkg/` (`-g` the explicit default), re-running refreshes unless pinned, `remove`/`list`;
-  `pkg::carried` classifies a clone by layout — `skills/`, `extensions/`, `commands/` and a root
-  `SKILL.md` (a whole-repo skill, mounted by `skills::load_package`, which the bare `skills/` walk
-  would miss), reported by `install`/`list`; everything a clone carries mounts, with no menu to
-  narrow it: the scope flag is the only question, `-l` project-local, the user dir otherwise; in
-  the skills walk user pkg
-  loads before project pkg, so project wins) and `export` (`commands/export.rs`: `llm export [PATH]`
-  writes the working directory's newest thread — else the newest anywhere, i.e. what `-c` would
-  continue — as markdown through `core/export.rs`; the REPL's `/export [PATH]` shares
-  `export_thread` for the live session id, defaulting to `llm-<id>.md`).
-- `providers/message.rs` holds the unified conversation model — `Msg` (User messages carry
-  `attachments: Vec<Attachment>`; `Msg::user_with` builds them), `ToolDef`, `ToolCall` — so the
-  agent depends on providers, never the reverse. A tool result carries an `error: Option<ToolError>`
-  (`Failed`/`Denied`/`UnknownTool`/`Interrupted`) rather than a bare bool — the wire shapes only
-  send the current `is_error`, but a stored thread keeps the class, and the old `is_error` boolean
-  still reads as `Failed`. An assistant message keeps `reasoning: Option<String>` beside the opaque
-  `reasoning_meta` the provider needs replayed with it (Anthropic's thinking `signature`): the trace
-  without its signature is a 400 on the next turn, so both persist even when the visible text is
-  empty. Both provider adapters serialize attachments per mime (`attachment_block`): image blocks,
-  OpenAI `file`/`input_audio` plus a text part for `text/*`, Anthropic `document` (base64 PDF or
-  plaintext `text/plain`/`text/csv`); unsupported mimes error client-side before any request leaves,
-  naming the accepted set (`build_body` returns `Result` for exactly that); a record stored without
-  its bytes — a resumed attachment whose source is gone — rides as a text note naming it, never an
-  empty data URI. The OpenAI wire cannot carry images inside `tool` messages, so an image from a tool
-  result rides a `user` message flushed at the end of the run of tool results it belongs to — never
-  at the tail of the conversation, where every later round would re-meet it as fresh input and
-  re-acknowledge it (the "图收到" loop this fixed).
-- `core/attachments.rs` is the shared loader: `load_args()` runs the `-a` entry-flag loop for
-  prompt and agent; `Loaded` keeps path/url/mime/bytes provenance so one load feeds both the wire
-  (`request()`) and the log store (`stored()`); magic-byte `sniff_mime` covers stdin and clipboard
-  bytes; `wants_stdin()` lets `-a -` claim stdin away from the prompt text.
-- The agent (`src/agent/`, the whole binary): sync loop over the same `Event` stream — `tools/` (eight
-  handwritten tools, one file per tool behind the shared `mod.rs`: `update_plan` (the codex-shaped
-  checklist — a `{step, status}` list with at most one `in_progress`; it touches nothing, so it is
-  Read-tier and never prompts, and the plan lives in the model's own tool call so no harness-side
-  state is needed), read (`path`/`offset`/`limit`; bare text with a pi-shaped continuation note,
-  images become vision attachments), write, edit with exact-match spans (both landing through a
-  same-dir temp-file + rename so a crash mid-write cannot truncate the target, the existing mode
-  carried over; pi's exact, unique-match rule), bash streaming live through
-  `platform::run_shell_stream` in a new session/process group (a timed-out kill keeps the partial
-  output it already printed — the deadline and the output are independent facts — and reports
-  `Command timed out after Ns (process killed)`; no default timeout, matching pi; the merged result
-  and every live `ToolLog` line are stripped of ANSI escape sequences on the way through —
-  `core::text::strip_ansi`, the ansi-regex shape pi's bash executor strips with: escape bytes are
-  tokens about terminal state, not the command's answer, and the wrap paths count them as zero
-  cells), grep and glob
-  both delegate to ripgrep (`rg --fixed-strings` when `literal: true`, `.gitignore` respected,
-  hidden files included), ls, webfetch (the one way off the machine); bash previews show as `run`
-  via `display_verb`), `approval.rs` (read/write/exec tiers used for the parallel read batch and the
-  hardcoded-refusal scoping — there is no ask mode: a call runs unless the hardcoded list refuses it,
-  a `[agent] tools` policy denies/prompts it, or the blacklist asks; symlink-aware `escapes_cwd`, fed
-  per call by the tool's own `Tool::escapes_cwd` (the shared `path` argument by default, a
-  `$VAR`-expanded scan of the command line for `bash`), an extension's `tool_call` reply may deny,
-  rewrite args, or `decision: "allow"` to skip the ask (a blacklist ask still prompts — the ask-list
-  is extension-proof); the hardcoded `FORBIDDEN_COMMANDS` (`approval.rs`: `sudo`/`su`/`doas`,
-  `mkfs*`/`mkswap`, `dd`/`shred`/`wipefs`, `fdisk`/`parted`, `shutdown`/`reboot`/`poweroff`/`halt`/
-  `init`) plus `forbidden_command`'s shape checks (fork bomb, redirects into real device nodes —
-  `/dev/null` and other sinks are exempt, `2>/dev/null` is stream hygiene — and `rm` whose target
-  word is `/`, `/*`, `~` or `$HOME`, matched on the whole word so `rm -rf /tmp/build` stays ordinary
-  cleanup) are outright `Deny`, none of which any file, flag or `!` line can switch off — every
-  check reads command positions, so a wrapper (`nohup`/`xargs`/`env`/`timeout`, assignments
-  skipped), or a `shell -c` payload in front cannot hide the word; then the
-  user-editable ask-list (`blacklist.rs`: `~/.llm/blacklist` plus the nearest `.llm/blacklist`,
-  project lines winning by last match; word patterns hit a command position anywhere in the line,
-  segment patterns match the whole segment, globs work, `!` re-allows), seeded with `rm` and
-  `git push --force*`: a hit is an `Ask` — immune to allow
-  policies — with the matched pattern highlighted in the prompt, and `a` spares the pattern for the
-  session (`blacklist_session_allows`, never persisted), `session.rs` (the Session: one
-  model + tools + accumulated history, thinking level, steer queue shared with the KeyWatcher, turn
-  persistence (failed and interrupted rounds too, so a late stream drop cannot erase the transcript
-  from /resume), the wire messages the thread file stores verbatim; `rebuild_tools` is the single
-  registry-build path — built-ins + extension tools — shared by the CLI entry, `switch_model` and
-  `/reload`), `ext/` (the extension host — `mod.rs` plus `manifest.rs` for script manifests,
-  `proto.rs` for the stdio loops and `roots.rs` for discovery; pi's extensions done out-of-process:
-  user executables in `~/.llm/extensions/` plus the nearest `.llm/extensions/`, project winning by
-  name (a package's `extensions/` dir mounts as it stands), in two forms — **manifest script tools** (a `# ---
-  llm-tool: name` comment header on any script in any language; the host spawns per call, single
-  argument rides as `argv[1]`, `run_with_progress` owns timeout/stdin/stdout/exit-code; no exec bit
-  needed so Windows works too) and **resident extensions** (spawned once, speaking newline-delimited
-  JSON — the `initialize` handshake (carries `"v": 1`) advertises tools/commands/events, `call_tool`
-  runs a mounted tool, `run_command` answers a slash command, `event` fires
-  `agent_start/input/turn_start/turn_end/tool_call/tool_result/agent_end` (5s deadline; a
-  `tool_call` reply denies or rewrites args and gates before the approval matrix, a `tool_result`
-  reply's `{"content": ..}` replaces the model-visible result — the event carries the full content,
-  so subscribing is the opt-in; `Extensions::subscribes` skips building that payload when nobody
-  listens, the loop re-caps the replacement through `tools::truncate_marked` (2000 lines/50 KB),
-  last rewrite wins and every failure mode is fail-open, leaving the tool's own result; failures
-  land in the extension's diagnostics tail, never aborting a run); writer/reader threads with an
-  id-correlated pending map, parallel connect (started on a background thread at CLI startup so
-  handshakes overlap the thread store, attachments and system-prompt reads; the CLI joins before
-  building the tool registry) that degrades per extension, `/reload` respawns, `extensions.disabled`
-  + `extensions.tool_timeout` in config, with a resident extension allowed to ask for a longer
-  `tool_timeout` in its `initialize` reply (clamped to an hour — a tool that runs a build or another
-  agent needs it) and ctrl+c sending the busy extension an `interrupt` frame naming the abandoned
-  call so it can stop its own children; an extension's stderr is streamed into the running call's
-  tool log as live progress (dim, never part of the result, so a long tool can report without
-  polluting what the model reads); extension tools are Exec-tier; the wire protocol is fully
-  documented in `docs/extensions.md` with runnable examples in `examples/extensions/` —
-  `repeat_guard.py` gates `tool_call`, `fold_repeats.py` rewrites `tool_result`, `subagent.py`
-  mounts a `subagent` tool that runs a child `llm --json` with its own tools and system prompt from
-  `~/.llm/agents/*.md` / `.llm/agents/*.md` (defined and discovered entirely inside the extension;
-  `examples/agents/` ships four)), `repl.rs` (slash commands `/help /model /thinking /login /logout
-  /resume /tree /export /clear /skill:<name> /status /reload /exit` — /memory /init /settings
-  /tools /skills /compact were removed: config is hand-edited, compaction is automatic
-  (token-threshold in the loop), and extension state shows in /status + /reload; `run_skill` submits
-  a `<skill name dir>` task — the
-  dir is what lets a slash-run skill read its own `references/`), `!cmd` shell passthrough with
-  bash-style tab completion — command positions (first word, or right after `|`/`&`/`;`) complete
-  executable names from `$PATH`, later words complete filesystem paths as typed, dirs getting a
-  trailing `/`, hidden entries only after a dot prefix — unknown `/name` first asks the extension
-  host (`Extensions::command_owner` → `run_command`, reply printed dim), then the commands dir, then
-  plain task text; extension commands join the `/`-completions, a near miss of a known command only
-  prints a did-you-mean and sends nothing; slash and `!` input echoes bold in the line editor;
-  `/resume` loads a picked past conversation into the live session (rebuild_thread), `/tree` rewinds
-  to a picked turn (seed and thread file truncate just before it —
-  `threads::Store::truncate_thread`), `/reload` re-discovers skills + extension tools + settings
-  (plugin files are otherwise read at startup only; restart or `/reload` picks up a mid-session
-  change — no fingerprint probe runs per task anymore); the resume replay clips every row to the
-  terminal width (`history_rows`, one line per entry, `truncate_cells` charging the ellipsis and CJK
-  its two cells) so a long tool payload cannot bury the next row, and the message cap counts
-  messages, not rows; the startup banner is the bold identity line plus dim label rows — work ·
-  context, session, and the live plugin surface: `plugins` lists resident extensions and manifest
-  script tools by name (`Extensions::plugin_names`, a resident one that never connected reads
-  `(failed)`), `skills` the discovered skills; either row disappears when its list is empty, six
-  names is the cap (`+N more`), and the ctrl+o page reprints the same rows; `--fork` branches the
-  loaded session onto a new thread id sharing its turns so far via `threads::Store::fork_thread`),
-  `compact.rs` (cut at a turn boundary keeping a 20k-token recent window, pi's default; the stored
-  summary is the summarizer's own text — re-compaction updates it incrementally through
-  `<previous-summary>` tags — a `session::budget_images` pass runs every round before the request
-  is built and drops the pixels of images outside the newest two user turns (tool results included:
-  a screenshot can enter as a `read` result), keeping provenance; `trim_old_attachments` then
-  rewrites attachments older than the last two attachment-bearing messages into a name+mime note
-  whenever the rewrite gate is open — every round with compaction off, past the gate otherwise; a
-  compaction that cannot run — summarizer error, empty summary, no cut point — is reported as a
-  `compact_stalled` notice naming why, once per run, because a window quietly left over its limit is
-  the one failure compaction exists to prevent; the check runs *before* each model request, not
-  after a completed turn, so a ctrl-c that kills the round cannot skip it (a resumed thread is
-  compacted on its first request); the trigger is `window - 16384` — the model's real window minus
-  pi's reserve — when the per-model option `context_window` records one, else
-  `agent.compact_at_tokens` (64k by default) for an unknown window; it never changes across the run;
-  a prompt the provider refuses still forces one compaction and retry, bounded, and a known window
-  also catches the silent overflows a gateway hides behind a 200 — usage above the window, or a
-  length stop that produced nothing after consuming ≥99% of it — with the same
-  forced-compact-and-retry; a round the provider reported no usage for is priced from the text
-  instead, so a gateway that omits the counts cannot switch the gate off; ctrl-c keeps the round's
-  own messages — the pending prompt and any partial answer already streamed — so /resume starts from
-  what was actually said, not a gap).
-  Read-only calls from one assistant message (every tool at `Tier::Read`) run concurrently on scope
-  threads after a serial gating pass — approvals, extension `tool_call` hooks and the ToolStart
-  chrome stay ordered, and results, tool logs and history are replayed in call order — while
-  mutating and exec calls stay strictly serial; `prepare_call`/`finish_call` in `mod.rs` are shared
-  by both paths so they gate and finish identically, and the provider adapters ask for
-  `parallel_tool_calls` so the model may batch independent reads into that one message, and a
-  tool-result pruner at compaction pressure
-(`prune_tool_results`: once `should_compact` fires, results over 8192 chars become head 4096 + a
-middle marker + tail 1024 before the summarizer runs, and the pass reports `freed_tokens` — the loop
-subtracts them from the usage-derived estimate, because re-estimating over the same usage marker
-reports the identical number and would let the summarizer run anyway; a resumed thread that no
-longer fits is projected down the same way before its first request, silently
-(`Session::prune_seed_to_fit`), so the notice cannot repeat turn after turn); the cut middle is
-dropped, pi's lossy shape, char-indexed cuts keep CJK on codepoint boundaries, `skills.rs`
-(SKILL.md discovery with pi's spec validation — description required, name rules warned — and
-`skills_block()` rendering pi's `<available_skills>` block verbatim, uncapped; the full file is
-one `read` away), `settings.rs`, `system_prompt.rs`
-(pi's shape: persona, an available-tools list, guidelines, AGENTS.override.md/AGENTS.md/CLAUDE.md
-project-instruction discovery, skills, and a self-extension block naming the extensions/skills dirs
-and the manifest-header form; a continuation from a stored prompt keeps it verbatim and refreshes
-only the trailing cwd line). The system prompt stays byte-identical across
-every round: providers cache by request prefix (DeepSeek context caching, Anthropic prompt caching),
-so any per-turn mutation re-bills the whole history at cache-miss price. Both adapters engage the
-cache deliberately: the anthropic one sends explicit `cache_control` breakpoints (on the system text
-block, caching tools+system together, falling back to the last tool when there is no system; on the
-last message the previous request carried — the stable anchor `PromptInput::cache_anchor` names,
-resolved at assembly so a trailing tool-result run lands inside the marked block — plus on the
-current conversation tip; colliding onto one block when a tool round adds no user turn, and skipping
-the never-resent one-shot prompt) because Messages API caching is opt-in and a marker on the moving
-tip alone would rewrite the whole history at write price every round and read none of it back. The
-anchor is carried across task boundaries too: `Session::cache_anchor` names the seed a resumed
-thread or the next REPL task hands over (`AgentOptions::cache_anchor`, dropped when the loop's own
-projection shortened that seed), so a task's *first* request opens a breakpoint window on the prefix
-the previous request already wrote instead of carrying the tip alone. `agent.cache_ttl` picks the
-entry's lifetime (the API's five-minute default, or the hour interactive work wants — an approval
-prompt or a long test run outlives the short one, and the next round then re-writes the prompt);
-the default emits no field, so a config that names it changes nothing on the wire. Anthropic's
-`message_start` seeds the input/cached token counts, and it folds `cache_read`+`cache_creation` into
-`Usage.input` to match openai-compat's whole-prompt
-`prompt_tokens`; the openai-compat side is automatic server-side, with a `prompt_cache_key` (the
-session's `cache_key`) pinning one conversation to one replica — automatic caching is per-replica,
-so a round-robin hop serves the next round cold — and its hit count parsed from all three usage
-shapes (`providers::cache_hit_tokens`: DeepSeek, OpenAI, OpenRouter). Anything that rewrites history
-mid-conversation invalidates the cached prefix from the change point, so the two pruning passes are
-gated on `compact::rewrite_prefix` (half the trigger, well below the compaction gate) instead of
-running every round, and the typewriter's settle wait is bounded by `SETTLE_GRACE` because it runs
-on the agent thread — a long answer tail must not hold the next tool round hostage.
-`commands/agent.rs` is CLI glue only. While a task runs, KeyWatcher buffers typed lines into the
-steering queue and the loop drains them at the next tool boundary; leftovers become new tasks. When
-the answer owns the current row (`term::screen`'s dangling flag), the watcher defers its `queued:`
-notice to the render thread, which prints it at the next settle point (`TaskView::flush_notices`) —
-erasing the row in place tore the streamed text apart and dropped the continuation at column 0.
-- Plugins ride one plumbing: extension tools run free like `bash` — there is no ask mode — and a
-  per-tool policy or the blacklist still gates them; commands-dir
-  prompts (`core/commands_md.rs`: `~/.llm/commands/*.md` plus the nearest `.llm/commands/`, project
-  wins) have no CLI dispatch — the REPL's unknown `/name` falls back to them, expanding `$input`
-  through `core/templates.rs` (the internal substitution engine).
-- `llm -r` (`commands/threads.rs`, the browser): one filterable list of recent threads through the
-  shared picker — the list is scoped to the current directory (pi-shaped:
-  `threads::Store::recent_threads(limit, Some(cwd))` filters on the last turn's `cwd`, oldest
-  spelling variants included via `Path` comparison), falling back to every directory when this one
-  has no history, each row then tagging its directory; selecting shows the transcript, then one
-  Y-key question continues that conversation in the agent session via `run`. `/resume` in the REPL
-  shares `threads::pick_thread`. Rows quote the newest prompt in the scanned tail (else the newest
-  answer's first line) and a turn count that is a marked lower bound (`N+`) when the thread outran
-  the tail window. `--session`/`--cid` accept unambiguous id prefixes via
-  `threads::Store::resolve_thread(prefix, Some(cwd))` — a prefix matching several threads resolves
-  to the local one — and `-c` takes `latest_thread(Some(cwd))` before the global newest. The `llm
-  logs` CLI (list/full/on/off/status) is gone.
-- The provider/model lifecycle is REPL-internal (`commands/models.rs` and `commands/login.rs` are
-  library-only now, no CLI): `/model` runs the provider→model→thinking cascade
-  (`cascade_model_picker`), switches the live session via `Session::switch_model`
-  (`providers::resolve_model_by_id`) and saves the choice as the shared default; `/thinking` adjusts
-  the depth alone; `/login` runs the wizard (catalog + Cloudflare/Azure URL templates + custom;
-  hidden-input key capture, an omitted key falls back to the catalog entry's env var as a `${VAR}`
-  reference), `/logout` the removal picker (clearing the default when it pointed at the removed
-  provider). Pickers build from `providers/catalog.rs` (pi's provider registry, 38 entries incl.
-  opencode-go in both wire kinds and four local runtimes: ollama, lm-studio, llama.cpp, vllm;
-  OAuth-only and cloud-signature providers deliberately absent). `Session.model` is an `Option`:
-  a bare interactive `llm` with no stored default opens the REPL anyway (the banner and `/status`
-  show `(no model — /login or /model)`, a task fails loudly until one is picked) so a fresh install
-  can reach `/login`; a resumed session still starts on the thread's model, else the stored default.
-- `src/read/` is the text-file reading module behind the agent's read tool: streaming line windows
-  (`window()`: BufReader, offsets skip without keeping, the agent tool clamps to a 2000-line window
-  under the shared 50KB cap — pi's values, so one read covers a typical source file), per-line
-  2000-char cap, one lookahead line decides `Exact` vs `AtLeast` totals), the `BINARY_EXTS` gate +
-  NUL sniff, and `binary_hint` mapping binary formats to local tooling (pdf→pdftotext,
-  bam/cram→samtools, parquet/hdf5→duckdb, office→libreoffice). Memory stays bounded by the window;
-  nothing but text is ever parsed.
-- `src/core/threads.rs` is the conversation store: one JSONL file per thread under
-  `user_dir/threads/<ulid>.jsonl`, one `StoredTurn` object per line — one line per agent **round**,
-  appended at the round boundary (`AgentUpdate::RoundEnd`), so a crash loses only the round in
-  flight and a compaction can never retract work the transcript already wrote (a `v` format stamp first —
-  `THREAD_FORMAT_VERSION`, absent on pre-versioning lines — then id, ts, mode, model, cwd, system,
-  prompt, response, reasoning, usage, options, and the round's wire `messages` as the same
-  `providers::Msg` values the request carries). `usage` is `[input, output, cached, cached_write]`
-  (`threads::TurnUsage`, the fields the wire reported, cache split and all); the `[input, output]`
-  pair older lines hold still reads, and any other length is refused rather than filled with zeros.
-  `rebuild_turns` returns that usage summed along with the replay, so a resumed session starts its
-  `/status` totals from what the transcript already spent. `append_turn` appends a line (a None thread id
-  starts a fresh thread), `read_thread` returns turns oldest-first under two dsh-borrowed
-  disciplines — a corrupt line mid-file fails loudly (refusing a damaged thread beats silently
-  resuming without a turn) while a torn final line (a crash mid-append) is the one bounded repair:
-  dropped with a warning — and a turn stamped with a future format is refused with the upgrade path
-  named; `latest_thread`/`resolve_thread`/`fork_thread`/`recent_threads` serve the resume and list
-  surfaces (the list falls back to the last parseable line, so a torn tail never hides a thread).
-  Resume is codex-shaped: a thread id reopens its file — no SQL, no FTS, no b2 content addressing.
-- `term/lineedit.rs`: raw-mode line editor with completion (VMIN=0/VTIME=1 polled reads where
-  `read()==0` means timeout, never EOF — EOF is the 0x04 byte), the KeyWatcher steering buffer, and
-  the one picker `pick(title, items, echo)` used by every list in the tool — arrow-move +
-  type-to-filter in the fzf shape (UTF-8 accumulates across bytes so CJK filters work,
-  space-separated terms AND-match case-insensitively, enter returns the original index);
-  The buffer is multiline (codex-shaped): `\r` submits while ctrl+j (`\n`), alt+enter,
-  shift/ctrl+enter, a lone `\` before enter (a doubled `\\` submits literally) and bracketed paste
-  insert real newlines — the platform clears ICRNL so `\r`/`\n` stay distinct, and the kitty
-  keyboard protocol's disambiguate flag (`ESC[>1u`) is pushed only for the read's duration so
-  modified enter arrives as CSI-u keys; kitty terminals that re-encode plain ctrl+letter as CSI-u
-  (ctrl+c = `CSI 99;5u`) are folded back to the C0 byte so every ctrl binding keeps working, and a
-  lone or CSI-27u ESC interrupts like ctrl-c (one press clears the line, two exit; the watcher and
-  approval prompts keep plain-ESC semantics); ↑/↓ recall history only while browsing, from an empty
-  buffer, or parked at the very start of the top line — the working draft is saved on first recall
-  and restored on the way back past the newest entry — and otherwise walk logical lines with a
-  sticky preferred column; readline keys round it out (ctrl-a/e cross lines at boundaries,
-  ctrl-k/u/w + alt-d feed a single-entry kill buffer that survives submit, ctrl-y yanks, alt-b/f and
-  ctrl-arrows move by word); ctrl+g round-trips the draft through `$VISUAL`/`$EDITOR` (guards
-  dropped, cooked mode, then re-acquired); pastes over 10 lines or 1000 chars become an atomic
-  `[paste #N +L lines]` token whose payload expands at submit; history persists to `history.jsonl`
-  (below).
-- Model ids are namespaced `provider/model`; the `aliases` object in config.json maps friendly names
-  on top (a legacy standalone aliases.json folds in once and is ignored).
+1. `-m`
+2. `YAK_MODEL`
+3. the session's model
+4. the per-path pin (`~/.yak/extensions/model_pin/pins.json`, longest matching prefix of cwd; written only by extensions such as `model_pin`, which records the model every task runs on — `/model` saves the global default and switches the live session without writing directory pins)
+5. the project pin (`<project>/.yak/config.json` `models.default`)
+6. the stored default
+
+A bare model name served by more than one provider errors listing the `provider/model` candidates instead of silently taking the first in config order. Model ids are namespaced `provider/model`; the `aliases` object in config.json maps friendly names on top (a legacy standalone aliases.json folds in once and is ignored).
+
+Every provider `/models` fetch and the messages API build headers through `providers::auth_headers(kind, key)`: Anthropic sends `x-api-key` + `anthropic-version`, openai-compat/Responses Bearer, Gemini `x-goog-api-key`.
+
+Model discovery runs when the user selects a provider in `/model`, not during every startup. Ordinary providers use their native catalog endpoint; Codex uses the subscription backend's `/codex/models?client_version=0.166.0` contract with a refreshed OAuth bearer and account-id header, selecting visible catalog entries in server-priority order. Discovered lists are not persisted into provider configuration; qualified `provider/model` identifiers resolve independently of a configured list. Discovery failure leaves the current model unchanged and is reported without silently substituting old configured names. The directory-pin table uses absolute path keys (`{"/abs/dir": "provider/model"}`); an unresolvable pin is dropped with a warning. The legacy root `model-pins.json` remains readable with a migration warning until the model_pin extension and its data are moved together.
+
+## Request path
+
+`main.rs::dispatch(argv)` routes to a command module → the command resolves a model from config → `providers::ResolvedModel::stream()` dispatches on the config `kind` (`openai-compat`, `anthropic`, `responses`, `gemini`, or `codex`) → `core/http.rs` runs the sync POST and SSE parsing.
+
+### Error taxonomy
+
+`HttpError::class()` is deliberately lean:
+
+- `Connection`, `RateLimited`, `Server` — retryable.
+- `Auth`, `InvalidRequest` — fatal.
+- `ContextTooLarge` — sniffed from 400 bodies (OpenAI "maximum context length", Anthropic "prompt is too long", Google "exceed context limit").
+- `PayloadTooLarge` — a 413, whose body is usually a gateway wrapper naming nothing, so the size we sent and the shrink-the-attachments remedy are appended to it.
+- `Stream` — a drop after the stream started.
+- `Interrupted` — esc.
+
+### Body size and retries
+
+Each adapter's `run` builds its body and hands it to `providers::check_request_body` first, which refuses a body past `input.max_request_bytes` (`http::MAX_REQUEST_BYTES`, 32 MB — the documented provider ceiling — unless `agent.max_request_bytes` in config.json lowers it, since a gateway in front may refuse far less) while it can still name the attachments that filled it. The remedy has to reach the user: tool-result compaction cannot reduce the bytes of a recent oversized attachment. Resume rehydrates only the recent image window described under [attachment replay](#attachment-replay).
+
+Retries resend with ±10%-jittered backoff — 1s→30s for response errors, a separate 5s→60s×6 budget for connection failures (bounded for an attended terminal: ≈ three minutes of automatic fighting, then the error surfaces) — honoring a server `Retry-After` when sent, sleeping in 50 ms interruptible slices with a dim `retrying in Ns` notice, and extracting `x-request-id`/`cf-ray` into the error text. An SSE body failure is never replayed at the HTTP layer: all SSE recovery belongs to the agent's single budget (see "Stream failure policy"), so nested retry loops cannot multiply five-minute idle waits.
+
+### Interrupts, timeouts and the read worker
+
+- The body read runs on its own thread with 100 ms `recv_timeout` slices checking the interrupt flag, so esc works during silent thinking stretches. The whole blocking request phase (DNS, TCP, TLS, body upload, response headers, plus attachment GETs) runs on a worker polled the same way (`send_raw_interruptible`/`get_with`), because a connect black-holed by a dead network offers no other hook for the flag — Linux SYN retransmits take ≈ 2 minutes and a TLS handshake to a black-holed host would sit out the 1800 s global ceiling.
+- The dial itself is bounded too: `timeout_resolve(5s)`/`timeout_connect(10s)` on the shared agent (ureq leaves them unlimited), so a dead endpoint fails into the retry path in seconds. A real stream is untouched — those bound dialing only; the global 1800 s still covers generation.
+- A stream silent past 300 s is an idle error, not a hung task. Activity is measured on body bytes before line buffering, so a partially received SSE line still resets the idle timer.
+- The read worker waits for the consumer after each line, so completing or rejecting a frame releases the body before another blocking read. An explicit SSE completion marker ends the read immediately without waiting for HTTP EOF, and SSE errors or provider-decoder errors surface immediately too.
+
+### Headers
+
+Every outbound request carries a real `user-agent` (`yak/<version>`, never ureq's library default — `http::identity_headers()`, merged in `send_raw`/`get_with`). The provider adapters add the vendor half on top (`providers::gateway_headers(url)`, also on the catalog's `/models` fetch): for `opencode.ai` hosts the `x-opencode-session` conversation id OpenCode Go/Zen demands with a 400 `MissingSessionID` when absent — one ULID per process, pinnable across processes with `YAK_SESSION_ID`.
+
+## Stream failure policy
+
+- The loop is bounded at 500 rounds per run (`MAX_ROUNDS`): a model stuck repeating itself cannot burn tokens forever, and the run ends as a failure naming the limit while every completed round stays saved.
+- A stream that ends without a completion marker (`[DONE]`/`message_stop`) is surfaced as truncation rather than a clean turn: a clean FIN on a half-delivered answer must not be stored as a finished round.
+- Agent-level recovery resends a truncated or failed stream only before any text, thinking, reasoning metadata or tool-call output has been received, bounded at five stream recoveries per run. After any output, the partial assistant and interrupted tool results are preserved and the failure is surfaced; no synthetic user continuation message is added. Local configuration, authentication and provider errors are never retried.
+- An interruption retains received reasoning and native metadata along with the text (Anthropic omits unsigned thinking-only entries from the outgoing request, since they have no replayable content, while the transcript retains them).
+- Output-limit stops persist the round and fail truncated tool calls instead of executing them. With no tool calls, the run surfaces the truncation and stops, retaining partial text and thinking; it neither retries the same request nor invents a user continuation message. A failed truncated tool batch can be re-issued by the next model round, as in the reference agent loop.
+- An Anthropic `message_start` seeds the input/cached token counts that the stream edge merges with the `message_delta` output counts: every field an event omits keeps the value an earlier one established, so a delta repeating only `input_tokens` cannot drop the cached halves it was already given.
+
+## Provider adapters
+
+### The unified conversation model
+
+`providers/message.rs` holds `Msg` (`providers::Msg`; user messages carry `attachments: Vec<Attachment>`; `Msg::user_with` builds them), `ToolDef` and `ToolCall`, so the agent depends on providers, never the reverse.
+
+- A tool result carries an `error: Option<ToolError>` (`Failed`/`Denied`/`UnknownTool`/`Interrupted`) rather than a bare bool: the wire shapes only send the current `is_error`, but a stored thread keeps the class, and the old `is_error` boolean still reads as `Failed`.
+- An assistant message keeps `reasoning: Option<String>` beside the opaque `reasoning_meta` the provider needs replayed with it (Anthropic's thinking `signature`): the trace without its signature is a 400 on the next turn, so both persist even when the visible text is empty.
+- A final assistant carrying `reasoning` or `reasoning_meta` is retained whole in the stored round messages, even when it has no tool calls; its text still serves as the round response for previews. Resume and HTML export detect that stored answer and do not append or render it twice. This preserves plain reasoning (including thinking-only partial responses), Gemini's final signatures and other providers' opaque final reasoning state without changing the thread format; older response-only entries also recover their `reasoning` field when rebuilding the assistant.
+- Cumulative provider usage is captured before completion too: a failed or recovered attempt retains reported counts in its round record and contributes them once to session totals; missing usage stays unknown.
+
+### Attachments on the wire
+
+Both adapters serialize attachments per mime (`attachment_block`): image blocks; OpenAI `file`/`input_audio` plus a text part for `text/*`; Anthropic `document` (base64 PDF or plaintext `text/plain`/`text/csv`). Unsupported mimes error client-side before any request leaves, naming the accepted set (`build_body` returns `Result` for exactly that). A record stored without its bytes (a resumed attachment whose source is gone) rides as a text note naming it, never an empty data URI.
+
+The OpenAI wire cannot carry images inside `tool` messages, so an image from a tool result rides a `user` message flushed at the end of the run of tool results it belongs to — never at the tail of the conversation, where every later round would re-meet it as fresh input and re-acknowledge it (the "图收到" loop this fixed).
+
+`core/attachments.rs` is the shared loader: `load_args()` runs the `-a` entry-flag loop for prompt and agent; `Loaded` keeps path/url/mime/bytes provenance so one load feeds both the wire (`request()`) and the log store (`stored()`); magic-byte `sniff_mime` covers stdin and clipboard bytes; `wants_stdin()` lets `-a -` claim stdin away from the prompt text.
+
+### Request defaults
+
+- OpenAI-compatible requests omit output-token limits unless explicitly configured: each service selects its own default, including the budget shared by thinking and answer text. Responses/Codex and native Gemini likewise leave their optional output limits unset. Anthropic Messages requires `max_tokens`; its adapter retains the original 8192-token compatibility default (not a discovered model limit), raised when an explicitly selected thinking budget requires it.
+- Per-model and `-o` wire options are applied last, overriding the generated request defaults, including Anthropic `thinking` and `max_tokens`; an incompatible explicit combination is left for the provider to reject.
+- No thinking enable/disable switch, effort or verbosity is sent unless selected by the user, including on Codex. Tool parallelism and tool choice likewise use provider defaults unless explicitly configured.
+
+### Reasoning replay
+
+The openai-compat body replays the assistant trace as `reasoning_content` only where the host demands it back (`providers::replay_reasoning`): opencode.ai gateways, and DeepSeek's V4 thinking models — the retired `deepseek-chat`/`deepseek-reasoner` ids reject the field; every other host defaults to dropping it. A thinking round that ends in tool results is refused with a 400 ("The `reasoning_content` in the thinking mode must be passed back to the API") unless the assistant message before them carries it, so the field is always emitted there, `""` standing in for a round that streamed none. `-o replay_reasoning=` (or the per-model options table) overrides either default, and the knob is client-side only (never forwarded in the body, like `context_window`). `compact::msg_tokens` prices a replayed trace like any other content.
+
+Official GLM (`api.z.ai` and `open.bigmodel.cn`, `glm-*` models) and Kimi/Moonshot endpoints replay assistant `reasoning_content` verbatim with tool results, as required for interleaved thinking; the `replay_reasoning` model option overrides this default.
+
+### Tool schema normalization
+
+Outgoing tool schemas pass through `providers/schema.rs` after per-model wire options are applied. On Moonshot/Kimi API hosts, an untyped `enum` or `const` gets its unambiguous scalar type (numeric mixtures widen to number; nullable enums retain null); mixed nonnumeric types, null-only enums and explicit types stay unchanged. On the DeepSeek API host, schema regex `\0` escapes become `\u0000`; literal backslashes and octal sequences stay unchanged. Only schema-bearing keywords are traversed, never examples/default values, and only the outgoing body changes: mounted tool definitions retain their original schema. Other hosts are untouched.
+
+### Responses and Codex
+
+The shared Responses decoder (`providers/responses.rs`, reused by Codex) tracks items by output index, consumes deltas once, and uses final snapshots to fill missing content without repeating text, reasoning or arguments. Completed function calls select tool use so the loop executes them and requests the next round; unfinished or invalid calls fail before execution. Only `max_output_tokens` selects the length retry; other incomplete reasons surface as errors. A completed response with neither answer text nor tool calls fails loudly.
+
+The shared SSE reader recognizes `[DONE]` (OpenAI-compatible), `message_stop` (Anthropic), and `response.done` / `response.completed` / `response.incomplete` (Codex Responses) as terminal markers. Responses `response.failed` and JSON `error` events surface the provider error; EOF without a terminal marker remains a truncation error.
+
+SSE frames are decoded at blank-line event boundaries: multiple `data:` fields join with newlines, comments keep the transport alive, and a final frame without a blank separator is processed at EOF. Invalid JSON and top-level JSON `error` values fail the request, including unnamed error events followed by `[DONE]`; later frames cannot erase an earlier error.
+
+Codex uses SSE on the wire even with `--no-stream`, which buffers presentation. Function tools send `strict: null` so optional parameters stay optional. Reasoning items retain their ids, summaries and encrypted payloads (including hidden reasoning with no visible summary), and function item ids replay separately from call ids. Session cache affinity aligns `prompt_cache_key`, `session-id` and `x-client-request-id`; automatic `prompt_cache_key` injection is scoped to OpenAI API endpoints, the ChatGPT Codex endpoint and xAI Responses — other gateways omit it unless explicitly configured, and OpenCode retains its required `x-opencode-session` header. Both fresh and replayed image messages use Responses content types (`input_text` / `input_image`).
+
+A `mid_convo_effort` model option switches the Responses wire to mid-conversation effort: `reasoning.effort` stays fixed and the thinking level rides `configuration_update` input items instead — one precedes every reply that recorded its level (stamped on the assistant message at round end, replayed through the store) and one with the current level ends the input — so a `/thinking` change keeps the prompt cache instead of invalidating the whole prefix. The ChatGPT Codex channel rejects the items and never engages the mechanism.
+
+API-key Responses providers use `kind: "responses"`, Bearer authentication and `<base_url>/responses` (an already complete `/responses` URL is also accepted). `--no-stream` sends `stream: false` and decodes the whole JSON response with the same item decoder. The body builder shares history, tool calls and encrypted reasoning with Codex, without adding subscription headers; function tools explicitly use `strict: false` to retain optional parameters. `providers/codex.rs` owns only subscription credentials, endpoint selection and buffered SSE presentation.
+
+### Native Gemini
+
+`providers/gemini.rs` (kind `gemini`) uses `<base_url>/models/<id>:streamGenerateContent?alt=sse` or `:generateContent` with `x-goog-api-key`. The `google-native` preset is separate from the existing OpenAI-compatible `google` preset.
+
+- The catalog follows Gemini page tokens, rejects repeated tokens and selects `generateContent` models.
+- History maps to ordered `contents` with `user`/`model` roles, `functionCall`/`functionResponse` parts and `parametersJsonSchema` tools. Parallel tool results are grouped in a user content; missing results get the shared orphan error.
+- Received parts, including empty-text signature parts, are persisted verbatim under `reasoning_meta.gemini_parts` with their model id; the same model replays them without merging or relocating signatures. Local tool ids synthesized for unsigned-id calls are not sent as upstream response ids. Foreign-model calls use Google's documented `skip_thought_signature_validator` marker.
+- Gemini SSE termination is protocol-specific: a candidate `finishReason` is required, not a usage-only chunk or `[DONE]`. `STOP` selects tool use when calls exist, `MAX_TOKENS` selects the existing length recovery (no tools execute from that response), and other finish/block reasons fail with their reason. Empty completed replies, invalid calls, duplicate call ids, multiple candidates, unsupported non-text output and content after completion fail loudly.
+- Usage retains prompt and cached counts and adds candidate plus thought tokens to output; absent fields retain prior counts. `generationConfig.candidateCount` is restricted to one. Model tuning options go inside `generationConfig`, while native protocol objects remain top-level.
+- Gemini's candidate `finishReason` only validates completion at EOF: trailing usage still reads and content after completion still fails.
+
+### The provider catalog
+
+The catalog resolves exact retired OpenCode `/zen` preset URLs to Console `/inference` protocol paths and the former MiniMax China `/anthropic` host to `api.minimax.cn`, both for model resolution and discovery, without rewriting config or changing model IDs. Custom URLs remain literal. Console protocol presets discover models through the shared `/inference[/go]/v1/models` endpoint rather than appending `/models` to each protocol base. The catalog also exposes Ant Ling and Kimi Coding Messages, Kimi Coding overseas and Responses, DeepSeek Messages and Responses, and xAI Responses presets; existing primary presets keep their protocol.
+
+### Prompt caching
+
+Providers cache by request prefix (DeepSeek context caching, Anthropic prompt caching), so the system prompt stays byte-identical across every round: any per-turn mutation re-bills the whole history at cache-miss price.
+
+- Anthropic: Messages API caching is opt-in, so the adapter sends explicit `cache_control` breakpoints — on the system text block (caching tools+system together, falling back to the last tool when there is no system), on the last message the previous request carried (the stable anchor `PromptInput::cache_anchor` names, resolved at assembly so a trailing tool-result run lands inside the marked block), plus on the current conversation tip, colliding onto one block when a tool round adds no user turn, and skipping the never-resent one-shot prompt. A marker on the moving tip alone would rewrite the whole history at write price every round and read none of it back.
+- The anchor is carried across task boundaries too: `Session::cache_anchor` names the seed a resumed thread or the next REPL task hands over (`AgentOptions::cache_anchor`, dropped when the loop's own projection shortened that seed), so a task's *first* request opens a breakpoint window on the prefix the previous request already wrote instead of carrying the tip alone.
+- `agent.cache_ttl` picks the entry's lifetime (the API's five-minute default, or the hour interactive work wants: an approval prompt or a long test run outlives the short one, and the next round then re-writes the prompt). The default emits no field, so a config that names it changes nothing on the wire.
+- Anthropic folds `cache_read`+`cache_creation` into `Usage.input` to match openai-compat's whole-prompt `prompt_tokens`.
+- openai-compat caching is automatic server-side, with a `prompt_cache_key` (the session's `cache_key`) pinning one conversation to one replica (automatic caching is per-replica, so a round-robin hop serves the next round cold). The hit count is parsed from all three usage shapes (`providers::cache_hit_tokens`: DeepSeek, OpenAI, OpenRouter) plus the OpenRouter-style write count (`prompt_tokens_details.cache_write_tokens`, folded into `Usage.cached_write`); usage rides `chunk.usage` or, on gateways that attach it to the choice instead (Moonshot), `choices[0].usage` — the latest complete usage wins either way.
+
+## The agent loop
+
+The agent is the whole CLI: `main.rs::dispatch` routes only `--version`/`--help`; everything else is `commands/agent.rs::run(argv)`. Bare `yak` on a terminal is the interactive REPL; text and piped stdin are one-shot tasks; there is no typo guard — an unknown word is a task. The remaining subcommand modules are `pub fn run(argv: &[String]) -> i32` parsing their own flags via `args.rs` specs; only three are left:
+
+- `commands/export.rs` — `yak export [PATH]` writes the working directory's newest thread, else the newest anywhere (i.e. what `-c` would continue): as markdown through `core/export.rs`, or with `--html` as one self-contained HTML document (`export_html_thread`: every branch in a sidebar, the active branch as the transcript, images inline base64, the viewer's color scheme, one column under 48em — no external asset). The REPL's `/export [PATH]` extension forwards the live session id to `yak export --thread`, defaulting to `yak-<id>.md`.
+- `commands/threads.rs` — `yak threads [--all] [--json] [-n N]` prints the summaries the picker offers — `Store::recent_threads`, scoped to the working directory unless `--all`, as `{id, turns, turns_exact, last, preview, cwd}` objects under `--json`. `resolve_prefix` is the non-interactive half of `/resume <id|prefix>`, preferring this directory's match and refusing an ambiguous prefix with the candidates listed.
+
+The loop is synchronous over the same `Event` stream (`src/agent/`, the whole binary). Round persistence, usage, failure-state retention and cooperative interrupt cleanup live in `Session::run_task_core`, shared by every presentation; terminal and JSON/RPC adapters supply presentation, approval and steering callbacks. `commands/agent.rs` is CLI glue only.
+
+- Turns persist at the round boundary (including failed and interrupted rounds, so a late stream drop cannot erase the transcript from `/resume`).
+- Read-only calls from one assistant message (every tool at `Tier::Read`) run concurrently on scope threads after a serial gating pass — approvals, extension `tool_call` hooks and the ToolStart chrome stay ordered, and results, tool logs and history are replayed in call order — while mutating and exec calls stay strictly serial. `prepare_call`/`finish_call` in `mod.rs` are shared by both paths so they gate and finish identically; tool calls may arrive batched in one message, which provider defaults allow (an explicit `parallel_tool_calls` option still passes through where the wire takes one).
+- Every tool call is timed — the call's clock runs in the spinner row for its whole execution (`--json` carries `durationMs` on `tool_end`); streamed output beyond the first five lines folds into that row as a `+N lines` phase swap, and the concurrent read-only batch reports the batch span (one wall clock) as each member's duration.
+- Steering: `RunCallbacks.steer` is polled after each tool round and its message becomes the next round's `pending` prompt — the one coherent boundary; the terminal and one-shot paths pass a `None` closure. While a task runs, the KeyWatcher polls stdin for the interrupt keys only (ctrl-c `0x03` and a bare esc) and swallows every other keystroke; there is no input surface mid-run, so the next message is composed in the full line editor once the task ends.
+
+`commands/session.rs` owns startup for terminal, one-shot and RPC runs: settings and model resolution use one parsed global config snapshot; attachment loading, resume/fork, approvals, system prompt and tool selection share the same builder. The REPL receives those settings and refreshes them on `/reload`.
+
+### `--rpc`
+
+`commands/rpc.rs` is the long-lived headless sibling (`yak --rpc`): a reader thread parses one JSON command per stdin line into an mpsc channel, and the main loop drains it while a task runs through the same `Session::run_task_streamed_pub` (the `--json` event shapes on stdout, callbacks injected). The drain inside the loop's steer poll and the approval wait handles what is live: a `steer` queues for the next round boundary with an immediate ack, `interrupt` raises the flag, `approval_response` resolves the emitted ask's waiter through a channel; everything else parks as deferred and is answered at idle. The approval callback emits `approval_request` and blocks on its reply — EOF on stdin fails it closed, exactly like a terminal prompt without a terminal.
+
+## Tools
+
+`tools/` holds the handwritten tools, one file per tool behind the shared `mod.rs`. Six agent surfaces migrated off the built-in registry live as resident extensions in `examples/extensions/`: the `ls` listing tool, the `plan` checklist (the former `update_plan` — a `{step, status}` list with at most one `in_progress`; the plan lives in the model's own tool call, so no harness-side state is needed), the `grep`/`glob` search pair over ripgrep (all read-only over the tree, read-tier, never prompt), the `memory` tool (the former `remember`, write-tier: one dated deduped line into `~/.yak/YAK.md`, or with its `project` flag into `<project>/.yak/YAK.md`), the `webfetch` page fetcher (exec-tier, the one way off the machine), and `skills` itself (SKILL.md discovery; see "Memory, skills and the system prompt").
+
+- `read` (`path`/`offset`/`limit`; bare text with a continuation note; images become vision attachments).
+- `write` and `edit` land through a same-dir temp-file + rename, so a crash mid-write cannot truncate the target and the existing mode is carried over. Edit spans are exact, unique-match: a miss names the closest matching region (line-anchored bigram-dice search, silent when nothing resembles) and a duplicate names every occurrence's line, so the next oldText is a correction, not a re-read.
+- `bash` streams live through `platform::run_shell_stream` in a new session/process group. A timed-out kill keeps the partial output it already printed (the deadline and the output are independent facts) and reports `Command timed out after Ns (process killed)`; there is no default timeout. The merged result and every live `ToolLog` line are stripped of ANSI escape sequences on the way through (`core::text::strip_ansi`, the ansi-regex shape: escape bytes are tokens about terminal state, not the command's answer, and the wrap paths count them as zero cells). Bash previews show as `run` via `display_verb`.
+
+`Session::rebuild_tools` is the single registry-build path (built-ins + extension tools) shared by the CLI entry, `switch_model` and `/reload`. `--tools` selects within it (`tools::select_tools`): plain names and whole-name `*` patterns replace the default set, only-modifier lists (`+name`/`-name`) edit it in place, the two forms never mix, and an unknown plain name is an error listing what exists.
+
+### The read module
+
+`src/read/` is the text-file reading module behind the read tool: streaming line windows (`window()`: BufReader; offsets skip without keeping; the agent tool clamps to a 2000-line window under the shared 50 KB cap, so one read covers a typical source file), a per-line 2000-char cap, one lookahead line deciding `Exact` vs `AtLeast` totals, the `BINARY_EXTS` gate + NUL sniff, and `binary_hint` mapping binary formats to local tooling (pdf→pdftotext, bam/cram→samtools, parquet/hdf5→duckdb, office→libreoffice). Memory stays bounded by the window; nothing but text is ever parsed.
+
+A `path?query=q` path is split off before any of this runs (`tools/jq.rs`): JSON/JSONL files answer through the in-process jq-subset evaluator instead of the line window, JSONL streaming line by line (never held whole). Results are capped at 100 values with an `offset` continuation note and the file at 5 MB; an unsupported filter fails loudly with the supported grammar.
+
+### Result caps and folding
+
+Command and extension results share tail limits: 2000 lines, 50 KB of JSON-escaped text, and a 12k token estimate — the byte cap enforced against the JSON-escaped wire form (`tools::json_escaped_len`): a result rides the request as a string value where a newline costs two bytes and a control char six, so the truncators shrink the raw budget until the escaped tail fits. Command and grep output over 4000 characters folds runs of at least three identical lines when that saves bytes; unique lines and error status survive. Every folded or capped result names a private full-output artifact under the user tmp directory; a failed artifact write is reported in the result. File reads and JSON queries retain their existing window and query behavior. Extension tool-result hooks still run after tool execution and their replacements are re-capped; the search extension leaves the shared caps to the host, keeping its match limit and per-match line limit.
+
+## Approval and the blacklist
+
+There is no ask mode: a call runs unless the hardcoded list refuses it, a `[agent] tools` policy denies/prompts it, or the blacklist asks. Approval tiers are read, write and exec, used for the parallel read batch and the hardcoded-refusal scoping.
+
+- **Hardcoded refusals** (`FORBIDDEN_COMMANDS` in `approval.rs`): `sudo`/`su`/`doas`, `mkfs*`/`mkswap`, `dd`/`shred`/`wipefs`, `fdisk`/`parted`, `shutdown`/`reboot`/`poweroff`/`halt`/`init`; plus `forbidden_command`'s shape checks (fork bomb, redirects into real device nodes). `/dev/null` and other sinks are exempt — `2>/dev/null` is stream hygiene — and `rm` whose target word is `/`, `/*`, `~` or `$HOME` (matched on the whole word, so `rm -rf /tmp/build` stays ordinary cleanup) is an outright `Deny`. None of which any file, flag or `!` line can switch off.
+- The word-level checks inspect path-qualified programs, wrappers (`nohup`/`xargs`/`env`/`timeout`, assignments skipped) and nested shell `-c` payloads. Runtime expansion (`eval`, variables, command substitution or decoded scripts) remains outside this heuristic, so it is not a security sandbox.
+- **The user-editable ask-list** (`blacklist.rs`): `~/.yak/blacklist` plus the nearest `.yak/blacklist`, project lines winning by last match. Word patterns hit a command position anywhere in the line; segment patterns match the whole segment; globs work; `!` re-allows. Seeded with `rm` and `git push --force*`. A hit is an `Ask` (immune to allow policies) with the matched pattern highlighted in the prompt, and `a` spares the pattern for the session (`blacklist_session_allows`, never persisted).
+- `--approval allow` answers asks with allow for an unattended `--json` child (`session.unattended_allow`; hardcoded refusals unaffected).
+- An extension's `tool_call` reply may deny, rewrite args, or `decision: "allow"` to skip the ask — a blacklist ask still prompts (the ask-list is extension-proof).
+- Plugins ride one plumbing: extension tools run free like `bash`, and a per-tool policy or the blacklist still gates them; resident commands own their discovery and may return a task-local system section; compaction hooks may return opaque preserved text blocks alongside a replacement summary; all extension failures remain fail-open where the protocol specifies it.
+
+## Compaction and context projection
+
+Occupancy reporting lives in `agent/context.rs`, shared by `Session::context_stats` for resident commands and RPC `get_state` (wire fields: [extension context](extensions.md)). Without a valid provider sample it estimates system text, tool names/descriptions/JSON schemas and messages using the compact module's ASCII/CJK heuristic and block overhead. Attachment payloads are counted but not priced locally. With a sample it uses `Usage.input + Usage.output` for the covered prefix and estimates only the trailing messages; cached input is already inside `input`. The loop returns its valid usage marker with the outcome, independently of `last_usage` (billing), so an interrupted tool batch can price results appended after the sample. Capacity and the automatic compaction line come from the resolved model and `effective_trigger`, never cumulative usage. All displayed totals remain approximate: output usage and provider-specific replay framing need not match the next prompt exactly.
+
+Calibration is discarded after a model/tool-registry switch, restored branch, clear, manual compaction, temporary skill-system restoration or failed task; loop compaction already invalidates its marker. Missing usage falls back to local estimates. The component breakdown always stays heuristic, even when the total is provider-calibrated; it must not be presented as an exact usage decomposition. Reporting does not change compaction policy or the transcript format.
+
+- The check runs *before* each model request, not after a completed turn, so a ctrl-c that kills the round cannot skip it (a resumed thread is compacted on its first request).
+- The trigger is `effective_trigger` (`compact.rs`): with the model's real window known (the per-model option `context_window` records one), the line is `window - 16384` minus a reserve, and `agent.compact_at_tokens` tightens it to `min(configured, window - 16384)`; `0` is an explicit off, and an unknown window leaves automatic compaction off entirely. The reserve is what guarantees the fold runs before the wall, so guessing at one is worse than not running — an oversized session then fails loudly at the request, which is the behavior a refused prompt forces anyway. The line never changes across the run.
+- A prompt the provider refuses still forces one compaction and retry, bounded. A known window also catches the silent overflows a gateway hides behind a 200: usage above the window, or a length stop that produced nothing after consuming ≥99% of it, get the same forced-compact-and-retry. A round the provider reported no usage for is priced from the text instead, so a gateway that omits the counts cannot switch the gate off. Ctrl-c keeps the round's own messages, the pending prompt and any partial answer already streamed, so /resume starts from what was actually said, not a gap.
+- The cut happens at a turn boundary keeping a 20k-token recent window (`keep_recent_tokens`; `keep_recent_tokens` is only meaningful against the trigger). The stored summary is the summarizer's own text, re-compaction updating it incrementally through `<previous-summary>` tags. Compaction accepts opaque preserved text blocks from extensions and appends them to the summary; the core does not know the plan tool's name or format.
+- A tool-result pruner runs at compaction pressure (`prune_tool_results`): once `should_compact` fires, results over 8192 chars become head 4096 + a middle marker + tail 1024 before the summarizer runs, and the pass reports `freed_tokens` (the loop subtracts them from the usage-derived estimate, because re-estimating over the same usage marker reports the identical number and would let the summarizer run anyway). A resumed thread that no longer fits is projected down the same way before its first request, silently (`Session::prune_seed_to_fit`). The cut middle is dropped — lossy, with char-indexed cuts keeping CJK on codepoint boundaries.
+- The two pruning passes are gated on `compact::rewrite_prefix` (half the trigger, well below the compaction gate) instead of running every round: anything that rewrites history mid-conversation invalidates the cached prefix from the change point.
+- `session::budget_images` runs every round before the request is built and drops the pixels of images outside the newest two user turns (tool results included: a screenshot can enter as a `read` result), keeping provenance. `trim_old_attachments` then rewrites attachments older than the last two attachment-bearing messages into a name+mime note whenever the rewrite gate is open (every round with compaction off, past the gate otherwise).
+- A compaction that cannot run (summarizer error, empty summary, no cut point) is reported as a `compact_stalled` notice naming why, once per run, because a window quietly left over its limit is the one failure compaction exists to prevent. While the summarizer runs, the spinner relabels to `compacting context` (`--json`: a `compacting` event before the fold), so a long summarize never reads as a hung terminal; the wait resumes labelled after the rewrite.
+- `/compact [instructions]` folds the context on demand — idle only, no task running — through the same `find_cut → summarize → ext` path as the automatic fold (`Session::compact_manual`, reason `manual`, the optional text steering the summarizer), and persists the fold: the round that lands in the thread file opens on the `Summary` and carries the kept tail.
+
+## Memory, skills and the system prompt
+
+- Skills are plugin-shaped: the `skills` example extension discovers SKILL.md folders, renders the `<available_skills>` system section and answers every `/skill:<name>` command; three skill packs ship in `examples/skills/`.
+- Memory is global user memory (`examples/extensions/memory`): `~/.yak/YAK.md`, hand-edited, or appended one dated deduped line at a time by the `memory` tool when the user asks to note something durable. Its initialize system section renders the `<user_memory>` and optional `<project_memory>` blocks, including the write policy and 16 KB cap. A same-session prompt never changes after a write: the new line applies from the next session on, keeping the cached prefix intact.
+- `settings.rs` parses the `[agent]` settings from config.json, and `system_prompt.rs` composes the persona, an available-tools list, guidelines, AGENTS.override.md/AGENTS.md/CLAUDE.md project-instruction discovery, the `system` sections extensions contribute at `initialize`, and extension-contributed system sections such as memory. The base stays minimal — project discipline rides the project's own AGENTS.md — and a continuation from a stored prompt keeps it verbatim and refreshes only the trailing cwd line.
+
+## The extension host
+
+`agent/ext/` (`mod.rs`, plus `manifest.rs` for script manifests, `proto.rs` for the stdio loops and `roots.rs` for discovery) runs extensions out-of-process: user executables in `~/.yak/extensions/` plus the nearest `.yak/extensions/` walking up from cwd, project winning by name. Two forms:
+
+- **Manifest script tools**: a `# --- yak-tool: name` comment header on any script in any language. The host spawns per call; a single argument rides as `argv[1]`; `run_with_progress` owns timeout/stdin/stdout/exit-code. No exec bit is needed, so Windows works too. Unless an explicit sidecar launch command overrides it, a `.rs` source compiles first: the host runs `rustc --edition 2021 -O` into a content-hash cache under `tmp/rs-cache/` and runs the binary; a missing rustc is an error with install instructions.
+- **Resident extensions**: spawned once, speaking newline-delimited JSON. The `initialize` handshake (carries `"v": 1`) advertises tools/commands/events plus a `system` section and a `skills` list for the prompt/banner surfaces. `call_tool` runs a mounted tool — tool, command and event frames carry session context (`thread`, null until the first round persists and always null under `--no-session`; `cwd`; `model`; usage; selected `tool_names` — the same shape across the frames; the round persistence callback publishes the thread id before any following tool call or `agent_end`, while other fields remain task-boundary snapshots; `Session::refresh_extension_context` publishes it to the host's shared cell at the boundaries that change it, so a transcript-reading extension takes the id from the frame instead of guessing it from the thread store; `session_log.py` is that tool: a bounded read over this conversation's thread file, so rounds and tool results the context projection dropped can be re-read). `run_command` answers a slash command — its reply prints, or submits a task (the `/skill:<name>` shape). The `event` fires `agent_start/input/turn_start/turn_end/tool_call/tool_result/approval/agent_end/session_before_tree` with a 5 s deadline: a `tool_call` reply denies or rewrites args and gates before the approval matrix; a `tool_result` reply's `{"content": ..}` replaces the model-visible result. The event carries the full content, so subscribing is the opt-in — `Extensions::subscribes` skips building that payload when nobody listens, the loop re-caps the replacement through `tools::truncate_marked` (last rewrite wins), and every failure mode is fail-open, leaving the tool's own result; failures land in the extension's diagnostics tail, never aborting a run.
+
+Plumbing details:
+
+- Discovery resolves each entry and its sidecar together, retaining the actual sidecar path for resident reload fingerprints. An explicit launch command is shared by resident and script-tool spawning and takes precedence over inferred launchers; environment filtering still applies before spawn. Entry and launch configuration semantics live in [the extension reference](extensions.md#the-sidecar-manifest-stemyakjson).
+- Automatic learning is an optional resident (`examples/extensions/evolve/`), not a core loop phase: `agent_end` claims the task by its persisted turn id under an OS advisory lock and starts a bounded forked yak with only read and existing maintenance tools; a Python worker owns cancellation, round/input budgets and process-tree cleanup. Tasks below a small tool-call floor are not reviewed. Every learned write goes through the shared `_learning` storage (scan, receipts with before/after and source, advisory locks); `memory` owns deduplicated budget-aware memory actions, while `skills` owns local skill validation, hash-checked read-before-write and the curator lifecycle. The scheduler does not implement another knowledge store or assume forked requests preserve the parent's cache prefix.
+- Writer/reader threads with an id-correlated pending map; parallel connect starts on a background thread at CLI startup so handshakes overlap the thread store, attachments and system-prompt reads (the CLI joins before building the tool registry), and a failed connect degrades per extension. `/reload` respawns; `extensions.disabled` + `extensions.tool_timeout` live in config, with a resident extension allowed to ask for a longer `tool_timeout` in its `initialize` reply (clamped to an hour — a tool that runs a build or another agent needs it). Ctrl+c sends the busy extension an `interrupt` frame naming the abandoned call so it can stop its own children.
+- An extension's stderr is streamed into the running call's tool log as live progress (dim, never part of the result, so a long tool can report without polluting what the model reads). Id-less `{"type":"lane",..}` frames on stdout are a second progress channel: the reader loop routes them to a lane queue drained alongside the stderr progress, and the terminal renders one rewritten status row per lane name below the live spinner row — the repaint and the spinner's frames share `theme::row_lock` so they never interleave, the rows are retracted before any other output, gone at the next `tool_start`, never in the transcript. `--json` emits a `lane` event per frame.
+- Extension tools are exec-tier, and an extension-tool result over the shared caps is cut like any tool output, with `truncate_marked_budgeted`'s marker in the text — a silent cut would read as a short answer. The wire protocol is fully documented in `docs/extensions.md` with runnable examples in `examples/extensions/`.
+- Examples: `repeat_guard.py` gates `tool_call`; `notify.py` raises a desktop notification on `approval` and `agent_end`. Child agents, forks and resident teams live entirely in the [`subagent.py` example](extensions.md#running-another-yak-the-subagentpy-example); task coordination belongs to `team_board.py`, not core.
+
+## Platform command execution
+
+`platform/` owns terminal, shell, editor, pager and clipboard integration plus the cooperative interrupt flag, re-exported through core. The PowerShell command payload forces UTF-8 output and appends an explicit exit so a native command's exit code reaches the caller. This stays handwritten and synchronous, like the rest of the harness.
+
+## REPL and session surfaces
+
+### Slash commands
+
+`agent/repl.rs` owns the interactive surface: `/help /model /thinking /login /logout /resume /tree /export /name /clear /compact /skill:<name> /reload /exit`. `/name [TEXT]` titles the conversation for the lists (`agent/names.rs`, one `thread-names.json` beside the threads; the transcript files untouched). `/memory /init /settings /tools /skills` were removed: config is hand-edited and extension state shows in `/reload`. `/skill:<name>` is an extension command the skills plugin answers with a `<skill name dir>` task — the dir is what lets a slash-run skill read its own `references/`.
+
+`!cmd` is shell passthrough with bash-style tab completion: command positions (first word, or right after `|`/`&`/`;`) complete executable names from `$PATH`; later words complete filesystem paths as typed, dirs getting a trailing `/`, hidden entries only after a dot prefix.
+
+- An unknown `/name` first asks the extension host (`Extensions::command_owner` → `run_command`, reply printed dim or submitted as a task), then plain task text. The commands extension owns Markdown prompt-template discovery and returns task-local system text. A line that opens with a path (`/home/me/shot.png see?` — the shape a ctrl+v paste lands in) never enters that plane: it is task text from the start, so the auto-attach pass runs.
+- Extension commands join the `/`-completions and the echo highlight (the commands extension advertises its discovered names at initialize and `/reload` refreshes them); a near miss of a known command only prints a did-you-mean and sends nothing; slash and `!` input echoes bold in the line editor.
+- `/resume` loads a picked past conversation into the live session (`Session::restore_thread`, shared with RPC session switching; it replaces the seed, system, usage and thread id and clears the branch parent and last-task usage after a successful rebuild).
+- `/tree` jumps within the session tree: every turn of every branch listed indented under its parent (the active branch marked `*`), and picking a turn replays that turn's branch back to the root (`rebuild_chain`) and arms `Session::branch_parent`, so the next persisted round appends with the picked turn's id as its `parent`. That is a branch, not a rewind: nothing is truncated (the store is append-only; the abandoned turns stay in the file as a sibling branch, and a later jump can land back on them), and the `session_before_tree` event fires first with the turns leaving the active branch, so an extension can roll the workspace to match — an error aborts the jump rather than leaving workspace and transcript on different branches.
+- `/reload` re-discovers extension tools + settings; plugin files are otherwise read at startup only, and restart or `/reload` picks up a mid-session change (no fingerprint probe runs per task anymore).
+- `--fork` branches the loaded session onto a new thread id sharing its turns so far via `threads::Store::fork_thread`.
+
+The resume replay walks the entire restored seed in message order (`history_entries`): answers use `render_once`, tool calls use the mounted tool's `preview` plus the shared `print_action_line`, and results use the same `summarize` and `print_result_block` as live execution. Built-in previews remain available for deselected tools; removed extensions use the generic argument preview. Replay never executes tools or computes diffs against today's filesystem: the stored seed lacks original diffs, intermediate tool logs and timing, so replay reconstructs final result previews rather than inventing those details.
+
+### Provider and model lifecycle
+
+The lifecycle is REPL-internal (`commands/models.rs` and `commands/login.rs` are library-only now, no CLI):
+
+- `/model` runs the provider→model→thinking cascade (`cascade_model_picker`), switches the live session via `Session::switch_model` (`providers::resolve_model_by_id`) and saves the choice as the shared default; `/thinking` adjusts the depth alone.
+- `/login` runs the wizard (catalog + Cloudflare/Azure URL templates + custom; hidden-input key capture; an omitted key falls back to the catalog entry's env var as a `${VAR}` reference). `/login <provider>` answers the picker and the prefilled name/URL questions up front; `/login custom` still asks. `/logout` is the removal picker, clearing the default when it pointed at the removed provider and releasing an orphaned live model and its key, so the next `/login` can adopt its new default.
+- Pickers build from `providers/catalog.rs`, presets incl. opencode-go in Chat Completions, Messages and Responses and four local runtimes: ollama, lm-studio, llama.cpp, vllm. The one OAuth entry is chatgpt (Sign in with ChatGPT, the Codex channel): `/login` runs the PKCE browser flow and writes auth.json, and the codex adapter replays and refreshes the token from there. The wait reads the terminal raw so the browser callback continuing needs no keypress and esc/ctrl-c cancel; a pasted redirect URL is the headless path; the callback is `127.0.0.1` (IPv4, matching the listener) on 1455 or any free loopback port. Cloud-signature providers are deliberately absent.
+- `Session.model` is an `Option`: a bare interactive `yak` with no stored default opens the REPL anyway (the banner shows `(no model; /login or /model)`; a task fails loudly until one is picked) so a fresh install can reach `/login`; a resumed session still starts on the thread's model, else the stored default.
+
+### The browser and export
+
+`yak -r` (`commands/threads.rs`) is one filterable list of recent threads through the shared picker. `-l`/`--list` (`main::dispatch`) is the same command without the subcommand: it rewrites itself into `threads` and reparses, so `-l -a --json` behaves exactly like `yak threads -a --json` and there is one list implementation, not two. The list is scoped to the current directory (`threads::Store::recent_threads(limit, Some(cwd))` filters on the last turn's `cwd`, oldest spelling variants included via `Path` comparison), falling back to every directory when this one has no history, each row then tagging its directory; selecting enters that conversation directly via `run` — the REPL owns the single history replay, and `/resume` in the REPL shares `threads::pick_thread`. Rows quote the newest prompt in the scanned tail (else the newest answer's first line) and a turn count that is a marked lower bound (`N+`) when the thread outran the tail window. `--session`/`--cid` (and its short `-S` plus the `--sess` alias; `-s` stays `--system-prompt`) accept unambiguous id prefixes via `threads::Store::resolve_thread(prefix, Some(cwd))` (a prefix matching several threads resolves to the local one); what a prefix did not settle is answered by `commands::threads::resolve_or_explain`, shared with `/resume <prefix>` and the RPC `switch_session`, which reports the candidate rows (newest first, five then `… and N more`) instead of a dead end. An interactive start with an ambiguous `--session` goes through `resolve_or_pick` instead: the same candidates become the picker's list, and cancelling is an error rather than a fallback (`--json`/`--rpc`/one-shot never prompt — stdout is a contract and nobody is there to answer). `-c` takes `latest_thread(Some(cwd))` before the global newest. The `yak logs` CLI (list/full/on/off/status) is gone. Markdown and HTML export share path resolution against the supplied cwd, including relative directory arguments.
+
+### Line editing
+
+`term/lineedit.rs` is the raw-mode line editor with completion: VMIN=0/VTIME=1 polled reads where `read()==0` means timeout, never EOF (EOF is the 0x04 byte); the KeyWatcher that watches for interrupt keys mid-task; and the one picker `pick(title, items, echo)` used by every list in the tool. Matching is arrow-move + type-to-filter in the fuzzy-filter shape (UTF-8 accumulates across bytes so CJK filters work; space-separated terms AND-match case-insensitively; enter returns the original index).
+
+- Focus reporting (`ESC[?1004h`; a PasteMode-style guard held by whichever surface reads stdin — the editor, the watcher — never a child process) feeds `term::focused`/`term::focus_known`, which the `approval` and `agent_end` payloads carry so notification extensions can stay quiet while the user is looking at the terminal. The editor and the watcher fold `ESC[I`/`ESC[O` into that flag and swallow them. Enabling the mode assumes focused until a report says otherwise (terminals report only changes, never the state at mode-enable), so a session that starts focused and never switches windows stays quiet, while a non-interactive run never enables the mode, omits the field and notifies as before.
+- The buffer is multiline: `\r` submits, while ctrl+j (`\n`), alt+enter, shift/ctrl+enter, a lone `\` before enter (a doubled `\\` submits literally) and bracketed paste insert real newlines. The platform clears ICRNL so `\r`/`\n` stay distinct, and the kitty keyboard protocol's disambiguate flag (`ESC[>1u`) is pushed only for the read's duration so modified enter arrives as CSI-u keys; kitty terminals that re-encode plain ctrl+letter as CSI-u (ctrl+c = `CSI 99;5u`) are folded back to the C0 byte so every ctrl binding keeps working, and a lone or CSI-27u ESC interrupts like ctrl-c (one press clears the line, two exit; the watcher and approval prompts keep plain-ESC semantics). ↑/↓ recall history only while browsing, from an empty buffer, or parked at the very start of the top line.
+- The working draft is saved on first recall and restored on the way back past the newest entry; otherwise ↑/↓ walk logical lines with a sticky preferred column. Readline keys round it out: ctrl-a/e cross lines at boundaries, ctrl-k/u/w + alt-d feed a single-entry kill buffer that survives submit, ctrl-y yanks, alt-b/f and ctrl-arrows move by word. Ctrl+g round-trips the draft through `$VISUAL`/`$EDITOR` (guards dropped, cooked mode, then re-acquired). Pastes over 10 lines or 1000 chars become an atomic `[paste #N +L lines]` token whose payload expands at submit. Persistence is described under [REPL history](#repl-history).
+
+### The banner
+
+The startup banner is the bold identity line plus dim label rows — work · context, session, and the live plugin surface: `plugins` lists resident extensions and manifest script tools by name (`Extensions::plugin_names`; a resident one that never connected reads `(failed)`), `skills` the discovered skills; empty lists disappear. The compact banner lists up to four names inline, then switches to counts while keeping failures named. The ctrl+o page lists every name with aligned value columns and terminal-cell-aware hanging-indent wrapping, keeping each section on its own line.
+
+## Storage ownership
+
+All core state resolves under `user_dir()` (`~/.yak` on every platform, relocated by `YAK_USER_PATH`); the compact path map is in [AGENTS.md](../AGENTS.md#storage-layout). `core/fsx::create_private_dir_all` and `write_private` create owner-only directories/files (0700/0600 on Unix), protecting transcripts, screenshots, spilled command output and credentials. Existing user directories and files are tightened on subsequent use rather than leaving older installs exposed; Unix permission tightening is best-effort on filesystems without mode support.
+
+### Configuration and auxiliary state
+
+- `config.json` is the single settings file, serialized with `jsonfmt::dumps_indent(2)` and merge-preserving hand-added keys. It replaces the reference's `config.toml`, `keys.json`, `default_model.txt` and `model_options.json` split. The `providers` table holds inline API keys with `${ENV_VAR}` expansion. The `models` family holds `default`, optional `thinking`, and per-model `options` accepting strings or numbers (a bare token count is legal). `context_window` is a client-side option used by [compaction](#compaction-and-context-projection), not a provider wire parameter. The `agent` section holds approval/tool policies, `compact_at_tokens`, `keep_recent_tokens` and `cache_ttl`; semantics and defaults live in [Tuning the agent](usage.md#tuning-the-agent). `aliases` is hand-edited; no CLI command edits it. Plugin settings are `extensions.disabled` and `extensions.tool_timeout`.
+- `auth.json` holds one OAuth entry per provider (`chatgpt` today), with `access`, `refresh` and `expires`. `/login` writes it, credential refresh updates it in place, and `/logout` drops the selected provider's entry; browser-flow mechanics are under [provider lifecycle](#provider-and-model-lifecycle).
+- `threads/thread-names.json` maps thread ids to `/name` display names (`agent/names.rs`), used by `yak threads` and the `/resume` picker without changing transcripts.
+- `blacklist` adds user command restrictions; a project's `.yak/blacklist` adds local ones. Matching and precedence are under [Approval and the blacklist](#approval-and-the-blacklist).
+- Plugin content belongs with its extension, including memory, skills, prompt templates, agent definitions and directory pins; see [plugin-owned files](extensions.md#plugin-owned-files). The core knows only the extension protocol except for reading the model-pin table during [model resolution](#model-resolution-and-discovery).
+- `tmp/` holds pasted clipboard images, ctrl+g editor buffers, spilled output and the `tmp/rs-cache/` compiler cache for Rust script tools. `core/tmp.rs` sweeps entries older than a week at every agent start; extension compilation is described under [Rust script tools](extensions.md#rust-script-tools).
+
+### REPL history
+
+`history.jsonl` stores one `{"ts", "text"}` object per submitted input. Single-write appends keep concurrent processes from interleaving entries; adjacent duplicate submissions are skipped at record time. Once the file exceeds 2000 entries it is rewritten down to a 1600-entry soft cap. The in-memory window holds the last 200; private-file helpers protect both appends and rewrites.
+
+## Threads store
+
+`core/threads.rs` stores one JSONL file per conversation under `user_dir/threads/<ulid>.jsonl`. Every agent session persists unless `--no-session`; there is no global logging switch. Each line is a `StoredTurn` with `v` first, then `id`, optional `parent`, `ts`, `mode`, `model`, optional `cwd`/`system`, `prompt`, `response`, optional `reasoning`/`usage`/`duration_ms`, `options`, and the round's `messages` as the same `providers::Msg` values used on the wire. Final assistant replay state follows [the unified conversation model](#the-unified-conversation-model).
+
+The mechanics:
+
+- One line per agent **round**, appended at the round boundary (`AgentUpdate::RoundEnd`) with a `v` format stamp first, so a crash loses only the round in flight and a compaction can never retract work the transcript already wrote. `THREAD_FORMAT_VERSION` is 2 (version 1 files predate the `parent` edge, which is absent on pre-versioning lines); a turn stamped with a future format is refused with the upgrade path named.
+- The `parent` edge (optional: the turn this one branches off; absent means "the line before", so a linear thread and an old file read identically) makes the thread a tree, and the store never rewrites a line. The *active branch* is `chain_indices(turns, last)` — the walk from the last line back to the root along `parent` edges (a missing or forward-pointing edge, or a duplicate id, fails loudly; a `parent` on the first line stops at the root), and a `/tree` jump's next round is the one turn that carries an edge.
+- `usage` is `[input, output, cached, cached_write]` (`threads::TurnUsage`): the `[input, output]` pair older lines hold still reads, and any other length is refused rather than filled with zeros.
+- `rebuild_turns` returns that usage summed along the active chain with the replay (`rebuild_chain` replays any explicit chain — what a jump seeds the session from), so a resumed session starts its `/status` totals from what the transcript already spent. The replay folds on a summary: a turn whose `messages` open on `Msg::Summary` (a persisted manual `/compact`) clears everything replayed before it — the dropped prefix stays archived in its earlier lines, append-only, and the context the session resumes from is the summary, the kept tail, and every round after.
+- `append_turn` appends a line (a None thread id starts a fresh thread). `read_thread` returns turns oldest-first under two strict disciplines: a corrupt line mid-file fails loudly (refusing a damaged thread beats silently resuming without a turn), while a torn final line (a crash mid-append) is the one bounded repair — dropped with a warning, and since the torn line is always the new leaf, the previous chain survives whole.
+- `latest_thread`/`resolve_thread`/`fork_thread`/`recent_threads` serve the resume and list surfaces; the list falls back to the last parseable line, so a torn tail never hides a thread. Each summary reads a bounded tail rather than the whole file; counts extending past that window are explicit lower bounds (`turns_exact: false`), not invented totals. A fork is a plain copy: the fork's active chain is the copy's last line walked back, so it continues exactly where the source stood. Resume is just reopening the file by id — no SQL, no FTS, no b2 content addressing.
+- Tree depth calculation lives in `core::threads::tree_depths`; the REPL, RPC tree and HTML sidebar share it. Their labels come from `term::render::turn_label` (prompt, tool actions, response, then `--`), with truncation left to each surface.
+
+### Attachment replay
+
+`stored_messages` strips payloads and retains provenance (path, URL and MIME), keeping thread files small even with many screenshots. `rebuild_turns` reloads local sources on resume; if their bytes are gone, the adapters render a text note instead of an empty content block. Loaded attachments ride as the bytes the file holds, without re-encoding to shrink an oversized screenshot; clipboard BMP-to-PNG conversion happens separately in `core/bmp.rs`/`core/pngenc.rs` before attachment loading.
+
+Replayed images are billed on every request. Before pricing each round, `session::budget_images` keeps pixels only within the newest two user turns, including images returned by tools such as `read`; older payloads are dropped while provenance remains for the adapters' notes. Resume rehydrates images only from that window's start, so an out-of-window image is neither decoded nor read from disk. The recent-image byte budget is described in [Attachments](usage.md#attachments).
+
+## The terminal rendering contract
+
+`providers::ResolvedModel::stream()` returns events (`http::Event`: `Delta` / `ReasoningDelta` / `Done { usage }`) consumed by `term/render.rs::TaskView`, the presentation shared by the REPL and the one-shot agent; the agent loop feeds it `AgentUpdate`s and keeps its tool `$` chrome and approvals locally. `theme.rs` owns the color theme with one cached `Palette` per stream.
+
+- Answers stream character-immediately and styled in a left-indent-2 block on a TTY through `StyleStream` (`core/render_md/`), write-once: no erase, no redraw — each line classifies from its first chars (heading, quote, list, fence, table, rule) and the settled prefix streams, while an unclosed inline marker (`**`, `` ` ``, `~~`, `[`) holds only its own span until it resolves or the line ends (then it flushes literally) — the one physical cost of write-once styled output. An unclosed inline marker holds at most 80 bytes before degrading to literal text, so a prose bracket or stray backtick never stalls the stream.
+- Rows hard-wrap at the terminal width, re-read at every line start so a resize applies from the next row; unicode-width cells; tabs advance to the next 8-column stop from the absolute column; a space within the last few cells breaks early so word middles are usually spared. Open SGR spans re-open after each break, and list/quote/fence continuation rows align under the content, so wrapped rows keep the margin instead of soft-wrapping to column 0 (only the `>` prompt and `$` tool chrome sit at column 0).
+- `|` table rows pass through verbatim, live and replay alike — the simple way: column widths need the whole table and write-once output cannot restyle printed rows.
+- The spinner (the redraw thread is `term/ticker.rs`, plus a flush timer — `FlushTicker` in the same file): settled stream text is written in short batches, with no character quota or cosmetic wait; the timer flushes a final buffered delta during network silence, and chrome boundaries stop it and immediately flush all settled text. The spinner never starts over a dangling partial row (`Renderer::has_dangling` guards it), paints its first frame only after one tick and retracts only a row it painted; a wait that ends at once (the round after a settled answer) must not blink a frame under printed text, and `turn_end` restarts it only when one is already up (the tool cycle's `resume_running`/`resume_wait` cover the waits). Everything the answer area shows is append-only, which `ci_repl.py` asserts by rejecting any erase sequence after the answer's first byte.
+- Reasoning is never streamed anywhere; a single dim `thinking ... end` trace line marks that it happened. A reasoning delta that opens a bolded heading can arrive glued to the trace before it (`…done**Next step**`, seen on gateways that drop the separator between reasoning blocks) — the openai-compat adapter re-inserts the paragraph break (`split_glued_reasoning`), so headings render as headings in every consumer.
+- The dim usage footer `secs · this task: input N · output N · cache N% read · N% write` sums the task's own rounds: a re-sent prompt per round, so never a context size, and `input` counts the cached reads in, which makes the absolute number meaningless as a bill — the shares are what it cost, the read half billed at a tenth of the input price and the written half at a premium. `Usage::write_percent` rides along only on wires that report a write count (Anthropic; the automatic-caching openai-compat ones keep none), and `cache_label` is the one formatter behind both this footer and the context occupancy.
+- Markdown links become OSC 8 terminal hyperlinks (`theme::osc8_open`/`osc8_close`): an http(s) target wraps its visible text in an invisible `\x1b]8;;url\x07…\x1b]8;;\x07` pair so a click opens it, while the shown `(url)` tail stays for every surface that cannot click. Non-http targets, plain streams and `NO_COLOR`-style gates get no sequence at all — the bytes are identical to the old form — and the wrap scanner counts no sequence as cells (`escape_end` covers OSC, so a hyperlink cannot break the width math).
+- Replay (`render_once`) runs the same engine over whole lines: h1 color+bold+underline, h3+ keep their `### ` prefix, visible fenced code (the border always prints as three backticks, and a fence may be indented — the common shape inside a list item, in which case its closing run must still close the block: the live stream holds a line that is only whitespace and backticks until it knows, or the whole rest of the answer would render as code), `│ ` quotes, four-space list nesting, `[x]` task markers, setext headings, `min(80, width)` rules. For well-formed (single-blank-separated) markdown the streamed answer and the replay are byte-identical; pipes stay raw and unstyled.

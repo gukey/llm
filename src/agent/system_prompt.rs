@@ -1,13 +1,14 @@
-//! System prompt assembly: the built-in instructions (pi's shape), project
+//! System prompt assembly: the built-in instructions (the shape), project
 //! context discovery and the trailing cwd line.
 
 use std::path::Path;
 
 /// First AGENTS.override.md/AGENTS.md/CLAUDE.md walking up from cwd, stopping
 /// at the git root. `AGENTS.override.md` wins (a local override), then
-/// `AGENTS.md`, then `CLAUDE.md`; both title-cases are tried for each (pi's
-/// candidate list).
-pub fn find_project_file(cwd: &Path) -> Option<std::path::PathBuf> {
+/// `AGENTS.md`, then `CLAUDE.md`; both title-cases are tried for each (the
+/// candidate list). Returns the path with the file's text — the read the
+/// emptiness check already paid, so the caller never reads it twice.
+fn find_project_doc(cwd: &Path) -> Option<(std::path::PathBuf, String)> {
     for d in crate::core::paths::ancestors(cwd) {
         for name in [
             "AGENTS.override.md",
@@ -21,7 +22,7 @@ pub fn find_project_file(cwd: &Path) -> Option<std::path::PathBuf> {
                 && let Ok(text) = std::fs::read_to_string(&p)
                 && !text.trim().is_empty()
             {
-                return Some(p);
+                return Some((p, text));
             }
         }
         if d.join(".git").exists() {
@@ -32,8 +33,7 @@ pub fn find_project_file(cwd: &Path) -> Option<std::path::PathBuf> {
 }
 
 pub fn project_context(cwd: &Path) -> Option<String> {
-    let p = find_project_file(cwd)?;
-    let text = std::fs::read_to_string(&p).ok()?;
+    let (p, text) = find_project_doc(cwd)?;
     Some(format!(
         "<project_context>\n\nProject-specific instructions and guidelines:\n\n<project_instructions path=\"{}\">\n{}\n</project_instructions>\n\n</project_context>",
         p.display(),
@@ -41,15 +41,16 @@ pub fn project_context(cwd: &Path) -> Option<String> {
     ))
 }
 
-/// Assemble the agent system prompt: the pi-shaped built-ins, project
-/// context discovery, skills, and the trailing cwd line. Continuations keep
-/// the stored prompt verbatim so the provider prefix cache survives a resume.
+/// Assemble the agent system prompt: the reference-shaped built-ins, project
+/// context discovery, the sections mounted plugins contribute, and the
+/// trailing cwd line. Continuations keep the stored prompt verbatim so the
+/// provider prefix cache survives a resume.
 pub fn build_system_prompt(
     cwd: &Path,
     replace: Option<&str>,
     append: Option<&str>,
     stored: Option<&str>,
-    skills: &[crate::agent::skills::SkillDef],
+    plugin_sections: &[String],
 ) -> Option<String> {
     let continuation = replace.is_none() && stored.is_some();
     let base = match replace {
@@ -60,82 +61,41 @@ pub fn build_system_prompt(
             // session started. Only the trailing cwd line refreshes.
             Some(s) => strip_cwd_line(s),
             None => {
-                let ext_dir = crate::core::config::user_dir()
-                    .join("extensions")
-                    .display()
-                    .to_string();
-                let skills_dir = crate::core::config::user_dir()
-                    .join("skills")
-                    .display()
-                    .to_string();
-                format!(
-                    "You are an expert coding assistant operating inside llm, a coding agent harness. \
-                     You help users by reading files, executing commands, editing code, and writing new files.\n\
-                     \n\
-                     Available tools:\n\
-                     - read: Read file contents\n\
-                     - write: Create or overwrite files\n\
-                     - edit: Make precise file edits with exact text replacement\n\
-                     - bash: Execute a shell command\n\
-                     - grep: Search file contents for patterns (respects .gitignore)\n\
-                     - glob: Find files by glob pattern (respects .gitignore)\n\
-                     - ls: List directory contents\n\
-                     - webfetch: Fetch a URL and return its text content\n\
-                     - update_plan: Track a multi-step plan\n\
-                     \n\
-                     In addition to the tools above, you may have access to other custom tools \
-                     depending on the project.\n\
-                     \n\
-                     Guidelines:\n\
-                     - Use read to examine files instead of cat or sed.\n\
-                     - Use edit for precise changes (edits[].oldText must match exactly).\n\
-                     - When changing multiple separate locations in one file, use one edit call \
-                       with multiple entries in edits[] instead of multiple edit calls.\n\
-                     - Use write only for new files or complete rewrites.\n\
-                     - Multi-step work (past the simplest 25%): track steps with `update_plan`, one \
-                       `in_progress` at a time.\n\
-                     - Keep the plan current; it persists across turns. After `update_plan`, NEVER \
-                       restate the plan — the UI shows it.\n\
-                     - Be concise in your responses.\n\
-                     - Show file paths clearly when working with files.\n\
-                     \n\
-                     Extending yourself\n\
-                     - Add tools by writing into {ext_dir} (or the project's nearest \
-                       .llm/extensions): a `# --- llm-tool: <name>` header (`description:`, \
-                       `args: name (type) desc`, `interpreter: python3`) makes any script a tool; \
-                       an executable speaking line-delimited JSON on stdio becomes a resident \
-                       extension (tools, commands, event hooks). Restart llm or type /reload \
-                       to pick a new one up.\n\
-                     - A directory with SKILL.md under {skills_dir} (or the project's .llm/skills) \
-                       publishes /skill:<name>.\n\
-                     - MCP servers are not built in: mount them with a resident extension that \
-                       speaks MCP (JSON-RPC 2.0 over stdio or streamable HTTP) and adds one \
-                       `<server>__<tool>` tool per MCP tool, reading a config file beside itself; \
-                       write it yourself, or start from the bridge named under Reference docs.\n\
-                     \n\
-                     Reference docs (llm's own; base raw.githubusercontent.com/imjiaoyuan/llm/main/)\n\
-                     - Read these only when the user asks about llm itself (extensions, MCP, \
-                       skills, config, internals); in a checkout of the llm repo read the local \
-                       files instead.\n\
-                     - docs/extensions.md — the extension protocol: manifest fields, every message \
-                       and event, the `tool_call` gate, timeouts.\n\
-                     - examples/extensions/mcp_bridge.py — MCP servers mounted as \
-                       `<server>__<tool>` tools.\n\
-                     - docs/architecture.md — request flow, the agent loop, tool and approval \
-                       rules, the rendering contract."
-                )
+                let base = "You are an expert coding assistant operating inside yak, a plugin-based harness for LLMs. \
+                           You help users by reading files, executing commands, editing code, and writing new files.\n\
+                           \n\
+                           Available tools:\n\
+                           - read: Read file contents\n\
+                           - write: Create or overwrite files\n\
+                           - edit: Make precise file edits with exact text replacement\n\
+                           - bash: Execute a shell command\n\
+                           \n\
+                           In addition to the tools above, you may have access to other custom tools \
+                           depending on the project.\n\
+                           \n\
+                           Guidelines:\n\
+                           - Use read to examine files instead of cat or sed.\n\
+                           - Use bash for file operations like ls, rg, find.\n\
+                           - Use edit for precise changes (edits[].oldText must match exactly).\n\
+                           - When changing multiple separate locations in one file, use one edit call \
+                             with multiple entries in edits[] instead of multiple edit calls.\n\
+                           - Use write only for new files or complete rewrites.\n\
+                           - Be concise in your responses.\n\
+                           - Show file paths clearly when working with files.";
+                base.to_string()
             }
         },
     };
     let mut out = base;
     if !continuation {
+        out.push_str("\n\n");
         if let Some(ctx) = project_context(cwd) {
             out.push_str("\n\n");
             out.push_str(&ctx);
         }
-        if let Some(block) = crate::agent::skills::skills_block(skills) {
+        for section in plugin_sections {
             out.push_str("\n\n");
-            out.push_str(&block);
+            out.push_str(section);
         }
     }
     if let Some(extra) = append {
@@ -176,34 +136,51 @@ mod tests {
     }
 
     #[test]
-    fn fresh_prompt_is_pi_shaped_and_carries_llm_additions() {
+    fn fresh_prompt_is_shaped_and_carries_yak_additions() {
         let dir = crate::core::testutil::scratch_dir("spfresh");
         std::fs::write(dir.join("Cargo.toml"), "[package]").unwrap();
         let out = build_system_prompt(&dir, None, None, None, &[]).unwrap();
         for needle in [
-            "You are an expert coding assistant operating inside llm",
+            "You are an expert coding assistant operating inside yak",
             "Available tools:",
             "- read: Read file contents",
             "In addition to the tools above",
             "Guidelines:",
+            "Use bash for file operations like ls, rg, find",
             "Be concise in your responses",
             "Show file paths clearly when working with files",
-            "Extending yourself",
-            "Reference docs",
-            "raw.githubusercontent.com/imjiaoyuan/llm/main/",
-            "docs/extensions.md",
-            "docs/architecture.md",
-            "update_plan",
         ] {
             assert!(out.contains(needle), "missing {needle}: {out}");
         }
-        // pi's prompt has no memory section, date or environment line
-        assert!(!out.contains("<user_memory"), "{out}");
-        assert!(!out.contains("Today's date"), "{out}");
-        assert!(!out.contains("Environment: "), "{out}");
+        // the slimmed base no longer carries the self-extension or
+        // reference-doc blocks: the yak repo's own AGENTS.md is their home
+        for gone in [
+            "Extending yourself",
+            "Reference docs",
+            "ordinary extensions",
+        ] {
+            assert!(!out.contains(gone), "unexpected {gone}");
+        }
         // stable across builds in the same directory (the prefix cache)
         let again = build_system_prompt(&dir, None, None, None, &[]).unwrap();
         assert_eq!(out, again);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_sections_ride_after_project_context_on_a_fresh_prompt() {
+        let dir = crate::core::testutil::scratch_dir("spplug");
+        std::fs::write(dir.join("AGENTS.md"), "# notes\n").unwrap();
+        let sections =
+            vec!["<available_skills>\n  <skill>…</skill>\n</available_skills>".to_string()];
+        let out = build_system_prompt(&dir, None, None, None, &sections).unwrap();
+        let ctx = out.find("<project_context>").unwrap();
+        let block = out.find("<available_skills>").unwrap();
+        assert!(ctx < block, "the section rides after the project context");
+        // a continuation keeps its stored prompt (sections included) verbatim
+        let stored = build_system_prompt(&dir, None, None, None, &sections).unwrap();
+        let again = build_system_prompt(&dir, None, None, Some(&stored), &[]).unwrap();
+        assert!(again.contains("<available_skills>"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -212,7 +189,7 @@ mod tests {
         let dir = crate::core::testutil::scratch_dir("spctx");
         std::fs::write(dir.join("AGENTS.md"), "# base\n").unwrap();
         std::fs::write(dir.join("AGENTS.override.md"), "# override\n").unwrap();
-        let p = find_project_file(&dir).unwrap();
+        let p = find_project_doc(&dir).map(|(p, _)| p).unwrap();
         assert_eq!(p.file_name().unwrap(), "AGENTS.override.md");
         let ctx = project_context(&dir).unwrap();
         assert!(ctx.starts_with("<project_context>"), "{ctx}");

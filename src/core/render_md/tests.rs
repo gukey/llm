@@ -32,16 +32,16 @@ const U: &str = "\x1b[4m"; // underline
 const H: &str = "\x1b[38;5;222m"; // heading
 const L: &str = "\x1b[38;5;110m"; // link
 const LU: &str = "\x1b[38;5;242m"; // link url
-const C: &str = "\x1b[38;5;109m"; // code + bullet (pi accent)
-const CB: &str = "\x1b[38;5;143m"; // code block (pi green)
+const C: &str = "\x1b[38;5;109m"; // code + bullet accent
+const CB: &str = "\x1b[38;5;143m"; // code block green
 const G: &str = "\x1b[38;5;244m"; // gray (quote/border/hr)
 const S: &str = "\x1b[9m"; // strike
 const R: &str = "\x1b[0m";
 
-// ---- replay: headings ------------------------------------------
+// replay: headings
 
 #[test]
-fn headings_render_pi_style_by_level() {
+fn headings_render_styled_by_level() {
     assert_eq!(render("# 标题\n"), format!("{H}{B}{U}标题{R}\n"));
     assert_eq!(render("## 小节\n"), format!("{H}{B}小节{R}\n"));
     // h3+ keep their prefix, styled like the heading
@@ -67,7 +67,7 @@ fn one_blank_survives_between_blocks() {
     assert_eq!(render("\n\na\n\n"), "a\n");
 }
 
-// ---- replay: inline --------------------------------------------
+// replay: inline
 
 #[test]
 fn inline_emphasis_code_and_strike() {
@@ -113,7 +113,7 @@ fn unterminated_markers_stay_literal() {
     assert_eq!(render("a **b *c* d\n"), format!("a **b {I}c{R} d\n"));
 }
 
-// ---- replay: fences, quotes, lists, rules ----------------------
+// replay: fences, quotes, lists, rules
 
 #[test]
 fn fence_shows_borders_and_indents_content() {
@@ -182,7 +182,7 @@ fn hr_renders_dim_rule_capped_at_80() {
     );
 }
 
-// ---- replay: tables ---------------------------------------------
+// replay: tables
 
 #[test]
 fn table_rows_pass_through_verbatim() {
@@ -190,7 +190,7 @@ fn table_rows_pass_through_verbatim() {
     assert_eq!(render(t), t);
 }
 
-// ---- replay: margins and wrapping --------------------------------
+// replay: margins and wrapping
 
 #[test]
 fn indented_margin_prefixes_content_not_blank_lines() {
@@ -219,7 +219,7 @@ fn wrapped_list_continuations_align_under_content() {
     );
 }
 
-// ---- StyleStream: live streaming ------------------------------------
+// StyleStream: live streaming
 
 #[test]
 fn live_plain_text_streams_verbatim_with_margin() {
@@ -772,7 +772,7 @@ fn live_tabs_count_real_cells() {
     assert_eq!(out, "  a\t\n  \tbb\n");
 }
 
-// ---- shared helpers -------------------------------------------------
+// shared helpers
 
 #[test]
 fn dbg_bare_hash() {
@@ -961,6 +961,11 @@ fn cell_width_skips_every_escape_kind_without_losing_content() {
     assert_eq!(cell_width("a\x1b[2Kb"), 2);
     assert_eq!(cell_width("\x1b[31m中\x1b[0m"), 2);
     assert_eq!(cell_width("\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\"), 4);
+    // a lone ESC in front of a multibyte character must not panic the
+    // slicing nor eat the character: the offset stays on a boundary and the
+    // character is counted
+    assert_eq!(cell_width("a\u{1b}中b"), 4);
+    assert_eq!(cell_width("\u{1b}中xxx…"), 6);
 }
 
 #[test]
@@ -984,4 +989,38 @@ fn truncate_cells_charges_no_cells_for_escape_sequences() {
     // the SGR bytes must not be mistaken for printable columns
     assert_eq!(truncate_cells("\x1b[32mab\x1b[0m", 2), "\x1b[32mab\x1b[0m");
     assert_eq!(truncate_cells("\x1b[32mabcd\x1b[0m", 3), "\x1b[32mab…");
+}
+
+#[test]
+fn plain_streams_carry_no_hyperlink_sequences() {
+    // the render path runs under the plain palette in tests (no tty), and
+    // osc8 gates on the same condition: a non-terminal stream gets the same
+    // visible bytes it always had, no OSC 8 anywhere
+    let out = render("see [docs](https://example.com/a?b=c) here\n");
+    assert!(!out.contains("\x1b]8"), "{out:?}");
+    assert!(out.contains("docs"), "{out:?}");
+}
+
+#[test]
+fn osc8_wrapping_skips_the_sequence_for_width() {
+    // a wrapped replay row containing an OSC 8 pair must not count the
+    // sequence's bytes as cells: the row prefix rule holds with hyperlinks
+    let text = "a \x1b]8;;https://example.com/very/long/path\x07link text\x1b]8;;\x07 b c d e f g h i j k l m n o p q r s t u v w x y z";
+    let mut out = String::new();
+    super::wrap_scan(text, 20, "", "  ", true, &mut out);
+    // every row fits or breaks at a space; no row overflows 20 cells
+    for (i, row) in out.lines().enumerate() {
+        let w = super::cell_width(row);
+        assert!(w <= 20, "row {i} is {w} cells: {row:?}");
+    }
+}
+
+#[test]
+fn osc8_open_sanitizes_and_gates() {
+    // control characters cannot terminate the sequence early
+    let open = crate::theme::osc8_open("https://x.com/a\u{07}b\u{1b}c");
+    assert!(!open.contains('\u{7f}'));
+    // only http(s) targets ride
+    assert_eq!(crate::theme::osc8_open("file:///etc/passwd"), "");
+    assert_eq!(crate::theme::osc8_open("javascript:alert(1)"), "");
 }

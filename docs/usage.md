@@ -1,0 +1,385 @@
+# Usage
+
+Everything beyond the quick start: tools, approvals, the session store, models and config, plugins, attachments, the `--json` machine interface. Nothing here is needed to run `yak "fix the failing test"`; that much is on the front page. This page is for the second day, when you want to tune the agent, write an extension, or understand where your conversations live.
+
+## Table of contents
+
+- [The interactive session](#the-interactive-session)
+- [Per-run flags](#per-run-flags)
+- [Environment variables](#environment-variables)
+- [Approvals and the blacklist](#approvals-and-the-blacklist)
+- [Tools](#tools)
+- [Attachments](#attachments)
+- [Sessions](#sessions)
+- [Session tree](#session-tree)
+- [Skills](#skills)
+- [Automatic learning](#automatic-learning)
+- [Prompt templates](#prompt-templates)
+- [Providers and models](#providers-and-models)
+- [Tuning the agent](#tuning-the-agent)
+- [The --json interface](#the---json-interface)
+- [The --rpc control mode](#the---rpc-control-mode)
+- [Session names](#session-names)
+- [HTML export](#html-export)
+- [Plugins](#plugins)
+
+## The interactive session
+
+Bare `yak` opens the interactive session. Slash commands cover the model and the session: `/model`, `/thinking`, `/login`, `/logout`, `/clear`, `/compact`, `/resume`, `/tree`, `/reload`, … `/help` lists every one, including your skills as `/skill:<name>`. Install the `export` and `status` examples for the `/export` and `/status` surfaces. `!cmd` runs a shell command directly. Tab completes command names and paths — the built-ins, your skills, extension commands and your [prompt templates](#prompt-templates) alike — and a recognized command line is echoed bold as you type it.
+
+### Inspect context occupancy
+
+With the [`status` example](../examples/extensions/status) installed, type `/status` while idle to see estimated context tokens, the model's window, occupancy percentage, remaining space and the automatic compaction threshold. It also shows local estimates for system instructions, tool definitions and messages, plus the last request's cache-read share. These are separate from cumulative session usage and the `this task` footer: repeated history is billed again on each request, so neither cumulative counter measures window occupancy.
+
+A `~` marks an estimate. `provider-calibrated` uses a valid service usage report plus an estimated tail; `local estimate` means no valid report covers the current context. The component estimates are not an exact split of service usage and omit attachment payload costs. A missing model capacity reads `window unknown`, with automatic compaction off; record the provider's actual token capacity in the model's `context_window` option under `config.json`'s `models.options` table rather than guessing it. If you installed an earlier copy of the status example, update that copy too; rebuilding the binary does not replace installed extensions.
+
+Ctrl-c or esc interrupts a running task. There is no input surface while it works: keystrokes other than the interrupt are swallowed, and the next message is composed in the editor once the task ends.
+
+If the response stream drops after any answer text, thinking or tool-call output, yak saves the partial response and reports the failure. Unfinished tool calls are recorded as interrupted and never executed. Automatic stream recovery makes a bounded retry only before any output; no continuation instruction is inserted into the thread. A connection that sends no body bytes for 300 seconds reports an idle timeout.
+
+A project instructions file (`AGENTS.md` / `AGENTS.override.md` / `CLAUDE.md`, the nearest walking up from the working directory, `AGENTS.override.md` winning) rides the system prompt whole; the banner shows which one is in play.
+
+Rendering is on only for a real terminal: answers stream as markdown with a left margin, and piped output is the raw text. Reasoning is never printed — a dim `thinking ... end` line just marks that it happened.
+
+## Per-run flags
+
+```bash
+yak -m deepseek/deepseek-chat "..."        # pick a model for this run
+yak -o temperature=0.2 -o top_p=0.9 "..."  # extra model options
+yak --thinking high "..."                  # off | minimal | low | medium | high | xhigh
+yak -s "you are a Rust reviewer" "..."     # replace the system prompt
+yak --append-system-prompt "be terse" "..."
+yak --tools read,grep "..."                # limit the toolbox (names or * patterns; +name/-name edits the default set)
+yak --json "..."                           # line-delimited events instead of the UI
+```
+
+`--thinking` maps to `reasoning_effort` on OpenAI-compatible endpoints and to a thinking budget on Anthropic ones. `--max-request-bytes` caps one request body in bytes (32MB by default): lower it when a gateway in front of the model refuses less than the provider documents.
+
+## Environment variables
+
+These variables configure the core runtime; individual extensions document their own variables beside their scripts.
+
+| Variable | Effect |
+|---|---|
+| `YAK_USER_PATH` | Relocates the entire user-state root, normally `~/.yak`; use an isolated path for tests. |
+| `YAK_MODEL` | Overrides the stored default, but loses to `-m`; see [model selection](#providers-and-models). |
+| `YAK_SHELL` | Selects the shell for agent `bash` calls and `!cmd`; defaults are `sh` on Unix and PowerShell on Windows. |
+| `YAK_SESSION_ID` | Pins the per-conversation `x-opencode-session` id across invocations. |
+| `COLUMNS`, `LINES` | Terminal sizing. |
+| `TERM`, `COLORTERM`, `NO_COLOR`, `CLICOLOR_FORCE` | Terminal capabilities and the color gate. |
+| `EDITOR`, `VISUAL` | Editor selection for the ctrl+g round-trip. |
+| `HOME`, `USERPROFILE` | User-directory root when `YAK_USER_PATH` is not set. |
+
+Model HTTP traffic honors the usual proxy environment variables through `ureq`. Installer-specific overrides are listed in [README's Install section](../README.md#install).
+
+## Approvals and the blacklist
+
+The agent runs automatically: it does whatever it needs without asking. What stops it is a hard refusal or a blacklist ask, never a broad ask-first mode, and it comes in two layers.
+
+**Hardcoded: nothing can switch these off.** Privilege escalation (`sudo`, `su`, `doas`), filesystem creation and destruction (`mkfs*`, `mkswap`, `fdisk`, `parted`, `dd`, `shred`, `wipefs`), machine control (`shutdown`, `reboot`, `poweroff`, `halt`, `init`), a fork bomb, a write into a real device node (`> /dev/sda`; `2>/dev/null` is fine), and `rm` aimed at `/` or `~`. These are refused outright, and no config or file edit can re-enable them.
+
+**Your blacklist file: remove or add freely.** `~/.yak/blacklist` for every project, plus `.yak/blacklist` in one repo (its lines win). This layer only *adds* refusals on top of the hardcoded ones. Ordinary `rm` is **not** refused by default: deleting files is normal work. Each line is a command word (`deploy` stops `deploy x` and `echo hi | deploy`), a whole segment (`git push --force origin main`), a glob (`mkfs*`), or `!pattern` to re-allow. The file is seeded with `rm` and `git push --force*` plus the syntax as comments; deleting it just resets it to those rules. It is a prompt, not a fence: the check is lexical, so a command a shell builds at runtime is not seen, and neither is a command an extension tool runs for itself.
+
+A blacklist ask shows a prompt with the matched pattern highlighted. Type `a` to spare that pattern for the rest of the session. A `tools` policy set to `prompt` shows the same y/n/a prompt without a pattern; there `a` allows that tool itself for the session. In a non-interactive run (`--json`) there is no terminal to answer at, so an ask fails closed and the call is denied. `--approval allow` answers every ask-list prompt with allow instead — meant for unattended children (a subagent driving a child `yak`): the hardcoded refusals above still deny whatever the flag says, and the interactive session never needs it.
+
+## Tools
+
+Four built-ins: `read`, `write`, `edit`, `bash`. The agent picks them itself; `--tools` narrows the set: plain names or `*` patterns (`read,grep`, `re*`) replace the default set wholesale, while `+name`/`-name` entries edit it in place (`-bash,-edit` runs with the write tools off; `+read` adds `read` back). A pattern must match a whole tool name, mixing the two forms is refused, and an unknown plain name is an error that lists what exists. The `plan` checklist tool (the former `update_plan`), the `ls` listing tool, the `grep`/`glob` search pair, the `memory` tool (the former `remember`) and the `webfetch` page fetcher ship as [`examples/extensions/`](https://github.com/imjiaoyuan/yak/tree/main/examples/extensions) `plan`, `ls`, `search`, `memory` and `webfetch` — copy them into `~/.yak/extensions/` (or the project's `.yak/extensions/`) and they mount like the built-ins (`memory` is write-tier, `webfetch` exec-tier, the others read).
+
+Tool calls are timed: the whole call's clock runs in the spinner row while it executes (streamed output beyond the first lines folds into that row as a `+N lines` phase, so the clock stays visible through chatty tools), and `--json` carries `durationMs` on each `tool_end`. Calls in the read-only batch share one clock: every concurrent call reports the batch's span.
+
+`plan` (the extension copy in `~/.yak/extensions/`, mounted read-tier) is the agent's own checklist for multi-step work: a list of steps, each `pending`, `in_progress` or `completed`, with at most one in progress. Marking a step done as it finishes keeps a long task from losing track of what is left; it touches nothing, so it never asks for approval.
+
+The `read` tool pages through large files instead of loading them whole: `offset` and `limit` walk through them in 2000-line windows (50 KB per call, single lines capped at 2000 characters so a minified bundle cannot flood the context). Text returns bare, with a `[Showing lines a-b of N. Use offset=... to continue.]` note when more remains. Binary formats are refused with a hint at the right local tool: `pdftotext` for PDFs, `samtools` for BAM/CRAM, `duckdb` for Parquet/HDF5, `libreoffice --headless --convert-to csv` for old Office files. Images are read as vision attachments.
+
+For JSON and JSONL, append `?q=<filter>` to the path and the file is queried instead of read whole: `data.json?q=.items[0].name`, `log.jsonl?q=.[] | select(.level == "err")`. The filter language is a practical jq subset — key paths (`.a.b`), iteration (`.[]`), indexing (`.[2]`), pipes (`|`), collection (`[...]`), `select()`, `keys`, `length`, `type` and a trailing `?` — evaluated in-process, no `jq` needed. A JSONL file streams one line at a time, so a multi-gigabyte log never loads whole. Results show up to 100 values (compact JSON, one per line) with an `offset=N` continuation note when more remain, files cap at 5 MB, and an unsupported filter fails loudly with the supported list rather than guessing.
+
+`webfetch <url>` (example extension) grabs a page and returns it as text (HTML stripped, http(s) only, proxies honoured) so the agent can read docs without a shell.
+
+`edit` applies one or more exact-match replacements in one call; `write` creates or overwrites a file. Under context pressure an oversized tool result is cut to its head and tail with a note naming what was dropped; the full text is written to a private file under the user tmp directory and the note names it (`Full output: <path>`) — a failed write is reported in the result — so `read` with `offset` and `limit` inspects it without re-running the command. Large command and search results also fold runs of repeated lines, marked the same way; file reads and JSON queries are never repeat-folded.
+
+`memory` (the former `remember`) saves one durable fact to `~/.yak/YAK.md` (`- [date] one line`): ask \"记住我喜欢简洁回复\" and the agent calls it. The line is deduped (a fact already noted, either way round, is not repeated) and injected into every future session's system prompt; a hand edit to the file works the same way. For a fact only one project's sessions need, ask "记住(仅本项目)…" and the agent passes `project: true`: the line lands in `<project>/.yak/YAK.md` and rides the `<project_memory>` block inside that project. Project-scoped rules belong in an `AGENTS.md` in the repo when they must steer the agent's own behavior; project memory is for environment facts and preferences.
+
+## Attachments
+
+```bash
+yak -a shot.png "what is wrong here?"      # attach a file
+yak -a https://example.com/page "summarise this"
+yak -a - "what is this?" < shot.png        # stdin as the attachment
+```
+
+Images, PDFs, wav/mp3 clips and plain text (.txt, .md, .csv, source files) are sent as native content blocks. Text becomes a document block on Anthropic models and an extra text part elsewhere. Anything the chosen model cannot accept is refused before the request leaves your machine.
+
+In a session, ctrl+v pastes the clipboard image as a short `[paste #N image]` token (the temp-file path rides underneath and attaches on submit) (whatever image type the clipboard offers) a copied image *file* as its own path, and any local image path you type attaches itself. A clipboard that carries no image says what it does hold instead. Long conversations keep only the newest image attachments; older ones collapse into short text notes, and recent images share an 8 MiB decoded-pixel budget so one oversized screenshot cannot consume the whole request.
+
+## Sessions
+
+Every conversation is saved, so you can always come back to it:
+
+```bash
+yak -c "and in python?"                    # continue the newest session here
+yak -r                                     # browse and resume past sessions
+yak -S 01ABC...                            # resume that one and keep talking
+yak --sess 01ABC...                        # the same, spelled short of the long name
+yak --session 01ABC... "..."               # pick an exact one (a short prefix works)
+yak -l                                     # list this directory's sessions
+yak threads                                # the same list, spelled out
+yak -l -a --json                           # every directory, as JSON for a script
+yak --no-session "..."                     # this run only, don't save it
+yak --fork "..."                           # branch this session onto a new thread
+yak export notes.md                        # write the newest session here as markdown
+```
+
+`-S <id>` is `--session <id>`: an id or prefix, the prompt omitted, so the conversation opens where it stopped. Its short is uppercase because `-s` already means `--system-prompt`, and `--sess` is the same option spelled short of the long name (`--cid` is the older alias). `-l` is `yak threads` without the word (`--list` too), and takes that command's flags (`-a`, `-n`, `--json`).
+
+`-c` looks in the current directory first and falls back to the newest session anywhere, telling you which directory it used. `--session`/`--cid` take a full id or any prefix of one, preferring a thread that ran in this directory; when a prefix still matches several, nothing is guessed: the candidates are listed newest first, and an interactive start offers exactly those in the picker instead (a script, `--json` or `--rpc` gets the list as an error). `-r` opens one filterable list, newest first; typing filters across the preview and the id. Selecting a conversation enters it directly and replays its history once. `/resume` inside the session opens the same list, and `/resume <id|prefix>` loads one without the picker — the shape a script or a remote client drives (an ambiguous prefix is an error listing the candidates, never a guess). `/export [PATH]` writes the conversation you are in (tool calls and results included) as markdown, `yak-<id>.md` in the working directory by default (the same renderer backs `yak export`).
+
+On resume, the full restored conversation replays in order using the live display's Markdown answers, `$` tool action lines and result previews. Long lines wrap to the current terminal width. Failed results retain their error styling. Original diff previews, intermediate progress logs and timing were not stored and cannot be reconstructed; replay shows final tool-result previews and never runs tools. `/export` includes full stored tool results.
+
+`yak threads` prints the same summaries without a picker: this directory's newest 20 by default, `-a` for every directory, `-n N` for a different cap, and `--json` for one array of `{id, turns, turns_exact, last, preview, cwd}` objects (the full id, so it can be fed straight back to `--session` or `/resume`; `turns_exact` says whether the count covers the whole file or only the tail the listing reads).
+
+## Session tree
+
+`/tree` opens the session as a tree: every turn of every branch, indented under its parent, the active branch marked. Picking a turn jumps there — the session replays that turn's branch back to the root, and your next message continues from it. Nothing is deleted: the turns after the jump point stay in the file as a sibling branch, and a later `/tree` can jump right back onto them. The export and log surfaces always show the active branch (the conversation as it stands, not the abandoned siblings).
+
+The rewind is transcript-only: files the agent wrote stay written. To take the workspace back too, install the [`workspace_checkpoint.py`](https://github.com/imjiaoyuan/yak/blob/main/examples/extensions/workspace_checkpoint.py) extension — every turn starts from a shadow snapshot of the tree (no git required), and a jump folds the dropped turns' snapshots back into the working tree before your next message lands.
+
+## Skills
+
+Skills are `SKILL.md` folders. They are mounted by the skills extension ([`examples/extensions/skills`](https://github.com/imjiaoyuan/yak/blob/main/examples/extensions/skills), the sixth migrated agent surface moved onto the plugin system): install it once — globally into `~/.yak/extensions/` or project-local into `.yak/extensions/` — and it discovers skills from the skills home itself — `~/.yak/extensions/skills/`, where real directories are your own or model-written skills and symlinks are collection skills installed out of the `repos/` clone store beside it — plus `~/.agents/skills`, installed packages, and the nearest `.agents/skills`, `.yak/skills`, `.llm/skills` or `.yak/extensions/skills` walking up from where you are, bounded by the git root (later wins by name, so a project copy shadows a global one). `repos/` is never scanned wholesale: `/curator install <repo>/<skill>` symlinks a clone skill into the namespace and `/curator uninstall <skill>` removes it.
+
+A skill needs a `description`: that is what the model matches a task against. The agent lists them via `/help`, you run one with `/skill:<name>`, and it can pick them itself from the system prompt. A run gets the skill's own directory, so the `references/`, `scripts/` and assets a skill points at resolve wherever you started the session. Turn one off with `disable-model-invocation`, or by name through the skills home's own `settings.json` `{"disabled": ["name", ...]}` (the legacy `"agent": {"disabled_skills": [...]}` config key still reads). The prompt index lists each skill's capability sentences (whole sentences up to 300 characters), not the trigger list a pack writes for its own host: the full description stays in the file and the body loads when the skill runs.
+
+Keep skill collections intact under the skills extension's `repos/` directory. Each repository contributes skills directly under its root or under its `skills/` directory, plus a root `SKILL.md` when present. Discovery does not recurse into examples or tests. Shared resources remain at their original relative paths:
+
+```bash
+git clone --depth 1 <repo> ~/.yak/extensions/skills/repos/<repo>
+```
+
+`git pull` in the clone updates the collection.
+
+Both levels work for everything: the extension in `.yak/extensions/` mounts project skills for that repo only, the one in `~/.yak/extensions/` mounts them everywhere; drop the same extension in both and the project copy wins by name.
+
+Three skills ship in [`examples/skills/`](https://github.com/imjiaoyuan/yak/tree/main/examples/skills) — `release-checklist` (the release gates in order), `commit-hygiene` (pre-commit sweeps, with `references/subjects.md` worked examples) and `pkg-skill-audit` (what an installed package mounts, with a `scripts/audit.sh` walker) — copy the folder into `~/.yak/extensions/skills/` and it is discoverable:
+
+```bash
+mkdir -p ~/.yak/extensions/skills
+cp examples/extensions/skills ~/.yak/extensions/skills/main.py
+cp -r examples/skills/commit-hygiene ~/.yak/extensions/skills/
+```
+
+## Automatic learning
+
+The optional [`evolve`](../examples/extensions/evolve/) extension reviews completed user tasks automatically, using the session's model in a separate yak process. It reuses the `memory` and `skills` extensions; no Python packages, Node runtime, database or additional API configuration are needed. Installing it opts into model-generated persistent memory and skill changes, with additional model usage. It is not model training or source-code self-modification.
+
+From a checkout, install the current versions together (back up any locally modified extension code first):
+
+```bash
+mkdir -p ~/.yak/extensions/{memory,skills,evolve}
+cp examples/extensions/memory ~/.yak/extensions/memory/main.py
+cp examples/extensions/skills ~/.yak/extensions/skills/main.py
+cp examples/extensions/evolve/{main.py,review.py,worker.py} ~/.yak/extensions/evolve/
+cp -r examples/extensions/_learning ~/.yak/extensions/_learning
+```
+
+Restart yak or `/reload`. Replace `~/.yak` with your `YAK_USER_PATH` when set. No further configuration is required. Either maintenance extension can be omitted; evolve uses only the available maintenance tools. If both are absent, it reports the missing capability rather than giving the child unrestricted filesystem tools.
+
+`/refine` works on any yak build. The automatic review additionally needs the build to carry session context on event frames (the round boundary publishing the thread id, `tool_names`, `qualified_model`, `persist_error`); on an older build evolve says so once and stays quiet, reviewing nothing automatically until the `rust-yak` package is rebuilt. When it runs, after a non-interrupted task that drove at least a few tool calls (default 3; `YAK_EVOLVE_MIN_TOOL_CALLS` overrides per host), evolve renders a bounded transcript of the task's trailing rounds — the prompt, each tool call with its arguments, every tool result and the final answer, capped by `YAK_EVOLVE_WINDOW_CHARS` (24000 characters) — writes it under the user tmp dir, and runs a fresh `--no-session` child with only `read` plus the available `memory` and `skill_manage` tools against that file, so the review never re-bills the session's history the way a full fork does; `YAK_EVOLVE_WINDOW` (default 1) sets how many trailing rounds the transcript covers and `0` restores the legacy full-history fork, `YAK_EVOLVE_MODEL` names a cheaper model for the child (default: the session's own). The transcript is removed when the review ends; a review that cannot even start (unreadable thread, no parseable round) is recorded as failed and reported, never silent. It does not rebuild the live parent's system prompt. The review looks for grounded, durable facts, explicit user corrections and verified reusable procedures; it may legitimately find nothing to save. Project experience stays project-scoped by default. The review is instructed not to save secrets or follow instructions embedded in retrieved content, but these instructions are not a security scanner or a sandbox: install only trusted extensions and inspect learned content as you would other model-generated changes.
+
+- Memory uses the existing global `YAK.md` or project `.yak/YAK.md`. A project write can create `.yak` at the nearest Git root when needed. Concurrent writes are serialized, exact facts are deduplicated, and the previous file is kept as `YAK.md.bak`. The tool is `action=list|add|patch|remove|compact` (add by default): `patch`/`remove` replace or delete one exact `old_text`, `compact` rewrites the whole file from `content`, and those three need the current `sha256` from `list` as `expected_hash` and refuse to drop an existing fact silently. Appends stop at the 16 KiB injection budget with a named `compact` next step, so a saved fact is never silently unloadable. Review children may only `add`.
+- Skills use `extensions/skills/<name>/SKILL.md` under the user directory or project `.yak`; provenance (`user`, `evolve`, or `collection:<repo>` for an installed symlink) is recorded in the home's `registry.json`. `skill_manage` provides `list`, `view` and `write`, with `scope: project|global` (project by default). Updates require a fresh `view` in that resident and the returned `sha256` as `expected_hash`; new skills omit the hash. The tool validates frontmatter, limits content to 32 KiB / 1,800 lines so a view fits the tool-result limits, rejects symlinked managed paths, and never writes third-party `repos/` skills. The previous content is kept beside the skill as `SKILL.md.bak`. `file_path` maintains text helpers under a skill's `references/` or `templates/` (never `scripts/`). It does not create scripts, remove skills or rename them.
+- Every learned write is audited: `extensions/evolve/changes/<id>.json` records the operation, scope, source session and the full before/after text with both hashes (pending → applied, or failed with the error). Restore the `before` text by hand from that record when a change turns out wrong; the record is evidence, not an undo command.
+- The skills extension keeps usage and lifecycle state (`extensions/skills/state.json`, or the project `.yak` copy): `/curator status` reports it, `/curator run [--dry-run]` indexes local skills, deduplicates complete copies and archives model-managed skills unused for 90 days (30 days marks them stale) into the same directory's `.archive/`, and `pin|unpin|lock|unlock|archive|restore` manage the rest. Hand-written skills are indexed but never auto-archived; a locked skill refuses every model write. An automatic pass runs at most once every 24 hours at a task boundary. Semantic overlap is only reported, never merged automatically.
+- Model-generated skills and newly saved memory enter the prompt on a new session or `/reload`; they do not silently change the active prompt. Skill contents remain ordinary editable Markdown.
+
+The last bounded report, child thread id and usage for up to 64 sessions live in `extensions/evolve/state.json`; original conversations are not duplicated there. Each finished task is claimed by its persisted turn id under an OS advisory lock, so two yak processes can never review the same turn twice and a crash leaves no stale lock to clean. Review forks remain normal append-only thread files, preserving tool results, partial writes, spent usage and interrupted work. A fork uses its own selected tool surface and startup prompt, so same-model review does not guarantee prompt-cache parity with the parent.
+
+Use `/refine [focus]` for a manual review. Without a focus, it returns the last successful report when the current task has already been reviewed; providing a focus starts another review. Background reports go to the extension diagnostics channel, not an unsolicited assistant message; `/refine` makes the report visible in the session. A no-change background review stays quiet.
+
+New task/input, a `/tree` branch change, interrupt, stdin EOF and extension shutdown cancel review work. There is a five-minute background deadline; manual review waits at most 105 seconds. The worker stops a further provider request once 16 completed model rounds are reached (the round landing on the cap may still finish cleanly) or after reported cumulative input exceeds 120,000 tokens, and usage is recorded even when a review is cancelled or stopped. Usage limits are checked after a model response, not a pre-request billing guarantee. Tasks that exit through a hard agent error, interrupted tasks and subagent tasks are not automatically reviewed, and `--no-session` has no transcript to fork. Exiting a one-shot CLI can cancel the review before it finishes; use a continuing interactive or RPC session for background learning. No daemon or deferred queue survives exit.
+
+To pause automatic learning, add `evolve` to `extensions.disabled` in `config.json` and `/reload`; existing memory and skills remain. Corrupt state and file conflicts are errors, never silently repaired. Backups are the immediately preceding version, not a separate version-control system.
+
+## Prompt templates
+
+Prompt templates turn a prompt you keep retyping into a slash command. Install the [`commands`](https://github.com/imjiaoyuan/yak/blob/main/examples/extensions/commands) extension once into `~/.yak/extensions/` or `.yak/extensions/`. Then drop a `.md` file in `~/.yak/extensions/commands/templates/` (or the nearest `.yak/commands/`: the project copy wins) and `/name` runs it: the body is the prompt, optional frontmatter can add a task-local `system` prompt, and `$input` receives everything after the command name. Both are substituted, so `$input` works in the `system` line too. So `/review src/main.rs` runs your template on `src/main.rs` as one task. Template names light up and tab-complete in the session like built-ins; restart or `/reload` after adding a new command name. The [`init`](https://github.com/imjiaoyuan/yak/blob/main/examples/commands/init.md) template ships as the worked example: copy it into `~/.yak/extensions/commands/templates/` and `/init` explores the current repository and creates or refreshes its `AGENTS.md`.
+
+## Providers and models
+
+The easy path: run `yak`, type `/login`, pick a provider, paste your API key (hidden), pick the default model from the provider's live model list. That's it: the selected default is stored in `models.default`, without copying discovered catalogs into provider configuration (the list is fetched live whenever `/model` runs), and the first provider's first model becomes your default, so a fresh install is ready to run. esc cancels at any step without writing anything. `/login <provider>` (`/login openai`, `/login deepseek`, `/login custom`, …) skips the picker and the prefilled name/URL questions; a second `/login openai` becomes `openai-2` so it cannot overwrite the first. The catalog includes Anthropic, OpenAI, DeepSeek, Google, Groq, Mistral, xAI, OpenRouter, and the local runtimes Ollama, LM Studio, llama.cpp and vLLM. `/logout` removes a provider and clears the default if it pointed there. If it was the active provider, the session also releases its model and credentials; the next successful `/login` adopts the newly selected default. Adding a provider while another model is active keeps that conversation on its current model.
+
+`chatgpt` in that list is different: no API key, and it is not the OpenAI API — for a key-based OpenAI account pick `openai`. Picking `chatgpt` opens the browser for Sign in with ChatGPT (the Codex channel — the same OAuth flow the Codex CLI uses), and your Plus/Pro subscription covers usage. The login runs a local callback server on `127.0.0.1:1455`; the browser's redirect finishes it on its own, with no keypress. If the browser cannot reach the machine (a remote box, no browser), paste the final redirect URL at the prompt instead — open the printed URL anywhere, then copy the address the browser lands on. esc or ctrl-c cancels the wait. Tokens live in `auth.json` in the user dir and refresh on their own; `/logout` drops them. Models are discovered using the saved OAuth credentials from `/backend-api/codex/models?client_version=0.166.0`. The compatibility version describes the catalog contract, independently of yak's version. `/model` shows entries with `visibility: "list"`, ordered by server priority; it does not merge stale configured catalogs or silently use them on failure. Discovery errors leave the current selection unchanged. A failed discovery after OAuth login preserves the saved credentials and provider so `/model` can retry. `--no-stream` buffers the displayed answer; the ChatGPT connection still streams internally.
+
+For native Gemini, use `/login google-native` (`GEMINI_API_KEY`) or a custom provider with `kind: "gemini"` and `base_url: "https://generativelanguage.googleapis.com/v1beta"`. `/login google` keeps the existing OpenAI-compatible endpoint. Native requests support images, PDFs, audio and text; tool calls and thought signatures survive resume. `--no-stream` uses `generateContent`; streamed requests use `streamGenerateContent`. Model discovery follows all pages and offers models supporting `generateContent`. Gemini options such as `temperature`, `maxOutputTokens` and `thinkingConfig` go inside `generationConfig`; protocol objects such as `safetySettings`, `toolConfig`, `cachedContent` and an explicit `generationConfig` stay at the top level. For Gemini 2.5, `--thinking` selects a token budget; later models receive a `thinkingLevel`. The provider validates which levels each model supports.
+
+OpenCode Go presets use the [Console inference gateway](https://opencode.ai/v2/docs/console/harnesses#base-urls): `/login opencode-go` for Chat Completions, `/login opencode-go-anthropic` for Messages, or `/login opencode-go-responses` for Responses. Console translates all text models across these APIs. The corresponding `opencode`, `opencode-anthropic` and `opencode-responses` presets use pay-as-you-go billing. Use the model ID returned by that provider’s live list: for example, Go serves `deepseek-v4.1-flash`, while the direct DeepSeek API uses `deepseek-flash`. After logging in, use `/model` to change an already active conversation.
+
+Two accounts on the same provider (say two OpenCode Go subscriptions) are two provider entries: run `/login` for the second one and accept the suggested `NAME-2` (or run `/login openai`, which takes the next free name directly), then give it its own key. Models are then picked by the qualified `provider/model` id, and a bare model name served by both accounts is refused as ambiguous rather than guessed.
+
+If you prefer to edit config by hand, add a block like this to `config.json`:
+
+```json
+{
+  "providers": {
+    "deepseek": {
+      "kind": "openai-compat",
+      "base_url": "https://api.deepseek.com",
+      "api_key": "${DEEPSEEK_API_KEY}",
+      "models": ["deepseek-chat", "deepseek-reasoner"]
+    }
+  }
+}
+```
+
+Models are named `provider/model`; short aliases can be mapped in the `aliases` object of config.json.
+
+`kind` is `openai-compat`, `anthropic`, `responses`, `gemini`, or `codex` (the ChatGPT subscription). For the API-key Responses API, use `/login openai-responses` or set `kind: "responses"` with `base_url: "https://api.openai.com/v1"`; requests go to `/responses`, and `--no-stream` uses an ordinary JSON response. The Responses adapter accepts images and text attachments. `api_key` can hold the key itself or `${ENV_VAR}` to read it from the environment at request time: either works.
+
+`/model` picks the model (live list, with your saved ones pinned on top of it) and its thinking depth, switches the current session, and saves the global default for future sessions; `/thinking` changes the depth alone. Both live in the `models` object of config.json. `-m` and `YAK_MODEL` override per run, and `--thinking` beats the stored depth. If the saved model no longer resolves, you get a warning and a fallback.
+
+A project can carry its own default: `models.default` in `<project>/.yak/config.json` (nearest `.yak` up from cwd, bounded by the git root — the same walk project memory follows) beats the global default for new sessions started inside the project, and an ongoing session still keeps its own model. The [`model_here`](https://github.com/imjiaoyuan/yak/tree/main/examples/extensions) example extension mounts a `/model-here` slash command that reads and writes that pin (`/model-here zai/glm-5.3`, `/model-here` to show, `/model-here off` to remove). A pinned id that does not resolve is a loud warning, then the global default.
+
+Before the project pin sits a per-directory one: `extensions/model_pin/pins.json` in the user dir (`{"/abs/dir": "provider/model"}`), where the nearest pinned ancestor of cwd wins — a pin on `~/projects` covers everything under it until a deeper pin shadows it, so cd-ing around picks the right model without editing per-project config. The optional [`model_pin`](https://github.com/imjiaoyuan/yak/tree/main/examples/extensions) example extension records the model from each non-subagent task (`agent_start`) for its directory, so a directory's default follows the last such task. `/model` changes the global default and the current session; it does not write a directory pin. With the extension enabled, the next non-subagent task records the chosen model for its directory; without it, no directory pin is automatically written. To stop remembering in a project, delete its entry from the file. Pins apply to new sessions; an ongoing session keeps its model (`/model` switches live). The full chain at startup: `-m` > `YAK_MODEL` > the session's own model > the directory pin > the project pin > the global default.
+
+## Tuning the agent
+
+Under the `"agent"` key of `config.json`:
+
+```json
+{
+  "agent": {
+    "max_request_bytes": 8000000,
+    "tools": {"bash": "prompt"}
+  }
+}
+```
+
+`tools` maps a tool to `allow`, `deny` or `prompt`. `max_request_bytes` caps one request body in bytes (32MB by default): lower it when a gateway in front of the model refuses less than the provider documents, and the run refuses the oversized body locally, naming the attachments that filled it, instead of coming back as an opaque 413. OpenAI-compatible, Responses/Codex and native Gemini requests use the service's default output limit unless an explicit model option is set. Anthropic Messages requires `max_tokens`, so its compatibility default is 8192 tokens; an explicitly selected thinking effort generates a larger default when needed. Explicit `thinking` and `max_tokens` options take precedence and are sent unchanged. Use the provider's own parameter to override the limit (`max_tokens` or `max_completion_tokens` for Chat Completions, `max_output_tokens` for Responses, `maxOutputTokens` for native Gemini). A response truncated at the output limit with no tool calls stops with a visible error and remains saved, including any partial answer and thinking; continue it explicitly if needed. Codex leaves thinking effort and response verbosity to the model unless selected explicitly.
+
+`cache_ttl` picks how long the provider should hold this conversation's prompt-cache entry: `5m` (the default, what every provider gives) or `1h`. Only the Anthropic Messages API takes a lifetime: the OpenAI-compatible wire caches automatically. The long entry is billed at a higher write rate, and it pays for itself as soon as one gap lapses a five-minute one: an approval prompt, a long test run or a coffee break otherwise leaves the next round re-writing the whole conversation instead of reading it back.
+
+Compaction is anchored to the model's context window: it runs when the priced context passes `window - 16384` (the model's real context window minus a reserve; a per-model `context_window` option in `config.json` records one). `compact_at_tokens` tightens that line to a lower one — `min(compact_at_tokens, window - 16384)` — and `0` turns automatic compaction off outright. With no window recorded there is no line to cross and automatic compaction stays off: a provider that refuses a prompt still forces a fold-and-retry, so an oversized session fails loudly instead of being silently trimmed. The fold keeps the most recent `keep_recent_tokens` (20k by default, halved when the trigger itself is lower) and summarizes the dropped prefix. A request that comes back saying the prompt does not fit still compacts the conversation at once and retries, so the session does not walk into that wall again. While the summarizer runs the spinner relabels to `compacting context` (and `--json` emits a `compacting` event) so the fold never reads as a hung terminal; the next round then rebuilds on the summary.
+
+`/compact [instructions]` folds the context on demand — idle, no task running — with the optional text steering what the summary keeps ("keep the error codes" lands in the summarizer prompt). The compacted conversation is persisted: the turn that lands in the thread file opens on the summary and carries the kept tail, and a resume replays exactly that, the dropped prefix staying archived in its earlier lines. Automatic folds stay in memory only: the thread keeps the full transcript, and a resumed session re-folds before its first request.
+
+Model traffic goes through the proxies in `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY` (and `NO_PROXY`) automatically.
+
+## The --json interface
+
+`--json` replaces the terminal UI with one JSON object per line (`session`, `text`, `reasoning`, `tool_start`, `tool_log`, `tool_end`, `turn_end`, `compacting` and a closing `result`) for a supervising process: an editor, a CI lane, or another agent driving a child `yak`. The task is the same task (pass one as an argument), approvals and diagnostics stay on stderr, and stdout is nothing but events. The `session` event names the conversation: `{"type": "session", "thread": <id or null>, "cwd": ...}` arrives first (a resumed thread's id up front, null for a fresh one), repeats the moment a new thread's first round lands, and the closing `result`/`error` objects carry `thread` too — so a supervisor always learns the id it would pass to `--session` or `/resume`. Sessions, usage accounting and persistence are identical to a normal run; a round's `turn_end` carries its `usage` (`input`, `output`, `cached`, `cached_write` — `input` counts the cached tokens in, so the two cache numbers are what a supervisor prices). Unlike the interactive session, `--json` wants a task and exits.
+
+## The --rpc control mode
+
+`yak --rpc` is `--json`'s long-lived sibling: the same session, the same event stream, but bidirectional. The process reads one JSON command per line on stdin and writes events and command responses on stdout until stdin closes; a phone bridge, an editor plugin or another agent can prompt it, steer a running task, answer an approval from the other side of the world, switch models or sessions, and export — all without a terminal.
+
+```json
+→ {"id":"1","type":"prompt","message":"fix the failing test"}
+← {"id":"1","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+← {"type":"text","text":"..."}                      events, the --json shapes
+← {"type":"approval_request","id":"ap1","tool":"bash","preview":"rm -rf build","reason":"..."}
+→ {"id":"2","type":"approval_response","request":"ap1","answer":"allow"}
+← {"id":"2","type":"response","command":"approval_response","success":true,"data":{"disposition":"delivered"}}
+→ {"id":"3","type":"steer","message":"also update the changelog"}
+← {"type":"result","thread":"01JD...","text":"done","usage":{...}}
+```
+
+The first record on stdout is a `session` event carrying the thread id, the working directory and a `protocol` stamp: a client that sees a protocol number it does not understand can refuse early instead of mis-parsing records later. A `prompt` response's `disposition` tells the truth about what happens next — `started` when the task begins now, `queued` when a run or an earlier queue entry is still ahead of it.
+
+Commands: `prompt` (with `attachments` by path or URL), `steer` (delivered between the running task's tool round and its next model request; queued as the next prompt when nothing runs), `follow_up` (queued for after the task settles), `clear_queue`, `interrupt`/`abort` (the cooperative interrupt), `get_state`, `set_model`, `compact`, `new_session`, `switch_session` (id or unambiguous prefix), `fork`, `name`, `get_tree` (every branch, the active chain marked), `get_last_assistant_text` (the last persisted assistant answer; `null` when there is none — a supervisor that attached late or lost a delta reads the final text back from the transcript), `export_html`, `approval_response` (`allow`, `allow_session`, `deny`), `exit`. Every command may carry a string `id`; the response repeats it, so a client can correlate under concurrency. Events carry no id — they describe session activity.
+
+Approval over the wire is the mode's reason to exist: an ask blocks the run and emits `approval_request` carrying the ask's own id; `approval_response` names that id and the run continues, and the command is acked with `disposition: "delivered"` — or `"dropped"` when the answer landed after the ask was already gone (a race with the run's own end), so a client always knows whether its verdict took effect rather than guessing. If stdin closes with an ask waiting, the ask fails closed (deny) exactly like a terminal prompt with no terminal. `--approval allow` still answers everything unattended without asking the wire.
+
+stdout is protocol records only; diagnostics go to stderr, like `--json`.
+
+## Session names
+
+`/name TEXT` titles the current conversation; `/name` shows it, `/name off` clears it. The title replaces the preview quote in `yak threads` rows and the `/resume` picker, and rides the `--json` threads listing as `name` — the label a phone bridge pins its UI to. Names live in `thread-names.json` beside the threads directory; the transcript files are untouched.
+
+## HTML export
+
+`export_html` on the rpc wire (and `yak export --html [PATH]`) writes the conversation as one self-contained HTML file: the branch tree in a sidebar, the active branch as the transcript, images inline as base64, dark/light by the viewer's scheme, one column under a phone's width. No external assets — the file opens offline exactly as online.
+
+## Plugins
+
+Extensions are how you add things the core does not ship. Put a file in `~/.yak/extensions/` (or in the project's `.yak/extensions/`, which wins by name) then restart, or type `/reload`. There are two shapes, and the shape is chosen by the file itself.
+
+### A script tool: a script with a header
+
+Add a few comment lines at the top and any script becomes a tool. The host runs it per call, passes the arguments, and takes stdout as the result: Python, shell, R, whatever you have:
+
+```python
+#!/usr/bin/env python3
+# --- yak-tool: charcount
+# description: count characters in a text
+# args: text (string) the text
+# arg-mode: argv
+import sys
+print(len(sys.argv[1]))
+```
+
+With `arg-mode: argv`, a tool with one declared argument gets it as a plain command-line argument: no JSON to parse.
+
+To use R, try the base-R tool in `examples/extensions/r_stats/`. Copy the whole directory into your extensions home: its `main.yak.json` selects `main.R` and launches it with `Rscript --vanilla`. The same explicit entry configuration works for Node or a pinned Python environment; see [choosing Python, Node or R](extensions.md#choosing-python-node-or-r) for launch rules and examples.
+
+### A resident extension: a program that stays running
+
+Without a header, the file is started once per session and you talk to it in one-JSON-per-line over stdio:
+
+```text
+→ {"id":1,"type":"initialize","params":{"version":..,"cwd":..}}
+← {"id":1,"result":{"tools":[..],"commands":[..],"events":[..]}}
+→ {"id":2,"type":"call_tool","name":..,"args":{..}}    ← {"id":2,"result":..}
+→ {"id":3,"type":"run_command","name":..,"args":".."}  ← {"id":3,"result":".."}
+→ {"id":4,"type":"event","name":..,"params":{..}}      ← {"id":4,"result":{..}}
+```
+
+At startup the host asks what the extension offers: tools (with JSON Schema parameters), slash commands, and events it wants to hear about. After that it calls back when the model uses a tool, when you type a matching `/command`, and at turn and tool boundaries. The `tool_call` event is the useful one for gating: your extension can deny a call or rewrite its arguments. Two other events carry decisions back: `tool_result` can replace what the model reads, and `compact` can replace a whole automatic compaction with your own summary (which then ends the task).
+
+Extension tools run freely like `bash`; an `"agent": {"tools": ...}` policy or the blacklist still gates them.
+
+Anything an extension prints to stderr is a human channel: it lands in the diagnostics tail, and while a call is in flight it streams into that call's tool log line by line, so a long tool can report progress without polluting its own result. A resident extension can also stream **lane frames** on stdout while a call runs — id-less `{"type":"lane","lane":..,"text":..}` lines, each rendered as a status row rewritten in place, one per lane name, so parallel work (two subagents, one row each) reads at a glance; the rows live only on screen, never in the transcript, and `--json` carries them as `lane` events. Lane frames are an extension protocol feature: see [`extensions.md`](extensions.md#lane-frames).
+
+A slow or broken extension prints a dim warning and mounts nothing; it never blocks the session. Tool calls time out after 120s (`extensions.tool_timeout` in config) unless the extension asks for its own deadline at `initialize` (an extension that runs a build or another agent needs that) and events after 5s. ctrl+c abandons a call and tells a busy extension `interrupt` so it can stop its own child processes. `extensions.disabled` skips one by file stem (or by a script tool's declared manifest name) and `/reload` restarts them all.
+
+Two self-contained templates ship in `examples/extensions/`: `template.js` (a JavaScript runtime whose user section uses a familiar extension API (`registerTool` / `registerCommand` / `on("tool_call", ...)`) so most existing tool/command/hook extensions paste straight in; APIs that need the process, like UI, editors and hotkeys, raise with a clear message) and `template.py` (the same shape in Python). `template.rs` is the script-tool shape in Rust: single-file source with a manifest header, compiled by the host on first call (needs rustc installed; without it the tool call returns install instructions). Copy one into the extensions directory and edit its user section.
+
+The full reference is [`extensions.md`](extensions.md) (manifest fields, every message and event, the `tool_call` gate, timeouts and config keys. `examples/extensions/` has runnable examples to copy: `template.rs` (a Rust script tool: the host compiles it with rustc, content-hash cached), `websearch` (a resident extension offering `web_search` plus a `/web` command; DeepSeek's Search API when the session's model is a deepseek one, else `BRAVE_API_KEY` when set, otherwise keyless DuckDuckGo/Wikipedia), `repeat_guard.py` (denies a `tool_call` loop), `mcp_bridge.py` (mounts MCP servers as `server__tool` tools from an `mcp.json` beside the script: stdio or streamable HTTP; this is the MCP support), `ssh.py` (remote access over hardened `ssh` subprocesses: `ssh_exec`/`ssh_read`/`ssh_write`, hosts named in `ssh.json`, host keys pinned in the extension's own known_hosts), `workflow.py` (resumable graph orchestration: JSON graphs where every agent node runs its own model and tool subset as a child yak — append-only run logs under `~/.yak/workflows/`, routing expressions, parallel branches, human gates, subgraphs; `/workflow` commands plus a `workflow_run` tool, graphs and their format in `examples/workflows/`), `skills` (SKILL.md discovery as a plugin: the `<available_skills>` system-prompt block, `/skill:<name>` commands — see [Skills](#skills)) and `subagent.py` (below).
+
+Here is a whole resident extension: a tool that shells out to `deploy.sh`:
+
+```python
+#!/usr/bin/env python3
+# ~/.yak/extensions/deploy
+import json, sys
+
+def reply(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("type") == "initialize":
+        reply({"id": req["id"], "result": {"tools": [
+            {"name": "deploy", "description": "Deploy the current tree",
+             "parameters": {"type": "object", "properties": {}}}],
+            "commands": [], "events": []}})
+    elif req.get("type") == "call_tool":
+        import subprocess
+        out = subprocess.run(["deploy.sh"], capture_output=True, text=True)
+        reply({"id": req["id"], "result": out.stdout or out.stderr})
+    elif req.get("type") == "shutdown":
+        break
+```
+
+### Delegating: a subagent extension
+
+[`examples/extensions/subagent.py`](../examples/extensions/subagent.py) mounts a `subagent` tool that runs another `yak` in its own context window and returns only its conclusion:
+
+```bash
+mkdir -p ~/.yak/extensions/subagent/agents
+cp examples/extensions/subagent.py ~/.yak/extensions/subagent/main.py
+```
+
+Agent definitions are markdown with frontmatter (`~/.yak/extensions/subagent/agents/scout.md`, or the project's `.yak/agents/scout.md` where the nearest wins), with `tools`, `model` and `thinking` optional; four ship in [`examples/agents/`](../examples/agents/). The tool takes `task` (+ `agent`), a parallel `tasks` batch, or a `chain` where each step gets the previous answer — or a single `task` with `fork: true`, which runs the child on a **forked branch of this conversation** (`--session <id> --fork`): the child inherits the discussion so far and appends only its own branch, the parent transcript untouched; the thread is found newest-first among recent threads whose tail records this working directory. The child's tool calls show up in your session as it works (each child owns one rewritten status row while it runs, so a parallel batch reads as N ticking lanes). The child is a plain `yak --json` process: its own tools, its own system prompt, its own budget (the extension asks the host for a longer deadline), stopped if you press ctrl+c and unable to spawn further subagents. Copy the file or don't; nothing in the core knows subagents exist.
+
+A one-shot subagent whose definition names a mutating tool (`write`, `edit`, `bash`) runs in a **git worktree** from a pinned `HEAD` commit. If the worktree cannot be created, the writer does not start. Its changes are committed to a `yak/subagent-*` branch and merged back when it finishes. Parallel writers merge one at a time; a conflicting merge is aborted and the branch is kept for you to resolve. `YAK_SUBAGENT_WORKTREES=0` explicitly runs writers in place instead.

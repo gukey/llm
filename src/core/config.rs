@@ -16,9 +16,19 @@ pub struct Config {
     #[serde(default)]
     pub providers: BTreeMap<String, Provider>,
     /// resolved aliases off the same bytes, so per-model resolution does
-    /// not re-read the file (see `load` — one read, two parses)
+    /// not re-read the file (see `load` — one read, all the side tables)
     #[serde(skip)]
     pub aliases: BTreeMap<String, String>,
+    /// the `models.default` string, carried so model resolution does not
+    /// re-read the file for it
+    #[serde(skip)]
+    pub default_model: Option<String>,
+    /// the `models.thinking` string riding the default model
+    #[serde(skip)]
+    pub default_thinking: Option<String>,
+    /// the per-model `models.options` table, resolved once at `load`
+    #[serde(skip)]
+    pub model_options: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -27,28 +37,73 @@ pub struct Provider {
     pub base_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
 }
 
-/// Platform user directory: LLM_USER_PATH env override, else ~/.llm
-/// (matching the project-level .llm/ convention). Resolved once per process:
+/// Platform user directory: YAK_USER_PATH env override, else ~/.yak
+/// (matching the project-level .yak/ convention). Resolved once per process:
 /// the env never changes mid-run (no code writes it) and the directory is
 /// created on first use, so the ~20 call sites — several per request — pay
 /// neither the env lookup nor the `create_dir_all` syscall again.
+///
+/// The rename from `llm` left the old `~/.llm` behind: when that directory
+/// exists and `~/.yak` does not, it is renamed wholesale (one `fs::rename`,
+/// contents ride along) before anything looks inside, with a stderr line
+/// naming the move — silent data relocation is the one thing a user must
+/// always be told about. An explicit YAK_USER_PATH skips the migration:
+/// it names its own root.
 pub fn user_dir() -> PathBuf {
     static DIR: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
-        let path = match std::env::var_os("LLM_USER_PATH") {
+        let path = match std::env::var_os("YAK_USER_PATH") {
             Some(dir) => PathBuf::from(dir),
-            None => match crate::core::paths::home_dir() {
-                Some(home) => home.join(".llm"),
-                None => PathBuf::from(".llm"),
-            },
+            None => {
+                let home = crate::core::paths::home_dir();
+                if let Some(h) = &home {
+                    match migrate_llm_dir(h) {
+                        Ok(true) => eprintln!(
+                            "Migrated {} -> {} (one-time rename from the llm era)",
+                            h.join(".llm").display(),
+                            h.join(".yak").display()
+                        ),
+                        Err(e) => eprintln!(
+                            "Warning: found {} but cannot migrate it to {}: {e} \u{2014} \
+                             continuing with a fresh {}",
+                            h.join(".llm").display(),
+                            h.join(".yak").display(),
+                            h.join(".yak").display()
+                        ),
+                        Ok(false) => {}
+                    }
+                }
+                match home {
+                    Some(home) => home.join(".yak"),
+                    None => PathBuf::from(".yak"),
+                }
+            }
         };
-        let _ = fs::create_dir_all(&path);
+        // the user dir is private by construction: owner-only (0700), so a
+        // shared machine cannot list the transcripts or read the keys
+        let _ = crate::core::fsx::create_private_dir_all(&path);
         path
     });
     DIR.clone()
+}
+
+/// The one-shot `~/.llm` → `~/.yak` move. Only when the old directory
+/// exists and the new one does not (a fresh-machine install of both would
+/// be pathological, and never clobber what the new name already owns).
+/// `Ok(true)` means the rename happened on this call.
+fn migrate_llm_dir(home: &std::path::Path) -> std::io::Result<bool> {
+    let old = home.join(".llm");
+    let new = home.join(".yak");
+    if !old.is_dir() || new.exists() {
+        return Ok(false);
+    }
+    fs::rename(&old, &new)?;
+    // the memory file rode along under its old name; bring it too
+    let _ = fs::rename(new.join("LLM.md"), new.join("YAK.md"));
+    Ok(true)
 }
 
 pub fn config_path() -> PathBuf {
@@ -84,9 +139,13 @@ pub fn expand_env(value: &str) -> String {
 }
 
 pub fn load() -> Config {
-    let root = read_root_or_die();
-    // aliases ride the same parsed root (Config skips them): one read and
-    // one parse of the file, not a second full parse for one key
+    from_root(&read_root_or_die())
+}
+
+pub(crate) fn from_root(root: &serde_json::Value) -> Config {
+    // every side table rides the same parsed root (the struct skips
+    // them): one read and one parse of the file, not a second full parse
+    // per key
     let aliases = match root.get("aliases") {
         None | Some(serde_json::Value::Null) => BTreeMap::new(),
         Some(v) => serde_json::from_value(v.clone())
@@ -98,7 +157,7 @@ pub fn load() -> Config {
             })
             .unwrap_or_default(),
     };
-    let mut config: Config = serde_json::from_value(root).unwrap_or_else(|e| {
+    let mut config: Config = serde_json::from_value(root.clone()).unwrap_or_else(|e| {
         eprintln!(
             "Error: {} does not hold a valid config: {e}",
             config_path().display()
@@ -106,7 +165,67 @@ pub fn load() -> Config {
         std::process::exit(1);
     });
     config.aliases = aliases;
+    config.apply_models_side_tables(root);
     config
+}
+
+impl Config {
+    /// Fill the `models` side tables (default/thinking/options) off the
+    /// same parsed root the struct came from — the second parse the file
+    /// used to pay per key, paid once instead.
+    fn apply_models_side_tables(&mut self, root: &serde_json::Value) {
+        let Some(models) = root.get("models") else {
+            return;
+        };
+        self.default_model = default_model_from(models).map(str::to_string);
+        self.default_thinking = models
+            .get("thinking")
+            .and_then(|t| t.as_str())
+            .map(str::to_string);
+        self.model_options = models
+            .get("options")
+            .map(|o| {
+                let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+                // values are strings by convention, but a bare number is a
+                // legal token count too — anything else (nested objects,
+                // arrays, null) fails loudly instead of vanishing through
+                // a from_value().ok() that would also eat a typo
+                let Some(table) = o.as_object() else {
+                    eprintln!(
+                        "Warning: models.options in {} is not an object; ignoring it",
+                        config_path().display()
+                    );
+                    return out;
+                };
+                for (model, pairs) in table {
+                    let Some(pairs) = pairs.as_object() else {
+                        eprintln!(
+                            "Warning: models.options[{model}] in {} is not an object; ignoring it",
+                            config_path().display()
+                        );
+                        continue;
+                    };
+                    let entry = out.entry(model.clone()).or_default();
+                    for (k, v) in pairs {
+                        match v {
+                            serde_json::Value::String(s) => {
+                                entry.insert(k.clone(), s.clone());
+                            }
+                            serde_json::Value::Number(n) => {
+                                entry.insert(k.clone(), n.to_string());
+                            }
+                            other => eprintln!(
+                                "Warning: models.options[{model}].{k} in {} is {} (want a string or number); ignoring it",
+                                config_path().display(),
+                                other
+                            ),
+                        }
+                    }
+                }
+                out
+            })
+            .unwrap_or_default();
+    }
 }
 
 /// Extension names from the config `extensions.disabled` list. A missing
@@ -139,7 +258,7 @@ pub fn extension_tool_timeout() -> Duration {
 /// The one loud reader: a missing or empty file is an empty object, anything
 /// unparsable or non-object aborts the process exactly like `load()` — no
 /// reader of this file may silently degrade past a corrupt config.
-fn read_root_or_die() -> serde_json::Value {
+pub(crate) fn read_root_or_die() -> serde_json::Value {
     match read_root() {
         Ok(root) => root,
         Err(e) => {
@@ -192,7 +311,7 @@ fn write_root(root: &serde_json::Value) -> std::io::Result<()> {
 // model aliases — the hand-edited "aliases" object in config.json
 
 pub fn save(config: &Config) -> std::io::Result<()> {
-    fs::create_dir_all(user_dir())?;
+    crate::core::fsx::create_private_dir_all(&user_dir())?;
     // merge into the existing file so hand-added keys ("agent" etc.) survive
     let mut root = read_root()?;
     let providers = serde_json::to_value(&config.providers).expect("providers serialize");
@@ -204,32 +323,14 @@ pub fn save(config: &Config) -> std::io::Result<()> {
 
 // the default model — the "models" object in config.json:
 // {"default": "provider/model", "thinking": "high"}. One default serves
-// every mode (prompt/agent); -m and LLM_MODEL override per run.
+// every mode (prompt/agent); -m and YAK_MODEL override per run. Both ride
+// `Config` (resolved at `load`) so resolution never re-reads the file.
 
-/// The shared default model every mode runs on.
-pub fn default_model() -> Option<String> {
-    default_model_from(&read_root_or_die())
-}
-
-fn default_model_from(value: &serde_json::Value) -> Option<String> {
-    value
-        .get("models")
-        .and_then(|m| m.get("default"))
-        .and_then(|m| m.as_str())
-        .map(str::to_string)
-}
-
-/// The global reasoning level riding the default model.
-pub fn default_thinking() -> Option<String> {
-    default_thinking_from(&read_root_or_die())
-}
-
-fn default_thinking_from(value: &serde_json::Value) -> Option<String> {
-    value
-        .get("models")
-        .and_then(|m| m.get("thinking"))
-        .and_then(|t| t.as_str())
-        .map(str::to_string)
+/// The same read off an explicit root: the edit paths (`clear_default_for`)
+/// work on a fresh read, not on a `Config`; `load` calls it on the parsed
+/// `models` object.
+fn default_model_from(models: &serde_json::Value) -> Option<&str> {
+    models.get("default").and_then(|m| m.as_str())
 }
 
 /// Write `models.default`.
@@ -281,7 +382,11 @@ pub fn clear_default_for(provider: &str) -> std::io::Result<bool> {
 /// `provider`. Returns true when anything was removed.
 fn clear_default_for_in(root: &mut serde_json::Value, provider: &str) -> bool {
     let prefix = format!("{provider}/");
-    if default_model_from(root).is_some_and(|m| m.starts_with(&prefix)) {
+    let default = root
+        .get("models")
+        .and_then(|m| m.get("default"))
+        .and_then(|m| m.as_str());
+    if default.is_some_and(|m| m.starts_with(&prefix)) {
         if let Some(models) = root.as_object_mut().and_then(|m| m.get_mut("models"))
             && let Some(map) = models.as_object_mut()
         {
@@ -296,7 +401,7 @@ fn clear_default_for_in(root: &mut serde_json::Value, provider: &str) -> bool {
 
 /// Read-modify-write the models table, preserving every other config key.
 fn edit_mode_default(edit: impl FnOnce(&mut serde_json::Value)) -> std::io::Result<()> {
-    fs::create_dir_all(user_dir())?;
+    crate::core::fsx::create_private_dir_all(&user_dir())?;
     let mut root = read_root()?;
     edit(&mut root);
     write_root(&root)
@@ -318,38 +423,8 @@ fn models_map_mut(
     models.as_object_mut().expect("just ensured an object")
 }
 
-/// The mutable `models` object, created when absent.
-fn options_from(value: &serde_json::Value) -> Option<BTreeMap<String, BTreeMap<String, String>>> {
-    serde_json::from_value(value.get("models")?.get("options")?.clone()).ok()
-}
-
 // model settings — every mode's default
 // per-model option table, all under config.json's "models" object
-
-/// Per-model default options, stored as the `models.options` table.
-pub fn load_model_options() -> BTreeMap<String, BTreeMap<String, String>> {
-    options_from(&read_root_or_die()).unwrap_or_default()
-}
-
-/// Remember a provider model seen in the wild (e.g. picked from a live
-/// /models list) so it resolves from config.json from now on.
-pub fn add_model(provider: &str, model_id: &str) {
-    let mut cfg = load();
-    if let Some(p) = cfg.providers.get_mut(provider) {
-        if p.models.iter().any(|m| m == model_id) {
-            return;
-        }
-        p.models.push(model_id.to_string());
-    } else {
-        return;
-    }
-    if let Err(e) = save(&cfg) {
-        eprintln!(
-            "Warning: failed to remember model in {}: {e}",
-            config_path().display()
-        );
-    }
-}
 
 impl Config {
     /// Resolve a model id (either `provider/model` or a bare name/alias)
@@ -408,6 +483,55 @@ impl Config {
 }
 
 #[cfg(test)]
+mod migrate_tests {
+    use super::*;
+
+    #[test]
+    fn an_old_llm_dir_moves_wholesale_and_renames_the_memory_file() {
+        let home = crate::core::testutil::scratch_dir("migrate-home");
+        std::fs::create_dir_all(home.join(".llm/threads")).unwrap();
+        std::fs::write(home.join(".llm/config.json"), "{\"providers\":{}}").unwrap();
+        std::fs::write(home.join(".llm/LLM.md"), "- prefers concise replies\n").unwrap();
+
+        assert!(migrate_llm_dir(&home).unwrap());
+        assert!(!home.join(".llm").exists(), "the old directory is gone");
+        assert!(home.join(".yak/config.json").is_file());
+        assert!(home.join(".yak/threads").is_dir());
+        assert!(home.join(".yak/YAK.md").is_file());
+        assert!(!home.join(".yak/LLM.md").exists());
+        // and it is one-shot: a second call has nothing to do
+        assert!(!migrate_llm_dir(&home).unwrap());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_present_yak_dir_is_never_touched() {
+        let home = crate::core::testutil::scratch_dir("migrate-fresh");
+        std::fs::create_dir_all(home.join(".llm")).unwrap();
+        std::fs::write(home.join(".llm/config.json"), "{}").unwrap();
+        std::fs::create_dir_all(home.join(".yak")).unwrap();
+        std::fs::write(home.join(".yak/config.json"), "{\"new\":true}").unwrap();
+
+        assert!(!migrate_llm_dir(&home).unwrap());
+        // both survive untouched: never clobber what the new name owns
+        assert!(home.join(".llm").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(home.join(".yak/config.json")).unwrap(),
+            "{\"new\":true}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_home_without_the_old_dir_is_a_no_op() {
+        let home = crate::core::testutil::scratch_dir("migrate-none");
+        assert!(!migrate_llm_dir(&home).unwrap());
+        assert!(!home.join(".yak").exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
 mod default_model_tests {
     use super::*;
     use serde_json::json;
@@ -437,12 +561,61 @@ mod default_model_tests {
 
     #[test]
     fn default_model_reads_the_single_default() {
-        let root = serde_json::json!({"models": {"default": "a/x", "thinking": "high"}});
-        assert_eq!(default_model_from(&root).as_deref(), Some("a/x"));
-        assert_eq!(default_thinking_from(&root).as_deref(), Some("high"));
-        // nothing set anywhere
-        assert_eq!(default_model_from(&serde_json::json!({})), None);
-        assert_eq!(default_thinking_from(&serde_json::json!({})), None);
+        let root = serde_json::json!({"default": "a/x", "thinking": "high"});
+        assert_eq!(default_model_from(&root), Some("a/x"));
+        assert_eq!(
+            default_model_from(&serde_json::json!({"thinking": "high"})),
+            None
+        );
+    }
+
+    #[test]
+    fn load_carries_the_models_side_tables() {
+        let root = serde_json::json!({
+            "models": {
+                "default": "a/x",
+                "thinking": "high",
+                "options": {"a/x": {"context_window": "200000"}}
+            }
+        });
+        let mut config = Config::default();
+        config.apply_models_side_tables(&root);
+        assert_eq!(config.default_model.as_deref(), Some("a/x"));
+        assert_eq!(config.default_thinking.as_deref(), Some("high"));
+        assert_eq!(
+            config
+                .model_options
+                .get("a/x")
+                .and_then(|o| o.get("context_window"))
+                .map(String::as_str),
+            Some("200000")
+        );
+        // a root without the table stays empty
+        let mut bare = Config::default();
+        bare.apply_models_side_tables(&serde_json::json!({}));
+        assert_eq!(bare.default_model, None);
+        assert!(bare.model_options.is_empty());
+    }
+
+    #[test]
+    fn a_numbered_option_value_is_carried_as_its_string() {
+        let root = serde_json::json!({
+            "models": {
+                "default": "a/x",
+                "options": {"a/x": {"context_window": 20000}}
+            }
+        });
+        let mut config = Config::default();
+        config.apply_models_side_tables(&root);
+        assert_eq!(
+            config
+                .model_options
+                .get("a/x")
+                .and_then(|o| o.get("context_window"))
+                .map(String::as_str),
+            Some("20000"),
+            "a bare token count is as legal as a quoted one"
+        );
     }
 
     #[test]
@@ -464,6 +637,9 @@ mod default_model_tests {
         let mut config = Config {
             providers: BTreeMap::new(),
             aliases: BTreeMap::new(),
+            default_model: None,
+            default_thinking: None,
+            model_options: BTreeMap::new(),
         };
         config.providers.insert(
             "alpha".to_string(),

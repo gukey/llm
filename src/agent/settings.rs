@@ -1,9 +1,6 @@
 //! `[agent]` settings from config.json.
 
-use std::fs;
-
 use crate::agent::compact::CompactConfig;
-use crate::core::config::config_path;
 use crate::providers::CacheTtl;
 
 /// `[agent]` settings from config.json — everything optional, defaults live
@@ -24,7 +21,10 @@ pub struct AgentSettings {
     /// typed read and `load` refuses a spelling neither of them knows
     pub cache_ttl: Option<String>,
     pub tool_policies: std::collections::BTreeMap<String, String>,
-    pub disabled_skills: Vec<String>,
+    /// `models.thinking` off the same bytes: `settings::load` reads this
+    /// file once, and the agent entry then never re-reads it for the
+    /// stored reasoning level
+    pub default_thinking: Option<String>,
 }
 
 impl AgentSettings {
@@ -37,13 +37,14 @@ impl AgentSettings {
         self.cache_ttl.as_deref().and_then(CacheTtl::parse)
     }
 
-    /// Compaction limits for a run. `compact_at_tokens` is the fallback
-    /// trigger for an unknown window (64k by default); a known window anchors
-    /// the trigger at `window - reserve` instead. `keep_recent_tokens` is the
-    /// tail each compaction keeps (20k by default, pi's value).
+    /// Compaction limits for a run. `compact_at_tokens` (`None` =
+    /// unconfigured) is only ever a tightening cap on the window-anchored
+    /// `window - reserve` trigger, never a fallback invented when the window
+    /// is unknown (the compaction module). `keep_recent_tokens` is the
+    /// dropped-prefix floor.
     pub fn compact_config(&self) -> CompactConfig {
         CompactConfig {
-            trigger_tokens: self.compact_at_tokens.unwrap_or(64_000),
+            trigger_tokens: self.compact_at_tokens,
             keep_recent_tokens: self.keep_recent_tokens.unwrap_or(20_000),
         }
     }
@@ -53,39 +54,35 @@ impl AgentSettings {
 /// `agent` object) yields defaults; an unreadable or unparsable file fails
 /// loudly — the same file, the same rules as `core::config::load`.
 pub fn load() -> AgentSettings {
-    let path = config_path();
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return AgentSettings::default(),
-        Err(e) => {
-            eprintln!("Error: cannot read {}: {e}", path.display());
-            std::process::exit(1);
-        }
-    };
-    // an empty file behaves like a missing one; anything else must parse —
-    // silently defaulting here would hide a corrupt config from the run
-    if !raw.trim().is_empty() && serde_json::from_str::<serde_json::Value>(&raw).is_err() {
-        eprintln!("Error: failed to parse {}: not valid JSON", path.display());
-        std::process::exit(1);
-    }
-    let settings = parse(&raw);
-    // a lifetime no provider knows is a typo, and the request it shapes looks
-    // exactly like one that asked for nothing: refuse it here, where the file
-    // is read, rather than quietly caching for five minutes
-    if let Some(ttl) = settings.cache_ttl.as_deref()
-        && CacheTtl::parse(ttl).is_none()
-    {
-        eprintln!("Error: agent.cache_ttl is '{ttl}' (5m or 1h)");
+    let settings = from_value(&crate::core::config::read_root_or_die());
+    if let Err(error) = settings.validate() {
+        eprintln!("Error: {error}");
         std::process::exit(1);
     }
     settings
 }
 
+impl AgentSettings {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        // a lifetime no provider knows is a typo, and the request it shapes looks
+        // exactly like one that asked for nothing: refuse it here, where the file
+        // is read, rather than quietly caching for five minutes
+        if let Some(ttl) = self.cache_ttl.as_deref()
+            && CacheTtl::parse(ttl).is_none()
+        {
+            return Err(format!("agent.cache_ttl is '{ttl}' (5m or 1h)"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 pub fn parse(raw: &str) -> AgentSettings {
+    from_value(&serde_json::from_str(raw).unwrap_or(serde_json::Value::Null))
+}
+
+pub(crate) fn from_value(value: &serde_json::Value) -> AgentSettings {
     let mut s = AgentSettings::default();
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return s;
-    };
     let Some(agent) = value.get("agent") else {
         return s;
     };
@@ -106,13 +103,11 @@ pub fn parse(raw: &str) -> AgentSettings {
             }
         }
     }
-    if let Some(list) = agent.get("disabled_skills").and_then(|v| v.as_array()) {
-        for v in list {
-            if let Some(name) = v.as_str() {
-                s.disabled_skills.push(name.to_string());
-            }
-        }
-    }
+    s.default_thinking = value
+        .get("models")
+        .and_then(|m| m.get("thinking"))
+        .and_then(|t| t.as_str())
+        .map(str::to_string);
     s
 }
 
@@ -165,7 +160,6 @@ mod agent_settings_tests {
   "agent": {
     "compact_at_tokens": 250000,
     "keep_recent_tokens": 100,
-    "disabled_skills": ["old-thing"],
     "tools": {"bash": "prompt"}
   }
 }"#;
@@ -176,7 +170,6 @@ mod agent_settings_tests {
             s.tool_policies.get("bash").map(String::as_str),
             Some("prompt")
         );
-        assert_eq!(s.disabled_skills, vec!["old-thing".to_string()]);
     }
 
     #[test]

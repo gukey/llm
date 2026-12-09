@@ -216,6 +216,9 @@ pub fn read_hidden(prompt: &str) -> std::io::Result<String> {
                 let _ = unsafe { SetConsoleMode(handle, saved_mode) };
                 if let Some(line) = line {
                     eprintln!();
+                    if line.trim() == "\u{1b}" {
+                        return Err(std::io::ErrorKind::Interrupted.into());
+                    }
                     return Ok(line);
                 }
             }
@@ -224,7 +227,12 @@ pub fn read_hidden(prompt: &str) -> std::io::Result<String> {
 
     // Visible fallback, matching the pre-platform behavior.
     let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
+    if std::io::stdin().lock().read_line(&mut line)? == 0 {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    if line.trim() == "\u{1b}" {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
@@ -385,7 +393,7 @@ pub fn default_editor() -> &'static str {
 /// Image bytes from the clipboard, if any: PowerShell saves the image to a
 /// temp PNG (-STA: clipboard access needs a single-threaded apartment).
 pub fn paste_clipboard_image() -> Result<Clip, String> {
-    let path = std::env::temp_dir().join(format!("llm-paste-{}.png", std::process::id()));
+    let path = std::env::temp_dir().join(format!("yak-paste-{}.png", std::process::id()));
     let script = format!(
         "Add-Type -AssemblyName System.Windows.Forms; \
          $i = [System.Windows.Forms.Clipboard]::GetImage(); \

@@ -60,6 +60,12 @@ pub use unix::*;
 #[cfg(target_os = "windows")]
 pub use windows::*;
 
+/// Keep a resident extension and its child processes in a separate group so
+/// a timed-out call can stop the whole tree, not only the protocol parent.
+pub fn configure_extension_command(command: &mut Command) {
+    configure_shell_command(command);
+}
+
 /// Like run_shell, but complete stdout lines stream to the callback live.
 /// (Lives here because it has no platform content — each backend only picks
 /// the shell spec and process-group details.)
@@ -79,8 +85,31 @@ pub fn run_shell_interactive(cmd: &str, cwd: &Path) -> std::io::Result<std::proc
     build_shell_command(&shell_spec(), cmd, cwd).status()
 }
 
+/// Open a URL in the user's browser, best-effort: the platform opener,
+/// detached, its output swallowed. A failure is not fatal — the caller
+/// prints the URL, so the user can always open it by hand.
+pub fn open_url(url: &str) {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(target_os = "windows") {
+        "cmd"
+    } else {
+        "xdg-open"
+    };
+    let args: Vec<&str> = if cfg!(target_os = "windows") {
+        vec!["/C", "start", "", url]
+    } else {
+        vec![url]
+    };
+    let _ = std::process::Command::new(program)
+        .args(&args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-compile_error!("llm supports Linux, macOS and Windows only");
+compile_error!("yak supports Linux, macOS and Windows only");
 
 /// One raw byte from the terminal, or a poll timeout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,7 +171,7 @@ impl ShellSpec {
         }
     }
 
-    /// Parse `LLM_SHELL`.
+    /// Parse `YAK_SHELL`.
     ///
     /// The basename decides the argument style; names that are not known shell
     /// programs use the POSIX `-c` convention. This is an explicit user
@@ -184,10 +213,10 @@ pub struct ShellOutcome {
     pub timed_out: bool,
 }
 
-/// LLM_SHELL is a configuration knob, not a fallback: only an explicit value
+/// YAK_SHELL is a configuration knob, not a fallback: only an explicit value
 /// changes the shell, and it is honored identically on every platform.
 pub fn shell_spec() -> ShellSpec {
-    match std::env::var_os("LLM_SHELL") {
+    match std::env::var_os("YAK_SHELL") {
         Some(v) => ShellSpec::from_name(&v.into_string().unwrap_or_default()),
         None => ShellSpec::platform_default(),
     }

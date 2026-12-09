@@ -2,8 +2,13 @@
 
 pub mod anthropic;
 pub mod catalog;
+pub mod chatgpt_oauth;
+pub mod codex;
+pub mod gemini;
 pub mod message;
 pub mod openai_compat;
+pub mod responses;
+mod schema;
 
 pub use message::{
     Msg, ORPHAN_RESULT, ToolCall, ToolCallAccumulator, ToolDef, ToolError, call_answered,
@@ -27,6 +32,8 @@ use crate::core::text::human_bytes;
 fn auth_header(kind: &str, key: &str) -> (String, String) {
     if kind == "anthropic" {
         ("x-api-key".to_string(), key.to_string())
+    } else if kind == "gemini" {
+        ("x-goog-api-key".to_string(), key.to_string())
     } else {
         ("Authorization".to_string(), format!("Bearer {key}"))
     }
@@ -48,7 +55,7 @@ pub fn auth_headers(kind: &str, key: &str) -> Vec<(String, String)> {
 /// OpenCode's Go/Zen gateway demands a stable conversation id in
 /// `x-opencode-session`: without it every chat request is a 400
 /// `MissingSessionID`, with it the gateway can pin routing and prompt cache.
-/// One id per process; `LLM_SESSION_ID` pins it across processes for a
+/// One id per process; `YAK_SESSION_ID` pins it across processes for a
 /// caller that keeps one conversation alive.
 pub fn gateway_headers(url: &str) -> Vec<(String, String)> {
     if !is_opencode(url) {
@@ -57,20 +64,39 @@ pub fn gateway_headers(url: &str) -> Vec<(String, String)> {
     vec![("x-opencode-session".to_string(), session_id())]
 }
 
-/// The opencode.ai host, wherever it sits in the URL (zen, go, a path prefix).
-fn is_opencode(url: &str) -> bool {
+/// Bare host of a URL: scheme, userinfo, path, query and port stripped.
+fn host_of(url: &str) -> &str {
     let authority = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
     let host = authority.split(['/', '?', '#']).next().unwrap_or(authority);
     let host = host.rsplit('@').next().unwrap_or(host);
-    let host = host.split(':').next().unwrap_or(host);
-    host.eq_ignore_ascii_case("opencode.ai") || host.ends_with(".opencode.ai")
+    host.split(':').next().unwrap_or(host)
+}
+
+/// A URL on `domain` or one of its subdomains, wherever the host sits.
+fn is_host(url: &str, domain: &str) -> bool {
+    let host = host_of(url).to_ascii_lowercase();
+    let domain = domain.to_ascii_lowercase();
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
+
+/// The opencode.ai host, wherever it sits in the URL (zen, go, a path prefix).
+fn is_opencode(url: &str) -> bool {
+    is_host(url, "opencode.ai")
+}
+
+/// Only auto-send the cache key where the endpoint documents it. Explicit
+/// wire options still pass through for custom gateways and future providers.
+fn supports_prompt_cache_key(m: &ResolvedModel) -> bool {
+    is_host(&m.base_url, "api.openai.com")
+        || (m.kind == "codex" && is_host(&m.base_url, "chatgpt.com"))
+        || (m.kind == "responses" && is_host(&m.base_url, "api.x.ai"))
 }
 
 /// One session id per process, so every turn and retry of a run shares it.
 fn session_id() -> String {
     static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     SESSION
-        .get_or_init(|| match std::env::var("LLM_SESSION_ID") {
+        .get_or_init(|| match std::env::var("YAK_SESSION_ID") {
             Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
             _ => crate::core::db::ulid(),
         })
@@ -88,14 +114,17 @@ pub(crate) fn cache_hit_tokens(usage: &Value) -> u64 {
         .unwrap_or(0)
 }
 
-/// The model a command run resolves to — the one shared chain for every
-/// agent entry point: `-m` > `LLM_MODEL` > `context` (the conversation's
-/// last model, when one is resumed) > the stored default. A dangling
-/// default warns and drops out instead of erroring. Saved per-model
-/// options ride under CLI `-o` pairs.
-pub fn resolve_model_by_id(query: &str) -> Result<ResolvedModel, String> {
+/// The shared tail of every model resolution: resolve the query against
+/// config, refuse a miss loudly, then attach the api key (the caller's
+/// policy: the stored key, or a CLI `--key` beating it) and the saved
+/// per-model options (by qualified id, falling back to the bare model id),
+/// and lift `context_window` out of them.
+fn resolve_model_tail(
+    cfg: &crate::core::config::Config,
+    query: &str,
+    key_of: impl FnOnce(&crate::core::config::Provider) -> Option<String>,
+) -> Result<ResolvedModel, String> {
     use crate::core::config;
-    let cfg = config::load();
     let (name, provider, model_id) = match cfg.resolve_model(query) {
         Ok(Some(v)) => v,
         Ok(None) => {
@@ -106,10 +135,9 @@ pub fn resolve_model_by_id(query: &str) -> Result<ResolvedModel, String> {
         }
         Err(e) => return Err(e),
     };
-    let api_key = cfg.api_key(provider);
-    let mut model = ResolvedModel::from_config(&name, provider, &model_id, api_key);
+    let mut model = ResolvedModel::from_config(&name, provider, &model_id, key_of(provider));
     let qualified = model.qualified_id();
-    let saved = config::load_model_options();
+    let saved = &cfg.model_options;
     model.options = saved
         .get(&qualified)
         .or_else(|| saved.get(&model_id))
@@ -119,13 +147,90 @@ pub fn resolve_model_by_id(query: &str) -> Result<ResolvedModel, String> {
     Ok(model)
 }
 
+/// The model a command run resolves to — the one shared chain for every
+/// agent entry point: `-m` > `YAK_MODEL` > `context` (the conversation's
+/// last model, when one is resumed) > the stored default. A dangling
+/// default warns and drops out instead of erroring. Saved per-model
+/// options ride under CLI `-o` pairs.
+pub fn resolve_model_by_id(query: &str) -> Result<ResolvedModel, String> {
+    use crate::core::config;
+    let cfg = config::load();
+    resolve_model_tail(&cfg, query, |p| cfg.api_key(p))
+}
+
+/// The per-path model pin: `~/.yak/extensions/model_pin/pins.json`, `{"<dir>":
+/// "provider/model"}` with absolute paths as keys. The longest matching
+/// prefix of cwd wins (a pin on `~/work/a` covers `~/work/a/sub`); the
+/// model itself must still resolve, and one that does not is dropped with
+/// a warning — a stale pin must not dead-end every yak started under its
+/// path. Written by the `model_pin` example extension, which records the
+/// model every task runs on; the core only reads this table.
+pub(crate) fn path_pinned_model(cfg: &crate::core::config::Config) -> Option<String> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    path_pinned_model_at(cfg, &user_pins_path(), &cwd)
+}
+
+fn user_pins_path() -> std::path::PathBuf {
+    let root = crate::core::config::user_dir();
+    let path = root.join("extensions/model_pin/pins.json");
+    if !path.exists() && root.join("model-pins.json").exists() {
+        eprintln!(
+            "Warning: legacy model-pins.json location; migrate it to extensions/model_pin/pins.json with the model_pin extension"
+        );
+        return root.join("model-pins.json");
+    }
+    path
+}
+
+/// The testable body: an explicit pins file and cwd instead of the
+/// process's. Reads one flat `{dir: model}` object; a malformed file warns
+/// and reads as empty rather than dead-ending every start under it.
+fn path_pinned_model_at(
+    cfg: &crate::core::config::Config,
+    pins_path: &std::path::Path,
+    cwd: &std::path::Path,
+) -> Option<String> {
+    let text = std::fs::read_to_string(pins_path).ok()?;
+    let root: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| {
+        eprintln!("Warning: cannot parse {}: {e}", pins_path.display());
+        serde_json::Value::Null
+    });
+    let pins = root.as_object()?;
+    // longest matching prefix: the closest pin to cwd wins. Prefix match is
+    // by component, so /a/bc never matches a pin on /a/b
+    let mut hit: Option<(usize, String)> = None;
+    for (dir, model) in pins {
+        let Some(model) = model.as_str() else {
+            continue;
+        };
+        let base = std::path::Path::new(dir);
+        if !cwd.starts_with(base) {
+            continue;
+        }
+        let depth = base.components().count();
+        if hit.as_ref().is_none_or(|(best, _)| depth > *best) {
+            hit = Some((depth, model.to_string()));
+        }
+    }
+    let (_, model) = hit?;
+    let resolves = cfg.resolve_model(&model).ok().flatten().is_some();
+    if !resolves {
+        eprintln!(
+            "Warning: pinned model '{model}' for {} in {} does not resolve, ignoring it",
+            cwd.display(),
+            pins_path.display()
+        );
+        return None;
+    }
+    Some(model)
+}
+
 pub fn resolve_run_model(
     args: &crate::core::args::ParsedArgs,
     context: Option<String>,
+    cfg: &crate::core::config::Config,
 ) -> Result<ResolvedModel, String> {
-    use crate::core::config;
-    let cfg = config::load();
-    let stored_default = config::default_model().filter(|m| {
+    let stored_default = cfg.default_model.clone().filter(|m| {
         let resolves = cfg.resolve_model(m).ok().flatten().is_some();
         if !resolves {
             eprintln!("Warning: models.default '{m}' does not resolve, ignoring it");
@@ -135,54 +240,74 @@ pub fn resolve_run_model(
     let query = args
         .opt(&["model"])
         .map(str::to_string)
-        .or_else(|| std::env::var("LLM_MODEL").ok())
+        .or_else(|| std::env::var("YAK_MODEL").ok())
         .or(context)
+        .or_else(|| path_pinned_model(cfg))
+        .or_else(|| project_default_model(cfg))
         .or(stored_default);
     let Some(query) = query else {
         return Err(
-            "No default model configured. Run `llm` and use /login (or edit config.json), or pass -m."
+            "No default model configured. Run `yak` and use /login (or edit config.json), or pass -m."
                 .to_string(),
         );
     };
-    let (name, provider, model_id) = match cfg.resolve_model(&query) {
-        Ok(Some(v)) => v,
-        Ok(None) => {
-            return Err(format!(
-                "Invalid model: {query}. Add it to {} or check spelling.",
-                config::config_path().display()
-            ));
-        }
-        Err(e) => return Err(e),
-    };
-    let api_key = args
-        .opt(&["key"])
-        .map(str::to_string)
-        .or_else(|| cfg.api_key(provider));
-    let mut model = ResolvedModel::from_config(&name, provider, &model_id, api_key);
-    let qualified = model.qualified_id();
-    let mut options: Vec<(String, String)> = Vec::new();
-    let saved = config::load_model_options();
-    for (k, v) in saved
-        .get(&qualified)
-        .or_else(|| saved.get(&model_id))
-        .map(|m| {
-            m.iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
-    {
-        if !options.iter().any(|(existing, _)| *existing == k) {
-            options.push((k, v));
-        }
-    }
+    let cli_key = args.opt(&["key"]).map(str::to_string);
+    let mut model =
+        resolve_model_tail(cfg, &query, |p| cli_key.clone().or_else(|| cfg.api_key(p)))?;
+    // CLI `-o` pairs ride on top of whatever config stored, last write wins,
+    // and `context_window` is re-read after the merge: a CLI override can
+    // anchor compaction the same way a stored one does. A merge with no
+    // `context_window` pair keeps what the stored table already lifted —
+    // a second take would report the key "absent" only because the first
+    // one consumed it
     for (k, v) in crate::core::text::parse_kv(&args.multi(&["option"]))? {
-        options.retain(|(existing, _)| existing != &k);
-        options.push((k, v));
+        model.options.retain(|(existing, _)| existing != &k);
+        model.options.push((k, v));
     }
-    model.options = options;
-    model.context_window = ResolvedModel::take_context_window(&mut model.options)?;
+    if model.options.iter().any(|(k, _)| k == "context_window") {
+        model.context_window = ResolvedModel::take_context_window(&mut model.options)?;
+    }
     Ok(model)
+}
+
+/// The project-tier model override: `models.default` off the nearest
+/// `<project>/.yak/config.json` walking up from cwd (bounded by the git
+/// root, the same walk project memory and the project blacklist use). It
+/// sits between the session's own model and the user's global default: an
+/// ongoing conversation keeps its model, and `-m`/`YAK_MODEL` still beat
+/// everything. A file that fails to parse is a loud warning, not a silent
+/// skip; a `models.default` that does not resolve warns the same way the
+/// stored default does.
+fn project_default_model(cfg: &crate::core::config::Config) -> Option<String> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    project_default_model_at(cfg, &cwd)
+}
+
+/// The testable body: an explicit cwd instead of the process's.
+fn project_default_model_at(
+    cfg: &crate::core::config::Config,
+    cwd: &std::path::Path,
+) -> Option<String> {
+    let dir = crate::core::paths::nearest_dir_up(cwd, ".yak", true)?;
+    let path = dir.join("config.json");
+    if !path.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let root: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| {
+        eprintln!("Warning: cannot parse {}: {e}", path.display());
+        serde_json::Value::Null
+    });
+    let model = root.get("models")?.get("default")?.as_str()?;
+    let resolves = cfg.resolve_model(model).ok().flatten().is_some();
+    if !resolves {
+        eprintln!(
+            "Warning: models.default '{model}' in {} does not resolve, ignoring it",
+            path.display()
+        );
+        return None;
+    }
+    Some(model.to_string())
 }
 
 /// A user message body: plain text, or content parts when attachments
@@ -257,27 +382,70 @@ pub(crate) fn tool_result_images(
     Ok(Some(parts))
 }
 
+/// Options yak itself reads instead of forwarding: `context_window` is
+/// lifted off the list at resolution and `replay_reasoning` is consumed by the
+/// openai-compat adapter. A provider never documented either key, so neither
+/// may reach its body even when the user wrote it into the options table.
+const CLIENT_ONLY_OPTIONS: &[&str] = &["context_window", "replay_reasoning", "mid_convo_effort"];
+
+/// `true` when the model's options table asks for mid-conversation effort:
+/// the Responses wire keeps `reasoning.effort` fixed and carries the thinking
+/// level as `configuration_update` input items instead, so a `/thinking`
+/// change keeps the provider's prompt cache. The ChatGPT Codex channel
+/// rejects the items and never asks for the mechanism.
+pub(crate) fn mid_convo_effort(m: &ResolvedModel) -> bool {
+    m.options
+        .iter()
+        .find(|(k, _)| k == "mid_convo_effort")
+        .is_some_and(|(_, v)| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 /// Merge `-o KEY=VALUE` options into a request body: JSON values pass
-/// through, others ride as strings.
+/// through, others ride as strings. The client-side knobs above stay home.
 pub(crate) fn apply_options(body: &mut Value, options: &[(String, String)]) {
     for (k, v) in options {
+        if CLIENT_ONLY_OPTIONS.contains(&k.as_str()) {
+            continue;
+        }
         let parsed: Value = serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.clone()));
         body[k] = parsed;
     }
 }
 
+/// Official GLM endpoints; custom gateways keep their own defaults.
+pub(crate) fn is_glm_api(m: &ResolvedModel) -> bool {
+    m.model_id.to_ascii_lowercase().starts_with("glm-")
+        && (is_host(&m.base_url, "api.z.ai") || is_host(&m.base_url, "open.bigmodel.cn"))
+}
+
+pub(super) fn is_kimi_api(m: &ResolvedModel) -> bool {
+    [
+        "api.moonshot.ai",
+        "api.moonshot.cn",
+        "api.kimi.com",
+        "api.kimi.ai",
+    ]
+    .iter()
+    .any(|host| is_host(&m.base_url, host))
+}
+
 /// Whether assistant `reasoning_content` must be replayed on later turns.
-/// DeepSeek's own API rejects it back ("reasoning_content ... is not
-/// expected"), but gateways fronting thinking models — opencode Console Go
-/// upstreams — 400 the other way ("The `reasoning_content` in the thinking
-/// mode must be passed back to the API"). Table: hosts that require it;
-/// everything else defaults to dropping it. `-o replay_reasoning=...`
-/// (or the per-model options table) overrides either way.
+/// Thinking-mode hosts reject a history that drops it — OpenCode's gateway and
+/// DeepSeek's V4 models (`deepseek-flash`, `deepseek-v4-pro`, ...) both 400
+/// with "The `reasoning_content` in the thinking mode must be passed back to
+/// the API". The retired `deepseek-chat`/`deepseek-reasoner` ids are the
+/// exception: they reject the field when sent back. `-o replay_reasoning=...`
+/// (or the per-model options table) overrides either default.
+/// GLM and Kimi interleaved thinking also need the original reasoning with tool results.
 pub(crate) fn replay_reasoning(m: &ResolvedModel) -> bool {
-    let default = m
-        .base_url
-        .split('/')
-        .any(|seg| seg.eq_ignore_ascii_case("opencode.ai"));
+    fn default(m: &ResolvedModel) -> bool {
+        const LEGACY_DEEPSEEK: &[&str] = &["deepseek-chat", "deepseek-reasoner"];
+        is_glm_api(m)
+            || is_kimi_api(m)
+            || is_opencode(&m.base_url)
+            || (is_host(&m.base_url, "api.deepseek.com")
+                && !LEGACY_DEEPSEEK.contains(&m.model_id.as_str()))
+    }
     match m
         .options
         .iter()
@@ -285,7 +453,7 @@ pub(crate) fn replay_reasoning(m: &ResolvedModel) -> bool {
         .map(|(_, v)| v.as_str())
     {
         Some(v) => v == "1" || v.eq_ignore_ascii_case("true"),
-        None => default,
+        None => default(m),
     }
 }
 
@@ -295,29 +463,25 @@ pub(crate) fn replay_reasoning(m: &ResolvedModel) -> bool {
 pub(crate) fn dispatch(
     req: HttpRequest,
     stream: bool,
-    feed: impl Fn(&str, &Value, &mut Option<Usage>, &mut StopReason, &mut dyn FnMut(Event)),
+    mut feed: impl FnMut(
+        &str,
+        &Value,
+        &mut Option<Usage>,
+        &mut StopReason,
+        &mut dyn FnMut(Event),
+    ) -> Result<(), String>,
     complete: impl Fn(&Value, &mut dyn FnMut(Event)),
     on_event: &mut dyn FnMut(Event),
 ) -> Result<(), String> {
     if stream {
         let mut usage: Option<Usage> = None;
         let mut stop = StopReason::default();
-        // visible-output record shared with the retry policy in post_sse:
-        // only real content counts, protocol prelude events do not
-        let handed = std::sync::atomic::AtomicBool::new(false);
-        let mut forward = |e: Event| {
-            if matches!(
-                e,
-                Event::Delta(_) | Event::ReasoningDelta { .. } | Event::ToolCallDelta { .. }
-            ) {
-                handed.store(true, std::sync::atomic::Ordering::Relaxed);
+        stream_events(&req, |event_type, chunk| {
+            let result = feed(event_type, chunk, &mut usage, &mut stop, on_event);
+            if let Some(usage) = usage {
+                on_event(Event::Usage(usage));
             }
-            on_event(e);
-        };
-        stream_events(&req, &handed, |event_type, chunk| {
-            feed(event_type, chunk, &mut usage, &mut stop, &mut |e| {
-                forward(e)
-            });
+            result
         })?;
         on_event(Event::Done { usage, stop });
         Ok(())
@@ -328,13 +492,12 @@ pub(crate) fn dispatch(
     }
 }
 
-/// `agent.max_request_bytes` in config.json overrides it; the ceiling is a
-/// property of the gateway, not of any one provider.
-///
-/// How full the request ceiling already is, when the attachments the user just
-/// asked for are heavy enough to be worth saying out loud: the pre-flight will
-/// refuse an oversized body, so the one moment the fix is cheap is here. Fires
-/// past a fifth of the limit (the conversation adds more on top) and names the
+/// How full the request ceiling already is, when the attachments the user
+/// just asked for are heavy enough to be worth saying out loud: the
+/// pre-flight will refuse an oversized body, so the one moment the fix is
+/// cheap is here (the ceiling itself is a property of the gateway, not of
+/// any one provider, and `agent.max_request_bytes` tightens it). Fires past
+/// a fifth of the limit (the conversation adds more on top) and names the
 /// numbers either way.
 pub fn attachment_weight(attachments: &[Attachment], limit: usize) -> Option<String> {
     let bytes: usize = attachments.iter().map(|a| a.base64_data.len()).sum();
@@ -437,7 +600,7 @@ pub(crate) fn decoded_text(a: &Attachment) -> Result<String, String> {
 /// the answer half-arrived, so the round is not a clean turn, but the link
 /// did not fail either. Callers that show it mark it as a warning (`!`) about
 /// the answer, not as a broken run.
-pub const TRUNCATED_STREAM: &str = "stream ended without a completion marker ([DONE] / message_stop) — the answer may be truncated";
+pub const TRUNCATED_STREAM: &str = "stream ended without a completion marker ([DONE] / message_stop / response.done / response.completed / response.incomplete / Gemini finishReason) — the answer may be truncated";
 
 /// Whether a stream error is that truncation rather than a wire failure.
 pub fn is_truncation(error: &str) -> bool {
@@ -448,38 +611,86 @@ pub fn is_truncation(error: &str) -> bool {
 /// (event_type, value) to `on_value`. An `error` event aborts with its
 /// message (parsed when possible, raw otherwise). A stream that closes
 /// without its completion marker — `[DONE]` for openai-compat,
-/// `message_stop` for anthropic — is a truncation, not a success: the
+/// `message_stop` for anthropic, or a terminal Responses event for Codex —
+/// is a truncation, not a success: the
 /// answer half-arrived and must surface as an error instead of being
 /// logged as a finished turn.
 pub fn stream_events(
     req: &HttpRequest,
-    handed: &std::sync::atomic::AtomicBool,
-    mut on_value: impl FnMut(&str, &Value),
+    on_value: impl FnMut(&str, &Value) -> Result<(), String>,
+) -> Result<(), String> {
+    stream_events_with_terminal(req, |_, _| false, on_value)
+}
+
+/// Native protocols may terminate inside a JSON frame rather than with a
+/// named SSE event. Error handling remains shared with the other adapters.
+pub(crate) fn stream_events_with_terminal(
+    req: &HttpRequest,
+    terminal: impl Fn(&str, &Value) -> bool,
+    mut on_value: impl FnMut(&str, &Value) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut stream_error: Option<String> = None;
     let mut saw_done = false;
-    let result = http::post_sse(req, handed, |event_type, data| {
+    let result = http::post_sse(req, |event_type, data| {
+        if stream_error.is_some() {
+            return true;
+        }
         if event_type == "error" {
             let msg = serde_json::from_str::<Value>(data)
                 .ok()
                 .and_then(|v| v["error"]["message"].as_str().map(String::from))
                 .unwrap_or_else(|| data.to_string());
             stream_error = Some(msg);
-            return;
+            return true;
         }
         // OpenAI-compatible streams end with a literal `data: [DONE]`
         // sentinel, not JSON — swallow it instead of warning on every turn.
         if data.trim() == "[DONE]" || event_type == "message_stop" {
             saw_done = true;
-            return;
+            return true;
         }
+        let mut stop_reading = false;
         match serde_json::from_str::<Value>(data) {
-            Ok(chunk) => on_value(event_type, &chunk),
-            Err(e) => eprintln!(
-                "Warning: dropping unparsable SSE data ({e}): {}",
-                &data[..crate::core::text::floor_boundary(data, 200)]
-            ),
+            Ok(chunk) => {
+                if let Some(error) = chunk.get("error").filter(|v| !v.is_null()) {
+                    stream_error = Some(
+                        error["message"]
+                            .as_str()
+                            .or_else(|| error.as_str())
+                            .map(String::from)
+                            .unwrap_or_else(|| error.to_string()),
+                    );
+                    return true;
+                }
+                let kind = chunk["type"].as_str().unwrap_or(event_type);
+                match kind {
+                    "response.done" | "response.completed" | "response.incomplete" => {
+                        saw_done = true;
+                        stop_reading = true;
+                    }
+                    "response.failed" | "error" => {
+                        stream_error = Some(
+                            chunk["response"]["error"]["message"]
+                                .as_str()
+                                .or_else(|| chunk["error"]["message"].as_str())
+                                .or_else(|| chunk["message"].as_str())
+                                .map(String::from)
+                                .unwrap_or_else(|| chunk.to_string()),
+                        );
+                        return true;
+                    }
+                    _ => {}
+                }
+                saw_done |= terminal(event_type, &chunk);
+                if let Err(error) = on_value(event_type, &chunk) {
+                    stream_error = Some(error);
+                }
+            }
+            Err(e) => stream_error = Some(format!("invalid SSE JSON: {e}")),
         }
+        // A native candidate finishReason validates completion at EOF, but
+        // is not an SSE end marker: trailing usage must still be consumed.
+        stop_reading || stream_error.is_some()
     });
     result.map_err(|e| e.to_string())?;
     match stream_error {
@@ -630,7 +841,7 @@ impl ResolvedModel {
         ResolvedModel {
             provider_name: provider_name.to_string(),
             kind: p.kind.clone(),
-            base_url: p.base_url.clone(),
+            base_url: catalog::current_base_url(&p.kind, &p.base_url).to_string(),
             api_key,
             model_id: model_id.to_string(),
             context_window: None,
@@ -701,13 +912,17 @@ impl ResolvedModel {
         const TEXT_ONLY: &[&str] = &[
             "deepseek-chat",
             "deepseek-reasoner",
+            // V4 Pro accepts an image block and then answers as if there
+            // were none (the V4 catalog lists image understanding for Flash
+            // only), so sending pixels just pays for them twice
+            "deepseek-v4-pro",
             "gpt-3.5",
             "gpt-4.1-mini",
             "gpt-4.1-nano",
-            "lamma-3.1",
+            "llama-3.1",
             "llama-3.3",
             "qwen2.5-",
-            "glm-4.5-",
+            "glm-4.5",
             "glm-4.6",
             "glm-4.7",
             // glm-5.x on the z.ai coding endpoint is text-only (the API 400s
@@ -731,6 +946,9 @@ impl ResolvedModel {
         match self.kind.as_str() {
             "openai-compat" => openai_compat::run(self, input, stream, on_event),
             "anthropic" => anthropic::run(self, input, stream, on_event),
+            "codex" => codex::run(self, input, stream, on_event),
+            "responses" => responses::run(self, input, stream, on_event),
+            "gemini" => gemini::run(self, input, stream, on_event),
             other => Err(format!("Unknown provider kind: {other}")),
         }
     }

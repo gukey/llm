@@ -1,230 +1,98 @@
 # AGENTS.md
 
-Single contributor guide for `llm`: what the project is, how to build, test and release it, the
-module map, the storage layout and the workflow rules — plus the constraints a change must not
-break. Everything deeper has exactly one home:
+Contributor rules and navigation for `yak`, a single-binary, plugin-based LLM harness in Rust: one synchronous agent loop, four built-in tools, an interactive REPL, append-only thread files and out-of-process extensions. Optional surfaces ship in `examples/extensions/`; the core knows their protocol, not their implementation.
 
-| Topic | Home |
+## Read on demand
+
+Read the relevant home before changing a subsystem. Keep implementation detail there, not in this always-injected guide; state each fact once.
+
+| Task | Home |
 |---|---|
-| request path, retries and the error taxonomy, provider adapters, prompt caching | `docs/architecture.md` |
-| agent loop, tools, approval/blacklist, compaction, memory, skills, system prompt | `docs/architecture.md` |
-| extension host, script tools, resident protocol, packages | `docs/architecture.md` |
-| REPL and session surfaces, threads store, export | `docs/architecture.md` |
-| plugin wire protocol and manifest fields | `docs/extensions.md` |
-| the user-facing surface: flags, help text, semantics | `README.md` |
+| request path, providers, retries, caching | [architecture](docs/architecture.md#request-path) |
+| agent loop, tools, approval, compaction, context accounting | [architecture](docs/architecture.md#the-agent-loop) |
+| system prompt, memory and skills | [architecture](docs/architecture.md#memory-skills-and-the-system-prompt) |
+| extension host, REPL, threads, export, rendering | [architecture](docs/architecture.md#the-extension-host) |
+| storage formats, permissions, config, history, attachments | [storage internals](docs/architecture.md#storage-ownership) |
+| plugin wire protocol, manifests, plugin-owned files | [extensions](docs/extensions.md) |
+| testing, local mocks, CI, release and installer maintenance | [development](docs/development.md) |
+| flags and verbatim help output | [README](README.md) |
+| user-facing behavior and environment variables | [usage](docs/usage.md) |
 
-State a fact once, in its home. A `docs/` fact restated here is one that will drift out of sync.
-
-## What this is
-
-`llm` is a single-binary, terminal-first coding agent in Rust, pi-shaped: one executable, one
-agent (eight built-in tools, approvals, skills, compaction, an interactive REPL), a
-thread-file session store, and an out-of-process extension host standing in for pi's TypeScript
-extensions. On top sit kept extensions pi lacks: multimodal input (`-a/--attachment`
-path/URL/stdin; in a session ctrl+v pastes the clipboard image — any
-image type the selection offers, else the path of a copied image *file* — as a temp-file path,
-and any local image path in a message auto-attaches).
-
-Behavioral references live **outside** this repo in `~/work/references/` — read-only, never edit
-or build them:
-
-- `~/work/references/pi/` — agent loop, tools, streaming REPL, extension/packages shape.
-- `~/work/references/oh-my-pi/` — the approval model.
-- `~/work/references/llm/` — historical: only the JSONL thread-store shape and ULIDs survive
-  from it.
-
-## Commands
+## Commands and test discipline
 
 ```bash
-cargo build                  # debug
-cargo build --release        # release profile: thin LTO, strip, codegen-units=1
-cargo test                   # inline #[cfg(test)] modules across the tree
-cargo test <name>            # one test by name
-cargo fmt                    # before committing
-cargo clippy --all-targets   # keep at zero warnings
+cargo build
+cargo build --release
+cargo test
+cargo test <name>
+cargo fmt
+cargo clippy --all-targets
+YAK_USER_PATH=/tmp/x cargo run -- "task" < /dev/null
 ```
 
-- Tests are one behavior per test under a descriptive name (`boundaries_clamp_to_char_edges`,
-  never `test_foo`). A test that needs a scratch directory takes one from `core/testutil`
-  (`scratch_dir` creates it empty, `scratch_path` hands back an absent path for the tests that
-  assert on what a missing tree does) — never hand-roll `env::temp_dir().join(...)`, and never
-  key a name on `process::id()` (it does not separate the parallel threads of one test binary).
-- Smoke-test the binary hermetically: every path resolves under the override, so nothing touches
-  the real user dir.
+- One behavior per test, under a descriptive name (`boundaries_clamp_to_char_edges`, not `test_foo`).
+- Scratch trees come from `core/testutil`: `scratch_dir` creates an empty directory; `scratch_path` returns an absent path. Never hand-roll `env::temp_dir().join(...)` or key names on `process::id()`; parallel test threads share a PID.
+- Smoke tests must set `YAK_USER_PATH` to an isolated directory configured for a local mock before running a task. Never let a test touch real user state. Run server and client in one script and pass `< /dev/null` when stdin is not the prompt; see [local mocks and CI](docs/development.md#hermetic-smoke-tests).
+- `README.md` embeds every command's full `-h` output. Flag/help changes must refresh its matching block byte-for-byte; `tests/readme_help.rs` enforces this.
 
-  ```bash
-  LLM_USER_PATH=/tmp/x cargo run -- "task"
-  ```
+## Hard constraints
 
-- End-to-end: a python `http.server` mock returning OpenAI-style SSE on `127.0.0.1` (or
-  Anthropic-style `event:`-framed SSE for `/v1/messages`) plus a `config.json` pointing at it
-  exercises any full path. Start server and client in the same script; backgrounded servers do
-  not survive between tool calls, and pass `< /dev/null` — the CLI reads piped stdin as prompt
-  text by design. `.github/ci_e2e.py` is the working instance; run it locally against a fresh
-  build with `python .github/ci_e2e.py target/debug/llm`.
-- CI (`.github/workflows/ci.yml`) runs test → release build → `ci_e2e.py` → `ci_repl.py` on
-  ubuntu, macOS and windows-latest. The two Python scripts are CI-local harnesses, not shipped
-  code; `ci_repl.py` covers the interactive pty paths (multiline keys, kitty CSI-u folding,
-  `!` tab completion, the ctrl+g editor round-trip) and skips itself on Windows, so run it on
-  Unix to exercise the terminal.
-- `README.md` embeds every command's full `-h` output verbatim. When flags or help text change,
-  refresh the matching block there too and keep it byte-identical (`tests/readme_help.rs`
-  enforces it).
+- **Minimal dependencies.** Use only the existing dependency families: `ureq` (sync HTTP/TLS), `serde`/`serde_json` (`preserve_order` is required for JSON output parity), and `unicode-width` (terminal cell widths). Extend the handwritten helpers below instead of adding crates. A genuinely justified dependency needs its correctness/efficiency rationale recorded here and in the commit; handwritten reference-compatible behavior is intentional, not tech debt.
+- **Sync throughout.** No async runtime or `block_on`. Blocking work uses a worker thread polled through `platform::interrupt`, following `core/http.rs`, never a second executor. Take every mutex through `core::sync::lock` so a poisoned guard cannot cascade failures.
+- **Escapes belong in `theme.rs`.** Never hand-write color or cursor escape sequences elsewhere, including color-off paths; a literal `\x1b[` outside that module is a bug.
+- **Append-only, lossless transcripts.** Append turns; archive anything compaction removes. Never silently drop transcript data or repair corruption by guesswork. The one bounded torn-tail repair is documented in [the threads store](docs/architecture.md#threads-store).
+- **Fail loudly.** An unresolvable model, corrupt file or refused action must surface. Avoid default-on-failure and silent fallbacks that hide real problems.
+- **`--json` is a contract.** One-shot stdout contains only line-delimited events, with normal usage accounting and persistence. Approvals and diagnostics go to stderr; interactive sessions reject the flag.
 
-### Environment overrides
+## Source map
 
-- `LLM_USER_PATH` — relocate the whole user directory (state root, see Storage).
-- `LLM_MODEL` — beats the stored default, loses only to `-m`.
-- `LLM_SHELL` — the shell behind every spawned command (agent bash, `!cmd`); platform default is
-  `sh`/PowerShell.
-- `LLM_SESSION_ID` — pins the per-conversation `x-opencode-session` id across invocations.
-- `COLUMNS`/`LINES`, `TERM`, `COLORTERM`, `NO_COLOR`, `CLICOLOR_FORCE` — terminal sizing and the
-  color gate. `EDITOR`/`VISUAL` — the ctrl+g round-trip. `HOME`/`USERPROFILE` — user dir root.
-  Model traffic honors the usual proxy variables through `ureq`.
-
-### Releases
-
-Remote is `github.com/imjiaoyuan/llm` (branch `main`); tagged `v*` cuts releases
-(`.github/workflows/release.yml`, six targets: aarch64/x86_64 Apple, x86_64 Windows, and
-x86_64-gnu plus x86_64/aarch64-musl Linux; sha256 checksums). Repo-root `install.sh`/`install.ps1`
-are the portable installer/updaters over those assets: re-running resolves the latest release and
-compares versions (`updating old -> new`; equal versions stay unless `LLM_FORCE=1`), with
-`LLM_VERSION`/`LLM_REPO`/`LLM_INSTALL_DIR` overrides and a user-level `~/.local/bin` everywhere.
-Keep them in sync with the release asset names (`llm-<target>.tar.gz` on Unix, `llm-<target>.zip` on
-Windows, each with a `.sha256`). The Pages
-site (`https://jiaoyuan.org/llm/`, source = main root) serves only the two installer scripts,
-never binaries.
-
-## Hard constraint: minimal dependencies
-
-Three crates total: `ureq` (sync HTTP+TLS), `serde`/`serde_json` (with the `preserve_order`
-feature — insertion order matters for JSON output parity), and `unicode-width` (real terminal
-cell widths; the same source `codex` uses — it hard-wraps the chrome: `$` action lines, tool
-summaries and the logs transcript replay, so those rows match the terminal; the live answer
-stream hard-wraps too so wrapped rows keep the left margin). No async runtime; the CLI is
-synchronous throughout — keep new code sync.
-
-Everything else is handwritten in-tree:
-
-| Handwritten | What it replaces |
-|---|---|
-| `core/args.rs` | argument parsing, reference-shaped help |
-| `yaml.rs` | a YAML subset (frontmatter) |
-| `b64.rs` | base64 |
-| `core/db.rs` | monotonic ULIDs and the turn-timestamp format |
-| `jsonfmt.rs` | reference-style JSON serialization |
-| `core/text.rs` | Damerau-Levenshtein and string helpers |
-| `core/paths.rs` | directory walks (`ancestors`/`nearest_dir_up`/`dirs_up`, shared by skills, commands-dir and extension discovery) |
-| `term/render.rs` | ANSI rendering + the shared TaskView |
-| `core/render_md/` | terminal markdown incl. CJK cell widths (one streaming engine; replay resolves its setext lookahead up front) |
-| `theme.rs` | the color theme (one cached `Palette` per stream) |
-| `platform/` | terminal/shell/editor/pager/clipboard + `platform::interrupt` (the cooperative interrupt flag, re-exported by core); a PowerShell payload forces UTF-8 output and appends the explicit exit that makes a native command's code visible |
-| `term/lineedit.rs` | the raw-mode line editor and picker |
-
-Extend these instead of adding crates. When a new crate is genuinely justified (correctness or
-efficiency — `unicode-width` was), say so here and in the commit. Hand-rolled code mimicking the
-original's behavior is the norm here, not tech debt.
-
-## Constraints a change must not break
-
-- **Sync throughout.** No async runtime, no `block_on`; blocking work goes on a worker thread that
-  polls `platform::interrupt` (the pattern `core/http.rs` uses), never on a second executor.
-- **Never hand-write an escape sequence outside `theme.rs`.** Color, cursor control and the
-  color-off paths all live there; a literal `\x1b[` elsewhere is a bug even when it looks right.
-- **The store is append-only and lossless.** A thread file is the transcript: turns are appended,
-  and anything compaction removes is archived (see `docs/architecture.md`) — nothing is silently
-  dropped, and a corrupt file fails loudly rather than being repaired by guesswork.
-- **Fail loudly.** Prefer an error over a default-on-failure: an unresolvable model, a corrupt
-  file or a refused action surfaces; fallbacks that hide a real problem are the thing to avoid.
-- **`--json` is a contract.** The one-shot non-interactive mode prints line-delimited events on
-  stdout and nothing else (the same usage accounting and persistence as the terminal path);
-  approvals and diagnostics go to stderr, and the interactive session refuses the flag.
-
-## Architecture
-
-Module map:
+All paths below are relative to `src/`.
 
 | Path | Role |
 |---|---|
-| `main.rs` | entry: console init, the broken-pipe hook, `dispatch(argv)` |
-| `providers/` | wire adapters, the unified `Msg`/`ToolDef`/`ToolCall` model, the provider catalog |
-| `core/http.rs` | sync POST + SSE, the retry/error taxonomy |
-| `core/` | config, threads store, attachments, text, render_md, paths, templates, export |
-| `term/` | line editor, picker, render/TaskView, ticker |
-| `agent/` | the loop, tools, approval, session, compact, ext host, skills, memory, system_prompt |
-| `read/` | streaming text-file reading behind the read tool |
-| `commands/` | CLI entries: agent, pkg, export, threads (plus library-only login/models) |
+| `main.rs` | console initialization, broken-pipe hook, `dispatch(argv)` |
+| `providers/` | wire adapters, ChatGPT OAuth, catalog, unified `Msg`/`ToolDef`/`ToolCall` |
+| `core/http.rs` | sync HTTP/SSE, retries and error taxonomy |
+| `core/` | config, threads, attachments, text, Markdown, paths, private files, tmp, export |
+| `agent/` | loop, session, REPL, tools, approval/blacklist, compaction, context, extensions, names, settings, system prompt |
+| `term/` | line editor, picker, TaskView/rendering, ticker |
+| `platform/` | terminal, shell, editor, pager, clipboard, cooperative interrupt |
+| `read/` | streaming text-file reads |
+| `commands/` | agent, export, threads, RPC, shared startup; library-only login/models |
 
-Deep detail on any of these — request flow, loop discipline, tool/approval rules, the extension
-host and the rendering contract — is in `docs/architecture.md`.
+Reuse these handwritten helpers:
 
-## Storage
+| Path | Purpose |
+|---|---|
+| `core/args.rs` | argument parsing and reference-shaped help |
+| `b64.rs`, `core/sha256.rs` | base64, SHA-256 for OAuth PKCE |
+| `core/db.rs`, `jsonfmt.rs` | monotonic ULIDs/turn timestamps, reference-style JSON |
+| `core/text.rs`, `core/paths.rs` | character boundaries, truncation, ANSI stripping; `ancestors`/`nearest_dir_up`/`nearest_project_dir` walks shared by discovery |
+| `core/render_md/` | streaming/replay Markdown with CJK widths and setext lookahead |
+| `core/bmp.rs`, `core/pngenc.rs` | clipboard BMP-to-PNG encoding |
+| `term/render.rs`, `term/lineedit.rs` | shared TaskView/chrome wrapping, raw-mode editor and pickers |
+| `theme.rs` | ANSI rendering, cursor controls and cached per-stream palettes |
 
-All under `user_dir()`, overridable via `LLM_USER_PATH`; `~/.llm` on every platform.
+## Storage layout
 
-- `threads/<ulid>.jsonl` — one file per conversation, one `StoredTurn` JSON object per line, one
-  line per agent round appended at the round boundary (a
-  `v` format stamp first — `THREAD_FORMAT_VERSION`, absent on pre-versioning lines — then id,
-  ts, mode, model, cwd, system, prompt, response, reasoning, usage, options, and the round's wire
-  `messages` as the same `providers::Msg` values the request carries). `usage` keeps the round's
-  cache split (`[input, output, cached, cached_write]`; the `[input, output]` pair older lines hold
-  still reads), and a resume seeds the session's totals from it. `append_turn` appends a
-  line (a None thread id starts a fresh thread); `read_thread` returns turns oldest-first under
-  two disciplines borrowed from dsh — a corrupt line mid-file fails loudly (refusing a damaged
-  thread beats silently resuming without a turn) while a torn final line (a crash mid-append) is
-  the one bounded repair: dropped with a warning. A turn stamped with a future format is refused
-  with the upgrade path named. `latest_thread`/`resolve_thread`/`fork_thread`/`recent_threads`
-  serve the resume and list surfaces (the list falls back to the last parseable line, so a torn
-  tail never hides a thread; each row is summarized from a bounded tail read — a count past the
-  window is a shown lower bound, never a full-file read). Attachments persist as provenance, not pixels (path/url/mime —
-  `stored_messages` strips the payload so a thread file stays small, however many screenshots ride
-  it); `rebuild_turns` reloads local files on resume, and a record whose bytes are gone rides as a
-  text note in place of its block. An attachment rides as the bytes the file holds — nothing is
-  re-encoded, so an oversized screenshot costs what its pixels cost. Every image in a replayed
-  history is re-billed on every request, so `session::budget_images` — run on
-  every round, before pricing — drops the pixels from images outside the newest two
-  user turns, tool results included (a screenshot can enter as a `read` result; provenance stays, so the
-  adapters render the
-  dropped payload as a note), and a resume rehydrates only from that window's start: an image out
-  of the window is never decoded and never read off disk.
-  Every agent session persists unless `--no-session`; there is no global
-  logging switch.
-- `config.json` — the single settings file (0600, `jsonfmt::dumps_indent(2)`, merge-preserving
-  hand-added keys): `providers` with inline `api_key` supporting `${ENV_VAR}` expansion
-  everywhere, the top-level `models` family (`default` + optional `thinking` — one shared model
-  every mode starts on; the per-model `options` table, where `context_window` — an optional
-  per-model token count — anchors auto-compaction to `window - 16384`, pi's rule), the `agent`
-  behavior section
-  (approval/tools/skills, `compact_at_tokens` — the auto-compaction trigger used only when the
-  window is unknown — `keep_recent_tokens` (the tail each compaction keeps, 20k by default),
-  `tools` policies, `disabled_skills`, `cache_ttl` — how long a provider should hold this
-  conversation's prompt-cache entry, `5m` (the API default) or `1h`, for the wires that take one),
-  the `aliases` object (hand-edited; no
-  CLI command edits it), and the two plugin tables (`extensions.disabled`/`tool_timeout`).
-  This file deliberately deviates from the reference's config.toml + keys.json +
-  default_model.txt + model_options.json split.
-- `history.jsonl` — the REPL input history: one `{"ts", "text"}` object per line, single-write
-  appends (concurrent processes never interleave), 0600, adjacent submissions deduped at record
-  time, rewritten down to a 1600-entry soft cap once past 2000; the in-memory window is the last
-  200.
-- `blacklist` — the command blacklist file (plus a project `.llm/blacklist`).
-- `extensions/`, `skills/`, `commands/` — user-side plugin, skill and prompt directories.
-- `pkg/` — packages installed with `llm install`.
-- `tmp/` — the editor's scratch dir (pasted clipboard images, ctrl+g buffers), swept of
-  anything older than a week at every agent start (`core/tmp.rs`).
+The state root is `user_dir()` (`~/.yak` on every platform), relocated by `YAK_USER_PATH`. Privacy enforcement, schemas, replay and migration rules live in [storage internals](docs/architecture.md#storage-ownership).
+
+| Relative path | Owner / purpose |
+|---|---|
+| `threads/<ulid>.jsonl` | conversation transcript |
+| `threads/thread-names.json` | session display names |
+| `config.json`, `auth.json` | settings and OAuth credentials |
+| `history.jsonl`, `blacklist` | REPL history and command restrictions |
+| `YAK.md` | global memory, injected by the memory extension |
+| `extensions/` | installed plugins and their owned content |
+| `extensions/model_pin/pins.json` | directory pins, written by the extension and read by core |
+| `tmp/` | pasted images, editor buffers, spilled output, Rust script cache |
+
+Project-local configuration, memory, blacklist and extensions live under `.yak/`; content layouts and legacy migrations are in [plugin-owned files](docs/extensions.md#plugin-owned-files). The advanced examples' homes are `subagent.py`/`team_board.py` (children and resident teammates), `workspace_checkpoint.py` (`/tree` restore and `/undo`) and `session_log.py` (bounded transcript recovery).
 
 ## Workflow
 
-- Commits: imperative, lowercase, no prefix ("add interactive agent repl with slash commands"),
-  one focused change each, a subject line only.
-- PRs target `main`; releases are cut from `v*` tags by `.github/workflows/release.yml`.
+- Commits: imperative, lowercase, no prefix, subject only; one focused change each (for example, `add interactive agent repl with slash commands`).
+- PRs target `main`. Before release work, read [the release procedure](docs/development.md#releases); release bodies are handwritten, never generated commit lists.
 - Run `cargo fmt` before committing and keep `cargo clippy --all-targets` at zero warnings.
-- When flags, help text or behavior change, update the matching README block (byte-identical
-  `-h` output) and the relevant `docs/` file. `docs/architecture.md` owns the *how* of the
-  request path, loop, tools, extension host and rendering; `docs/extensions.md` owns the plugin
-  wire protocol and manifest. Keep this file to the map, the storage layout, the constraints and
-  the workflow — new detail goes where its home is.
-- Behavior references live **outside** this repo in `~/work/references/` — read-only, never edit
-  or build them.
-- Prefer failing loudly over defensive fallbacks: a corrupt file, an unresolvable model, or a
-  refused action should surface, not be silently defaulted away.
+- Flag, help or behavior changes must update the relevant README/help block and `docs/` home. New implementation detail belongs in that home; keep this file to navigation, mandatory constraints, maps and workflow rules.

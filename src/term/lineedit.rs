@@ -28,7 +28,7 @@ const HISTORY_LIMIT: usize = 200;
 const LISTING_LIMIT: usize = 16;
 /// the persisted history file keeps more than the in-memory window; past
 /// this it is rewritten down to a soft cap so trimming doesn't refire on
-/// every submit (codex's 0.8 watermark shape)
+/// every submit (the 0.8 watermark shape)
 const HISTORY_FILE_LIMIT: usize = 2000;
 const HISTORY_FILE_KEEP: usize = 1600;
 /// a pasted chunk at or beyond either bound becomes an atomic placeholder
@@ -93,6 +93,7 @@ impl LineEditor {
         };
         let mut paste_mode = Some(PasteMode::new());
         let mut kitty = Some(KittyKeys::new());
+        let mut focus_mode = Some(FocusReport::new());
         let mut out = std::io::stderr();
         let _ = write!(out, "{prompt}");
         let _ = out.flush();
@@ -150,6 +151,14 @@ impl LineEditor {
                         {
                             b = (cp - 96) as u8;
                         }
+                        Some(Esc::FocusIn) => {
+                            crate::term::set_focused(true);
+                            continue;
+                        }
+                        Some(Esc::FocusOut) => {
+                            crate::term::set_focused(false);
+                            continue;
+                        }
                         other => pending_esc = other,
                     },
                 }
@@ -195,11 +204,12 @@ impl LineEditor {
                     // hand the terminal back: guards off, cooked mode on
                     drop(kitty.take());
                     drop(paste_mode.take());
+                    drop(focus_mode.take());
                     drop(term);
                     let dir = crate::core::config::user_dir().join("tmp");
-                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = crate::core::fsx::create_private_dir_all(&dir);
                     let path = dir.join(format!("edit-{}.md", crate::core::db::ulid()));
-                    if std::fs::write(&path, &buf).is_ok() {
+                    if crate::core::fsx::write_private(&path, buf.as_bytes()).is_ok() {
                         let editor = std::env::var("VISUAL")
                             .or_else(|_| std::env::var("EDITOR"))
                             .unwrap_or_else(|_| crate::platform::default_editor().to_string());
@@ -226,6 +236,7 @@ impl LineEditor {
                     }
                     paste_mode = Some(PasteMode::new());
                     kitty = Some(KittyKeys::new());
+                    focus_mode = Some(FocusReport::new());
                     line.rows = 0; // the region restarts below the editor's output
                     line.draw(&mut out, prompt, &buf, cursor, is_command);
                 }
@@ -239,33 +250,57 @@ impl LineEditor {
                         Ok(crate::platform::Clip::Bytes(bytes)) => {
                             match crate::core::attachments::sniff_mime(&bytes) {
                                 Some(mime) => {
-                                    let ext = match mime {
-                                        "image/jpeg" => "jpg",
-                                        "image/gif" => "gif",
-                                        "image/webp" => "webp",
-                                        _ => "png",
-                                    };
-                                    let dir = crate::core::config::user_dir().join("tmp");
-                                    let _ = std::fs::create_dir_all(&dir);
-                                    let path = dir.join(format!(
-                                        "paste-{}.{}",
-                                        crate::core::db::ulid(),
-                                        ext
-                                    ));
-                                    if std::fs::write(&path, &bytes).is_ok() {
-                                        // the path still lands in the submitted
-                                        // text (auto-attach scans for it), but the
-                                        // buffer shows a short atomic token — the
-                                        // same placeholder big text pastes use
-                                        paste_seq += 1;
-                                        let token = format!("[paste #{paste_seq} image]");
-                                        pastes.push((token.clone(), path.display().to_string()));
-                                        buf.insert_str(cursor, &token);
-                                        cursor += token.len();
-                                        nav.reset(self.history.len());
-                                        line.draw(&mut out, prompt, &buf, cursor, is_command);
+                                    let paste = if mime == "image/bmp" {
+                                        // the APIs take png, not bmp: decode
+                                        // and re-encode losslessly before the
+                                        // paste ever lands on disk
+                                        match crate::core::bmp::decode(&bytes).and_then(|img| {
+                                            crate::core::pngenc::encode_rgba(
+                                                img.width, img.height, &img.rgba,
+                                            )
+                                        }) {
+                                            Ok(png) => Some(("png", png)),
+                                            Err(e) => {
+                                                notice =
+                                                    Some(format!("clipboard bmp rejected: {e}"));
+                                                None
+                                            }
+                                        }
                                     } else {
-                                        notice = Some(format!("cannot write {}", path.display()));
+                                        let ext = match mime {
+                                            "image/jpeg" => "jpg",
+                                            "image/gif" => "gif",
+                                            "image/webp" => "webp",
+                                            _ => "png",
+                                        };
+                                        Some((ext, bytes.clone()))
+                                    };
+                                    if let Some((ext, payload)) = paste {
+                                        let dir = crate::core::config::user_dir().join("tmp");
+                                        let _ = crate::core::fsx::create_private_dir_all(&dir);
+                                        let path = dir.join(format!(
+                                            "paste-{}.{}",
+                                            crate::core::db::ulid(),
+                                            ext
+                                        ));
+                                        if crate::core::fsx::write_private(&path, &payload).is_ok()
+                                        {
+                                            // the path still lands in the submitted
+                                            // text (auto-attach scans for it), but the
+                                            // buffer shows a short atomic token — the
+                                            // same placeholder big text pastes use
+                                            paste_seq += 1;
+                                            let token = format!("[paste #{paste_seq} image]");
+                                            pastes
+                                                .push((token.clone(), path.display().to_string()));
+                                            buf.insert_str(cursor, &token);
+                                            cursor += token.len();
+                                            nav.reset(self.history.len());
+                                            line.draw(&mut out, prompt, &buf, cursor, is_command);
+                                        } else {
+                                            notice =
+                                                Some(format!("cannot write {}", path.display()));
+                                        }
                                     }
                                 }
                                 None => notice = Some("no image on the clipboard".into()),
@@ -335,7 +370,7 @@ impl LineEditor {
                 }
                 0x01 => {
                     // ctrl-a: line start; already there means end of the
-                    // previous line (codex's cross-line extension)
+                    // previous line
                     let start = line_start(&buf, cursor);
                     cursor = if cursor > start {
                         start
@@ -513,7 +548,7 @@ impl LineEditor {
                             }
                         } else if (m <= 2 || m == 7) && (0x20..0x7f).contains(&cp) {
                             // AltGr (ctrl+alt) and stray plain CSI-u chars
-                            // insert literally, like codex's AltGr rule
+                            // insert literally, like the AltGr rule
                             if let Some(ch) = char::from_u32(cp) {
                                 buf.insert(cursor, ch);
                                 cursor += ch.len_utf8();
@@ -674,11 +709,15 @@ impl LineEditor {
                         }
                     }
                     Some(Esc::Alone) => {
-                        // a lone escape in the line editor keeps pi's
+                        // a lone escape in the line editor keeps the
                         // meaning: the same cooperative interrupt as ctrl+c
                         line.settle(&mut out, prompt, "", is_command);
                         return LineResult::Interrupt;
                     }
+                    // focus reports are consumed at the escape_from call
+                    // above (they never reach pending_esc); listed so the
+                    // match stays exhaustive
+                    Some(Esc::FocusIn | Esc::FocusOut) => {}
                     None => {}
                 },
                 _ if b < 0x20 => {
@@ -734,6 +773,10 @@ enum Esc {
     PasteStart,
     /// bracketed-paste end marker (`ESC[201~`)
     PasteEnd,
+    /// focus gained report (`ESC[I`, the focus-report mode's first byte)
+    FocusIn,
+    /// focus lost report (`ESC[O`)
+    FocusOut,
     /// kitty CSI-u key: (codepoint, modifier value where 2=shift, 3=alt,
     /// 5=ctrl, 7=ctrl+alt). Legacy ESC-prefixed alt keys arrive here too,
     /// as (char, 3); modified delete as (127, m).
@@ -743,7 +786,7 @@ enum Esc {
     Mod(u8, u8),
 }
 
-// --- pure buffer helpers -----------------------------------------------------
+// pure buffer helpers
 
 /// Byte offset of the start of the logical line containing `cursor`.
 fn line_start(buf: &str, cursor: usize) -> usize {
@@ -766,7 +809,7 @@ fn col_offset(line: &str, col: usize) -> usize {
 }
 
 /// One logical line up from `cursor`, keeping the nav.preferred char column (the
-/// top line parks at its start, codex's boundary behavior).
+/// top line parks at its start, the boundary behavior).
 fn up_line(buf: &str, cursor: usize, preferred: Option<usize>) -> usize {
     let start = line_start(buf, cursor);
     if start == 0 {
@@ -827,7 +870,7 @@ fn kill_word_back(buf: &mut String, cursor: &mut usize, kill: &mut String) {
     }
 }
 
-/// pi/codex rule: up recalls history only while browsing, from an empty
+/// up recalls history only while browsing, from an empty
 /// buffer, or with the cursor parked at the very start of the top line;
 /// every other position moves through the multiline text instead.
 fn recall_on_up(buf: &str, cursor: usize, browsing: bool) -> bool {
@@ -900,7 +943,7 @@ fn token_span(buf: &str, pastes: &[(String, String)], pos: usize) -> Option<(usi
         })
 }
 
-// --- history persistence -----------------------------------------------------
+// history persistence
 
 fn history_path() -> std::path::PathBuf {
     crate::core::config::user_dir().join("history.jsonl")
@@ -940,7 +983,7 @@ fn load_history_from(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Append one submission as a single write (codex's atomicity trick so
+/// Append one submission as a single write (a single write so
 /// concurrent processes never interleave a line).
 fn append_history(text: &str) {
     append_history_to(&history_path(), text);
@@ -964,7 +1007,7 @@ fn append_history_to(path: &Path, text: &str) {
     }
 }
 
-// --- rendering ----------------------------------------------------------------
+// rendering
 
 /// Redraw the input row.
 /// The interactive input region (prompt + buffer), terminal-row aware so
@@ -991,7 +1034,7 @@ struct PasteMode;
 impl PasteMode {
     fn new() -> PasteMode {
         let mut out = std::io::stderr();
-        let _ = write!(out, "\x1b[?2004h");
+        let _ = write!(out, "{}", crate::theme::cursor().paste_on());
         let _ = out.flush();
         PasteMode
     }
@@ -1000,7 +1043,7 @@ impl PasteMode {
 impl Drop for PasteMode {
     fn drop(&mut self) {
         let mut out = std::io::stderr();
-        let _ = write!(out, "\x1b[?2004l");
+        let _ = write!(out, "{}", crate::theme::cursor().paste_off());
         let _ = out.flush();
     }
 }
@@ -1015,7 +1058,7 @@ struct KittyKeys;
 impl KittyKeys {
     fn new() -> KittyKeys {
         let mut out = std::io::stderr();
-        let _ = write!(out, "\x1b[>1u");
+        let _ = write!(out, "{}", crate::theme::cursor().kitty_push());
         let _ = out.flush();
         KittyKeys
     }
@@ -1024,7 +1067,43 @@ impl KittyKeys {
 impl Drop for KittyKeys {
     fn drop(&mut self) {
         let mut out = std::io::stderr();
-        let _ = write!(out, "\x1b[<u"); // pop exactly the flags we pushed
+        let _ = write!(out, "{}", crate::theme::cursor().kitty_pop()); // pop exactly the flags we pushed
+        let _ = out.flush();
+    }
+}
+
+/// Holds the focus-report mode for the duration of one reader's life, so
+/// `ESC[I`/`ESC[O` reports arrive and fold into `term::set_focused` —
+/// the state notification gating reads. Enabling it also assumes the
+/// terminal is focused (terminals report only changes, never the state at
+/// mode-enable). Terminals that never heard of the mode ignore it, and
+/// reporting turns off with the reader: a child process (editor, pager)
+/// must not inherit focus reports on its stdin. Not re-entrant across
+/// threads: the watcher stops around approval prompts, which read the same
+/// stdin.
+struct FocusReport;
+
+impl FocusReport {
+    fn new() -> FocusReport {
+        let _guard = crate::theme::row_lock().lock();
+        let on = crate::theme::cursor().focus_on();
+        if !on.is_empty() {
+            // The mode is live on a real terminal: take the prompt we are
+            // about to draw as focused, and let an `ESC[O` correct it.
+            super::assume_focused();
+        }
+        let mut out = std::io::stderr();
+        let _ = write!(out, "{on}");
+        let _ = out.flush();
+        FocusReport
+    }
+}
+
+impl Drop for FocusReport {
+    fn drop(&mut self) {
+        let _guard = crate::theme::row_lock().lock();
+        let mut out = std::io::stderr();
+        let _ = write!(out, "{}", crate::theme::cursor().focus_off());
         let _ = out.flush();
     }
 }
@@ -1048,16 +1127,17 @@ impl InputLine {
             self.rows = 0;
         }
         self.width = cols;
+        let c = crate::theme::cursor();
         if self.rows > 0 {
-            let _ = write!(out, "\x1b[{}A", self.rows);
+            let _ = write!(out, "{}", c.up(self.rows));
         }
         let _ = write!(out, "\r");
         let (crow, ccol, last) = self.render(out, prompt, buf, cursor, is_command);
-        let _ = write!(out, "\x1b[J");
+        let _ = write!(out, "{}", c.clear_below());
         if last > crow {
-            let _ = write!(out, "\x1b[{}A", last - crow);
+            let _ = write!(out, "{}", c.up(last - crow));
         }
-        let _ = write!(out, "\x1b[{}G", ccol + 1);
+        let _ = write!(out, "{}", c.column(ccol + 1));
         let _ = out.flush();
         self.rows = crow;
     }
@@ -1071,7 +1151,7 @@ impl InputLine {
         is_command: &dyn Fn(&str) -> bool,
     ) {
         if self.rows > 0 {
-            let _ = write!(out, "\x1b[{}A", self.rows);
+            let _ = write!(out, "{}", crate::theme::cursor().up(self.rows));
         }
         let _ = write!(out, "\r");
         let _ = self.render(out, prompt, buf, buf.len(), is_command);
@@ -1176,24 +1256,15 @@ fn common_prefix(candidates: &[String]) -> String {
 /// Two-step approval input: type `y`/`n`/`a` to pick an option (echoed live),
 /// then press Enter to confirm; a bare Enter keeps the default yes.
 /// Esc/ctrl-c/ctrl-d cancels (Deny) immediately. The prompt banner has
-/// already been printed by the caller. `pre` carries keystrokes typed while
-/// the task still ran (parked by the KeyWatcher), so an eager `y` is not
-/// lost. Returns None when raw mode is unavailable (the caller fails
-/// closed).
-pub fn read_approval_key(pre: Vec<u8>) -> Option<ApprovalKey> {
+/// already been printed by the caller. Returns None when raw mode is
+/// unavailable (the caller fails closed).
+pub fn read_approval_key() -> Option<ApprovalKey> {
     let mut term = RawTerm::acquire_console(1, 0)?;
-    let mut pre = pre.into_iter();
-    // raw mode disables echo: echo each accepted letter as it is typed so the
-    // user sees their selection, but do not commit until Enter (or a cancel).
     let mut choice: Option<ApprovalKey> = None;
     let key = loop {
-        let b = if let Some(b) = pre.next() {
-            b
-        } else {
-            match term.next_byte() {
-                RawByte::Key(b) => b,
-                RawByte::Timeout => continue,
-            }
+        let b = match term.next_byte() {
+            RawByte::Key(b) => b,
+            RawByte::Timeout => continue,
         };
         match b {
             b'y' | b'Y' => {
@@ -1300,25 +1371,36 @@ impl RawTermExt for RawTerm {
             }
         }
         let [n1, n2] = params;
-        match (final_byte, n2) {
-            (b'A', 0) => Some(Esc::Up),
-            (b'B', 0) => Some(Esc::Down),
-            (b'C', 0) => Some(Esc::Right),
-            (b'D', 0) => Some(Esc::Left),
-            (b'H', 0) => Some(Esc::Home),
-            (b'F', 0) => Some(Esc::End),
-            (b'C' | b'D', m) => Some(Esc::Mod(final_byte, m.clamp(1, 16) as u8)),
-            (b'u', _) => Some(Esc::Key(n1.max(1), n2.clamp(1, 16) as u8)),
-            (b'~', 0) => match n1 {
-                3 => Some(Esc::Delete),
-                200 => Some(Esc::PasteStart),
-                201 => Some(Esc::PasteEnd),
-                _ => None,
-            },
-            // modified delete (`3;m~`): treat as a modified backspace
-            (b'~', m) if n1 == 3 => Some(Esc::Key(127, m.clamp(1, 16) as u8)),
+        csi_final(final_byte, n1, n2)
+    }
+}
+
+/// Map one parsed CSI sequence's final byte and parameters to its meaning.
+/// Pure so the mapping is testable without a terminal.
+fn csi_final(final_byte: u8, n1: u32, n2: u32) -> Option<Esc> {
+    match (final_byte, n2) {
+        (b'A', 0) => Some(Esc::Up),
+        (b'B', 0) => Some(Esc::Down),
+        (b'C', 0) => Some(Esc::Right),
+        (b'D', 0) => Some(Esc::Left),
+        (b'H', 0) => Some(Esc::Home),
+        (b'F', 0) => Some(Esc::End),
+        // focus reports (no parameters): I gained, O lost. `O` as a
+        // final byte never collides with the SS3 keypad prefix (`ESC O
+        // P`): the `[` already took this branch.
+        (b'I', 0) => Some(Esc::FocusIn),
+        (b'O', 0) => Some(Esc::FocusOut),
+        (b'C' | b'D', m) => Some(Esc::Mod(final_byte, m.clamp(1, 16) as u8)),
+        (b'u', _) => Some(Esc::Key(n1.max(1), n2.clamp(1, 16) as u8)),
+        (b'~', 0) => match n1 {
+            3 => Some(Esc::Delete),
+            200 => Some(Esc::PasteStart),
+            201 => Some(Esc::PasteEnd),
             _ => None,
-        }
+        },
+        // modified delete (`3;m~`): treat as a modified backspace
+        (b'~', m) if n1 == 3 => Some(Esc::Key(127, m.clamp(1, 16) as u8)),
+        _ => None,
     }
 }
 
@@ -1330,7 +1412,7 @@ impl RawTermExt for RawTerm {
 const PICK_MAX_ROWS: usize = 12;
 
 /// The one picker: an arrow-key menu with a type-to-filter line (the
-/// fzf/Claude-Code-`/resume` shape). Printable bytes append to the query —
+/// fuzzy-filter `/resume` shape). Printable bytes append to the query —
 /// UTF-8 accumulates across bytes, so CJK filters work — and
 /// space-separated terms must all appear in an item case-insensitively.
 /// Arrows move within the filtered view, enter returns the ORIGINAL index,
@@ -1418,15 +1500,16 @@ pub fn pick(title: &str, items: &[String], echo: bool) -> Option<usize> {
     let erase = |out: &mut std::io::Stderr, printed: usize, restore_cursor: bool| {
         // back above the menu, clear down; the cursor is only shown again on
         // exit so it never flickers/jumps between menu redraws
-        let _ = write!(out, "\x1b[{printed}A\r\x1b[J");
+        let c = crate::theme::cursor();
+        let _ = write!(out, "{}\r{}", c.up(printed), c.clear_below());
         if restore_cursor {
-            let _ = write!(out, "\x1b[?25h");
+            let _ = write!(out, "{}", c.show());
         }
         let _ = out.flush();
     };
 
     // hide the cursor for the whole menu, before the first paint
-    let _ = write!(out, "\x1b[?25l");
+    let _ = write!(out, "{}", crate::theme::cursor().hide());
     let _ = out.flush();
     let mut printed = draw(&mut out, &matched, sel, top, "");
     loop {
@@ -1538,34 +1621,28 @@ fn clamp_top(sel: usize, len: usize, budget: usize, top: usize) -> usize {
 }
 
 /// Watches stdin during a running task: a bare ESC (0x1b) requests the same
-/// cooperative interrupt as ctrl-c, and any line typed and entered is pushed
-/// onto the steering queue shared with the session (the agent loop delivers
-/// it to the model at the next tool-round boundary). Polls with
-/// VMIN=0/VTIME=1 so stop() joins within ~100ms; restores cooked mode on the
-/// way out.
+/// cooperative interrupt as ctrl-c; every other keystroke is swallowed.
+/// There is no input surface while a task runs (no echo, no buffer, no
+/// queue): typing mid-run does nothing, and the next message is composed
+/// after the task ends in the full line editor. Polls with VMIN=0/VTIME=1
+/// so stop() joins within ~100ms; restores cooked mode on the way out.
 pub struct KeyWatcher {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
-    /// un-entered keystrokes the dying thread had buffered when the stop
-    /// flag landed mid-slice; handed to whoever reads the terminal next
-    leftover: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 }
 
 impl KeyWatcher {
-    pub fn start_with(queue: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> KeyWatcher {
+    pub fn start() -> KeyWatcher {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let leftover = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let Some(mut term) = RawTerm::acquire(1, 0) else {
-            return KeyWatcher {
-                stop,
-                handle: None,
-                leftover,
-            };
+            return KeyWatcher { stop, handle: None };
         };
         let flag = stop.clone();
-        let parked = leftover.clone();
         let handle = std::thread::spawn(move || {
-            let mut buf: Vec<u8> = Vec::new();
+            // focus reports ride the watcher's own stdin read: the mode is
+            // held exactly while this thread reads the terminal, never while
+            // a child process owns it
+            let _focus = FocusReport::new();
             loop {
                 if flag.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
@@ -1573,99 +1650,40 @@ impl KeyWatcher {
                 match term.next_byte() {
                     RawByte::Timeout => continue,
                     RawByte::Key(b) => {
-                        // any non-interrupt keystroke means the user is
-                        // watching: flush the pacing backlog so they see
-                        // everything streamed so far, right now
-                        if !matches!(b, 0x03 | 0x1b) {
-                            super::screen()
-                                .flush_now
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
                         match b {
-                            // raw mode disables ISIG, so ctrl-c arrives here as 0x03;
-                            // an interrupt also discards the half-typed line
-                            0x03 => {
-                                buf.clear();
-                                crate::core::http::request_interrupt();
-                            }
+                            // raw mode disables ISIG, so ctrl-c arrives here
+                            // as 0x03
+                            0x03 => crate::core::http::request_interrupt(),
                             // a lone ESC interrupts like ctrl-c, but arrow and
                             // edit keys also start with ESC — swallow whole
-                            // sequences so their tails cannot raise the flag
-                            0x1b => {
-                                if matches!(term.escape_seq(), None | Some(Esc::Alone)) {
-                                    buf.clear();
-                                    crate::core::http::request_interrupt();
-                                }
-                            }
-                            // enter: queue the line. No per-character echo — it would
-                            // interleave with the streaming answer and tear lines
-                            // apart; this dim notice is the confirmation instead.
-                            // (\n is ctrl+j mid-task: harmless to treat as enter,
-                            // the empty buffer queues nothing)
-                            b'\r' | b'\n' => {
-                                let line = String::from_utf8_lossy(&buf).trim().to_string();
-                                if !line.is_empty() {
-                                    if let Ok(mut q) = queue.lock() {
-                                        q.push(line.clone());
-                                    }
-                                    if super::screen()
-                                        .dangling
-                                        .load(std::sync::atomic::Ordering::Relaxed)
-                                    {
-                                        // the answer owns the current row: erasing it
-                                        // would tear the streamed text apart and the
-                                        // continuation would land at column 0 — defer
-                                        // the notice to the render thread, which
-                                        // prints it once the row is settled
-                                        if let Ok(mut n) = super::screen().notices.lock() {
-                                            n.push(format!("queued: {line}"));
-                                        }
-                                    } else {
-                                        // clear the spinner frame first so the
-                                        // notice lands on its own line
-                                        eprint!("\r\x1b[2K");
-                                        eprintln!(
-                                            "{}queued: {line}{}",
-                                            crate::theme::err().dim,
-                                            crate::theme::err().reset
-                                        );
-                                    }
-                                }
-                                buf.clear();
-                            }
-                            0x7f | 0x08 => {
-                                crate::core::text::pop_utf8_char(&mut buf);
-                            }
-                            c if c >= 0x20 => buf.push(c),
+                            // sequences so their tails cannot raise the flag;
+                            // focus reports update the flag instead
+                            0x1b => match term.escape_seq() {
+                                Some(Esc::FocusIn) => super::set_focused(true),
+                                Some(Esc::FocusOut) => super::set_focused(false),
+                                None | Some(Esc::Alone) => crate::core::http::request_interrupt(),
+                                _ => {}
+                            },
                             _ => {}
                         }
                     }
                 }
-            }
-            // the flag can land between bytes: un-entered input is parked
-            // for the next terminal reader (the approval prompt) instead of
-            // vanishing with this thread
-            if let Ok(mut parked) = parked.lock() {
-                *parked = buf;
             }
             drop(term); // restores cooked mode
         });
         KeyWatcher {
             stop,
             handle: Some(handle),
-            leftover,
         }
     }
 
-    /// Stop the watcher and return any un-entered keystrokes it had
-    /// buffered, so the answer typed at the moment the approval prompt
-    /// appeared is not silently swallowed.
-    pub fn stop(&mut self) -> Vec<u8> {
+    /// Stop the watcher and join its thread. Keystrokes typed mid-run were
+    /// swallowed by design, so there is nothing to hand back.
+    pub fn stop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
-        std::mem::take(&mut *self.leftover.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
@@ -1698,6 +1716,15 @@ mod tests {
         assert!(enter_breaks_line("foo\nbar\\"));
         assert!(!enter_breaks_line("foo"));
         assert!(!enter_breaks_line("foo\\\\")); // doubled submits literally
+    }
+
+    #[test]
+    fn focus_reports_map_to_their_variants_and_stay_parameterless() {
+        assert!(matches!(csi_final(b'I', 0, 0), Some(Esc::FocusIn)));
+        assert!(matches!(csi_final(b'O', 0, 0), Some(Esc::FocusOut)));
+        // a parameterized I/O final byte is not a focus report
+        assert!(csi_final(b'I', 1, 5).is_none());
+        assert!(csi_final(b'O', 0, 5).is_none());
     }
 
     #[test]

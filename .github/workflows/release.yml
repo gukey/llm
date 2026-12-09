@@ -8,7 +8,9 @@ jobs:
   create-release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      # the body is handwritten and published afterwards with `gh release
+      # edit` (docs/development.md): the release is created bare so the matrix can
+      # upload its assets, never with notes derived from the commits
       - uses: taiki-e/create-gh-release-action@v1
 
   build:
@@ -40,11 +42,11 @@ jobs:
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: pwsh
         run: |
-          $env:LLM_USER_PATH = Join-Path $env:RUNNER_TEMP "llm-smoke"
+          $env:YAK_USER_PATH = Join-Path $env:RUNNER_TEMP "yak-smoke"
           cargo run --quiet -- --version
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
-          bin: llm
+          bin: yak
           target: ${{ matrix.target }}
           build-tool: ${{ matrix.tool }}
           tar: unix

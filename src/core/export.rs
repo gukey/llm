@@ -11,56 +11,50 @@ use std::path::{Path, PathBuf};
 use crate::core::threads::{Store, StoredTurn};
 use crate::providers::{Attachment, Msg};
 
-/// Export this directory's newest conversation (the newest anywhere when it
-/// has none), returning the session id and the file written. `llm export`
-/// calls this with the CLI's PATH argument; the REPL's `/export` shares
-/// [`export_thread`] with the live session id instead.
-pub fn export_latest(cwd: &Path, path: Option<&str>) -> Result<(String, PathBuf), String> {
+/// This directory's newest conversation (the newest anywhere when it has
+/// none) — the id both export formats write when `yak export` names no
+/// thread. The REPL's `/export` passes the live session id instead.
+pub fn latest_thread_id(cwd: &Path) -> Result<String, String> {
     let store = Store::open()?;
     let dir = cwd.display().to_string();
-    let cid = match store.latest_thread(Some(&dir))? {
-        Some(cid) => cid,
+    match store.latest_thread(Some(&dir))? {
+        Some(cid) => Ok(cid),
         None => store
             .latest_thread(None)?
-            .ok_or_else(|| "no conversations to export yet".to_string())?,
-    };
-    let path = export_thread(&cid, cwd, path)?;
-    Ok((cid, path))
+            .ok_or_else(|| "no conversations to export yet".to_string()),
+    }
 }
 
 /// Render thread `cid` to markdown and write it to `path` — a directory
-/// takes the default name, a relative one resolves against `cwd`.
+/// takes the default name, a relative one resolves against `cwd`. The
+/// export is the conversation as it stands: the active branch, not the
+/// sibling branches a `/tree` jump left in the file.
 pub fn export_thread(cid: &str, cwd: &Path, path: Option<&str>) -> Result<PathBuf, String> {
     let store = Store::open()?;
     let turns = store.read_thread(cid)?;
-    let md = to_markdown(cid, &turns);
-    let target = output_path(cwd, path, cid);
+    let chain = crate::core::threads::chain_indices(&turns, turns.len().saturating_sub(1))?;
+    let active: Vec<&StoredTurn> = chain.iter().map(|&i| &turns[i]).collect();
+    let md = to_markdown(cid, &active);
+    let target = output_path(cwd, path, cid, "md");
     crate::core::fsx::write_atomic(&target, md.as_bytes(), None)
         .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
     Ok(target)
 }
 
-/// `llm-<id>.md` unless a file name was given; a directory argument gets
+/// `yak-<id>.md` unless a file name was given; a directory argument gets
 /// that name inside it.
-fn output_path(cwd: &Path, path: Option<&str>, cid: &str) -> PathBuf {
-    let default = || cwd.join(format!("llm-{cid}.md"));
-    match path {
-        None => default(),
-        Some(raw) => {
-            let p = Path::new(raw);
-            if p.is_dir() {
-                p.join(format!("llm-{cid}.md"))
-            } else if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                cwd.join(p)
-            }
-        }
+fn output_path(cwd: &Path, path: Option<&str>, cid: &str, extension: &str) -> PathBuf {
+    let filename = format!("yak-{cid}.{extension}");
+    let target = path.map_or_else(|| cwd.join(&filename), |raw| cwd.join(raw));
+    if target.is_dir() {
+        target.join(filename)
+    } else {
+        target
     }
 }
 
-/// Render `turns` (thread `id`, oldest first) as markdown.
-pub fn to_markdown(id: &str, turns: &[StoredTurn]) -> String {
+/// Render `turns` (the thread's active branch, oldest first) as markdown.
+pub fn to_markdown(id: &str, turns: &[&StoredTurn]) -> String {
     let mut out = String::new();
 
     // the first prompt makes the better title; the id is the fallback
@@ -87,7 +81,7 @@ pub fn to_markdown(id: &str, turns: &[StoredTurn]) -> String {
         turns.len(),
         if turns.len() == 1 { "" } else { "s" }
     ));
-    out.push_str(&format!("{} — exported by llm\n", meta.join(" · ")));
+    out.push_str(&format!("{} — exported by yak\n", meta.join(" · ")));
 
     let mut last_model = first.map(|t| t.model.clone()).unwrap_or_default();
     for (n, turn) in turns.iter().enumerate() {
@@ -244,6 +238,212 @@ fn flatten(s: &str, max: usize) -> String {
     }
 }
 
+/// Render thread `cid` to one self-contained HTML file — the export a
+/// phone or a browser reads: the conversation, the branch tree in a
+/// sidebar, inline images (base64, no external files), a wide-screen
+/// two-column layout that collapses to one column under 48em. Returns the
+/// path written.
+pub fn export_html_thread(cid: &str, cwd: &Path, path: Option<&str>) -> Result<PathBuf, String> {
+    let store = Store::open()?;
+    let turns = store.read_thread(cid)?;
+    let chain = crate::core::threads::chain_indices(&turns, turns.len().saturating_sub(1))?;
+    let html = to_html(cid, &turns, &chain);
+    let target = output_path(cwd, path, cid, "html");
+    crate::core::fsx::write_atomic(&target, html.as_bytes(), None)
+        .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
+    Ok(target)
+}
+
+/// The minimal HTML-escaper: the five characters that change meaning.
+fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// One attachment as an inline element: images embed their pixels when the
+/// bytes load back (a stored record keeps only provenance); anything else
+/// is a provenance note, exactly as the markdown export renders it.
+fn html_attachment(a: &Attachment) -> String {
+    if a.mime_type.starts_with("image/") {
+        let payload = if a.base64_data.is_empty() {
+            crate::core::attachments::reload(a)
+                .map(|r| r.base64_data)
+                .unwrap_or_default()
+        } else {
+            a.base64_data.clone()
+        };
+        if payload.is_empty() {
+            let from = a.path.as_deref().or(a.url.as_deref()).unwrap_or("(inline)");
+            return format!(
+                "<p class=\"attachment\">image {} — <em>bytes gone (source: {})</em></p>\n",
+                esc(&a.mime_type),
+                esc(from)
+            );
+        }
+        return format!(
+            "<img src=\"data:{};base64,{}\" alt=\"attachment\" loading=\"lazy\">\n",
+            esc(&a.mime_type),
+            payload
+        );
+    }
+    let from = match (a.path.as_deref(), a.url.as_deref()) {
+        (Some(path), _) => format!("file {}", esc(path)),
+        (None, Some(url)) => esc(url),
+        (None, None) => "inline".to_string(),
+    };
+    format!(
+        "<p class=\"attachment\">attachment {} — {}</p>\n",
+        esc(&a.mime_type),
+        from
+    )
+}
+
+/// The whole document. Styles are inline in a <style> block — no external
+/// asset, no network fetch: the file opens offline exactly as online.
+pub fn to_html(id: &str, turns: &[StoredTurn], chain: &[usize]) -> String {
+    let active: std::collections::HashSet<usize> = chain.iter().copied().collect();
+    let mut title = format!("Conversation {id}");
+    if let Some(first) = chain.first()
+        && !turns[*first].prompt.trim().is_empty()
+    {
+        title = flatten(&turns[*first].prompt, 80);
+    }
+    // the sidebar: every turn of every branch, the active chain marked
+    let mut nav = String::new();
+    let depths = crate::core::threads::tree_depths(turns);
+    for (i, t) in turns.iter().enumerate() {
+        let mark = if active.contains(&i) {
+            " class=\"on\""
+        } else {
+            ""
+        };
+        nav.push_str(&format!(
+            "<a{} href=\"#t{i}\" style=\"padding-left:{}em\"><span>{}</span> {}</a>\n",
+            mark,
+            depths[i],
+            esc(&t.ts[..t.ts.len().min(10)]),
+            esc(&flatten(&crate::term::render::turn_label(t), 34)),
+        ));
+    }
+    // the transcript: the active branch only
+    let mut body = String::new();
+    for &i in chain {
+        let t = &turns[i];
+        body.push_str(&format!(
+            "<section id=\"t{}\">\n<h2>{} · {}{}</h2>\n",
+            i,
+            esc(&t.ts[..t.ts.len().min(19)]),
+            esc(&t.model),
+            t.usage
+                .map(|u| format!(" <small>↑{} ↓{}</small>", u.input, u.output))
+                .unwrap_or_default()
+        ));
+        for m in &t.messages {
+            body.push_str(&html_message(m));
+        }
+        let answer = t.response.trim_end();
+        if !answer.is_empty() && !t.has_stored_response() {
+            body.push_str(&format!("<div class=\"a\">{}</div>\n", esc(answer)));
+        }
+        if let Some(reasoning) = t
+            .reasoning
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
+            body.push_str(&format!(
+                "<details><summary>thinking</summary><pre>{}</pre></details>\n",
+                esc(reasoning)
+            ));
+        }
+        body.push_str("</section>\n");
+    }
+    format!(
+        "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n<style>\n:root {{ color-scheme: light dark; }}\n* {{ box-sizing: border-box; }}\nbody {{ margin: 0; font: 15px/1.6 ui-sans-serif, system-ui, sans-serif; }}\n.layout {{ display: grid; grid-template-columns: 18em 1fr; min-height: 100vh; }}\nnav {{ border-right: 1px solid #8883; padding: 1em; overflow-x: hidden; }}\nnav a {{ display: block; text-decoration: none; color: inherit; opacity: .75; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: .15em .3em; border-radius: .3em; }}\nnav a.on {{ opacity: 1; font-weight: 600; background: #8882; }}\nnav span {{ opacity: .6; font-variant-numeric: tabular-nums; font-size: .85em; }}\nmain {{ padding: 1.5em; max-width: 46em; }}\nsection {{ border-top: 1px solid #8883; padding-top: 1em; margin-top: 1em; }}\nh2 {{ font-size: .8em; font-weight: 500; opacity: .6; margin: 0 0 .8em; }}\nh2 small {{ font-weight: 400; }}\n.u {{ font-weight: 600; white-space: pre-wrap; }}\n.a {{ white-space: pre-wrap; }}\npre {{ background: #8881; padding: .6em; overflow-x: auto; font-size: .85em; }}\ncode {{ font-family: ui-monospace, monospace; }}\ntool {{ opacity: .7; font-size: .85em; }}\n.attachment {{ opacity: .6; font-size: .85em; }}\nimg {{ max-width: 100%; }}\ndetails {{ margin: .4em 0; opacity: .8; }}\nsummary {{ cursor: pointer; font-size: .85em; }}\n@media (max-width: 48em) {{ .layout {{ grid-template-columns: 1fr; }} nav {{ border: 0; border-bottom: 1px solid #8883; }} }}\n</style>\n<div class=\"layout\">\n<nav>\n{}\n</nav>\n<main>\n<h1>{}</h1>\n<p class=\"attachment\">{} · {} turn{} on the active branch</p>\n{}\n</main>\n</div>\n",
+        esc(&title),
+        nav,
+        esc(&title),
+        esc(id),
+        chain.len(),
+        if chain.len() == 1 { "" } else { "s" },
+        body
+    )
+}
+
+/// One wire message as HTML.
+fn html_message(m: &Msg) -> String {
+    match m {
+        Msg::User { text, attachments } => {
+            let mut out = String::new();
+            if !text.trim().is_empty() {
+                out.push_str(&format!("<div class=\"u\">{}</div>\n", esc(text)));
+            }
+            for a in attachments {
+                out.push_str(&html_attachment(a));
+            }
+            out
+        }
+        Msg::Assistant {
+            text, tool_calls, ..
+        } => {
+            let mut out = String::new();
+            if !text.trim().is_empty() {
+                out.push_str(&format!("<div class=\"a\">{}</div>\n", esc(text)));
+            }
+            for call in tool_calls {
+                let args = serde_json::to_string_pretty(&call.arguments).unwrap_or_default();
+                out.push_str(&format!(
+                    "<p><tool>{} <code>{}</code></p>\n<pre>{}</pre>\n",
+                    esc(&call.name),
+                    esc(&flatten(&call.arguments.to_string(), 100)),
+                    esc(&args)
+                ));
+            }
+            out
+        }
+        Msg::ToolResult {
+            name,
+            content,
+            error,
+            attachments,
+            ..
+        } => {
+            let mut out = String::new();
+            let label = if error.is_some() {
+                "tool error"
+            } else {
+                "tool result"
+            };
+            out.push_str(&format!(
+                "<p><tool>{} {}</tool></p>\n<pre>{}</pre>\n",
+                label,
+                esc(name),
+                esc(content)
+            ));
+            for a in attachments {
+                out.push_str(&html_attachment(a));
+            }
+            out
+        }
+        Msg::Summary { text } => {
+            format!(
+                "<p><em>compacted summary</em></p>\n<div class=\"a\">{}</div>\n",
+                esc(text)
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,22 +460,38 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         // no argument: the session-named default in cwd
-        assert_eq!(output_path(&cwd, None, "01ABC"), cwd.join("llm-01ABC.md"));
+        assert_eq!(
+            output_path(&cwd, None, "01ABC", "md"),
+            cwd.join("yak-01ABC.md")
+        );
         // a relative name resolves against cwd
         assert_eq!(
-            output_path(&cwd, Some("notes.md"), "01ABC"),
+            output_path(&cwd, Some("notes.md"), "01ABC", "md"),
             cwd.join("notes.md")
         );
         // an existing directory takes the default name inside it
         let as_dir = dir.display().to_string();
         assert_eq!(
-            output_path(&cwd, Some(&as_dir), "01ABC"),
-            dir.join("llm-01ABC.md")
+            output_path(&cwd, Some(&as_dir), "01ABC", "md"),
+            dir.join("yak-01ABC.md")
         );
         // an absolute path to a file is used as given
         let abs = root.join("elsewhere.md");
         let as_abs = abs.display().to_string();
-        assert_eq!(output_path(&cwd, Some(&as_abs), "01ABC"), abs);
+        assert_eq!(output_path(&cwd, Some(&as_abs), "01ABC", "md"), abs);
+        // Both formats resolve directory arguments relative to the supplied cwd.
+        std::fs::create_dir(cwd.join("relative-dir")).unwrap();
+        for extension in ["md", "html"] {
+            assert_eq!(
+                output_path(&cwd, Some("relative-dir"), "01ABC", extension),
+                cwd.join("relative-dir")
+                    .join(format!("yak-01ABC.{extension}"))
+            );
+        }
+        assert_eq!(
+            output_path(&cwd, None, "01ABC", "html"),
+            cwd.join("yak-01ABC.html")
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -283,6 +499,7 @@ mod tests {
         StoredTurn {
             v: crate::core::threads::THREAD_FORMAT_VERSION,
             id: "01TESTTURN".into(),
+            parent: None,
             ts: "2026-09-13T10:00:00+00:00".into(),
             mode: "agent".into(),
             model: "openai/gpt-5".into(),
@@ -315,6 +532,7 @@ mod tests {
                 }],
                 reasoning: None,
                 reasoning_meta: None,
+                effort: None,
             },
             Msg::ToolResult {
                 call_id: "c1".into(),
@@ -324,7 +542,7 @@ mod tests {
                 attachments: Vec::new(),
             },
         ]);
-        let md = to_markdown("01THREAD", &[t]);
+        let md = to_markdown("01THREAD", &[&t]);
         assert!(md.starts_with("# hello world\n"), "{md}");
         assert!(md.contains("`01THREAD` · 2026-09-13T10:00:00+00:00 · `/tmp/project`"));
         assert!(md.contains("## 1 · 2026-09-13T10:00:00+00:00 · 4.2s · ↑1200 ↓345"));
@@ -365,7 +583,7 @@ mod tests {
                 filename: None,
             }],
         )]);
-        let md = to_markdown("01THREAD", &[t]);
+        let md = to_markdown("01THREAD", &[&t]);
         assert!(md.contains("*attachment* `image/png` — `/tmp/shot.png`"));
         assert!(!md.contains("QUJDREVGRw"));
     }
@@ -381,10 +599,11 @@ mod tests {
                 tool_calls: Vec::new(),
                 reasoning: None,
                 reasoning_meta: None,
+                effort: None,
             },
         ]);
         t.response = "the final answer".into();
-        let md = to_markdown("01THREAD", &[t]);
+        let md = to_markdown("01THREAD", &[&t]);
         assert!(md.contains("**Assistant**\n\ncalling"));
         assert!(md.contains("**Assistant**\n\nthe final answer"));
 
@@ -396,18 +615,25 @@ mod tests {
                 tool_calls: Vec::new(),
                 reasoning: None,
                 reasoning_meta: None,
+                effort: None,
             },
         ]);
         t.response = "the final answer".into();
-        let md = to_markdown("01THREAD", &[t]);
+        let md = to_markdown("01THREAD", &[&t]);
         assert_eq!(md.matches("the final answer").count(), 1);
+        let html = to_html("01THREAD", &[t], &[0]);
+        assert_eq!(
+            html.matches("<div class=\"a\">the final answer</div>")
+                .count(),
+            1
+        );
     }
 
     #[test]
     fn a_prompt_only_thread_still_exports() {
         let mut t = turn(Vec::new());
         t.response = "done".into();
-        let md = to_markdown("01THREAD", &[t]);
+        let md = to_markdown("01THREAD", &[&t]);
         assert!(md.contains("**User**\n\nhello  world"));
         assert!(md.contains("**Assistant**\n\ndone"));
     }

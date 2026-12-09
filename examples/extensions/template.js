@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// llm extension template (js, pi-compatible) — copy to
-// ~/.llm/extensions/<name> and edit the USER SECTION at the bottom.
+// yak extension template (js, host-compatible) — copy to
+// ~/.yak/extensions/<name> and edit the USER SECTION at the bottom.
 // The shim below speaks the agent's stdio protocol; the user section is
-// written in pi's extension API style (registerTool / registerCommand /
+// written in the host API style (registerTool / registerCommand /
 // on(event)), which maps onto it directly.
 
-// ---------------------------------------------------------------- protocol --
+// protocol
 const TOOLS = {};    // name -> {description, parameters, execute}
 // seconds to ask the host for your own call deadline (it defaults to 120s);
 // raise it for a tool that runs a build or another agent
@@ -17,11 +17,11 @@ function reply(obj) {
   process.stdout.write(JSON.stringify(obj) + "\n");
 }
 
-// ---------------------------------------------------------------- pi shim ---
-// The subset of pi's extension API that can be honored out-of-process:
+// host shim
+// The subset of the host API that can be honored out-of-process:
 // tools, slash commands, and event hooks. UI / editor / hotkey APIs are
 // not available and calling them raises with a clear message.
-const pi = {
+const host = {
   registerTool(def) {
     if (!def || !def.name) throw new Error("registerTool: name required");
     TOOLS[def.name] = {
@@ -43,7 +43,7 @@ const pi = {
 
   unsupported(api) {
     throw new Error(
-      `this pi extension uses "${api}", which is not available to ` +
+      `this extension uses "${api}", which is not available to ` +
         `out-of-process extensions (tools, commands and event hooks are)`
     );
   },
@@ -122,24 +122,24 @@ async function dispatch(line) {
     // let in-flight async handlers land their replies first
     setTimeout(() => process.exit(0), 100);
   } else {
-    pi.unsupported(kind);
+    host.unsupported(kind);
   }
 }
 
-// ---------------------------------------------------------- USER SECTION ----
-// pi-style extension code goes here. Examples:
+// USER SECTION
+// host-style extension code goes here. Examples:
 
-pi.registerTool({
+host.registerTool({
   name: "now",
   description: "Current local time",
   parameters: { type: "object", properties: {} },
   execute: async () => new Date().toString(),
 });
 
-pi.on("tool_call", (params) => {
+host.on("tool_call", (params) => {
   // return { decision: "deny", reason: "no" } to block a call, or
   // { args: {...} } to rewrite its arguments
   return undefined;
 });
 
-pi.run();
+host.run();

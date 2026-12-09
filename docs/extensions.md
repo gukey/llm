@@ -1,29 +1,58 @@
 # Extension API
 
-Extensions are the plugin system: anything the core skips, you build yourself as an executable
-dropped into `~/.llm/extensions/` or the project's `.llm/extensions/`; drop a file in, restart or
-`/reload`. This page is the full reference; runnable examples live in
-[`examples/extensions/`](../examples/extensions/) (`wordcount`, `websearch`, `subagent.py` — a
-tool that runs another `llm` in its own context window, `repeat_guard.py` — a `tool_call` deny gate
-for stuck loops, `fold_repeats.py` — a `tool_result` rewriter that folds repeated log lines, plus the
-`template.js`/`template.py` starter templates). `template.js` runs as-is under node >= 23.6
-(native type stripping); bun and deno work too.
+Extensions are the plugin system: anything the core skips, you build yourself as an executable dropped into `~/.yak/extensions/` or the project's `.yak/extensions/`; drop a file in, restart or `/reload`. This page is the full reference; runnable examples live in [`examples/extensions/`](../examples/extensions/), one row each in the table below. Copy what you need; nothing mounts unless you install it.
 
-Extensions run with your full user permissions and inherit your environment. Only install or
-write code you would run yourself.
+Extensions run with your full user permissions and inherit your environment. Resident extensions also receive `YAK_BIN` pointing to the running yak executable, so child agents use the same build even when PATH contains an older installation; an explicit `YAK_BIN` override is preserved. Only install or write code you would run yourself.
+
+## The examples
+
+Every runnable example in [`examples/extensions/`](../examples/extensions/), one row each. The six tools migrated off the built-in registry (`ls`, `plan` (the former `update_plan`), `grep`+`glob` riding the one `search` extension, `memory` (the former `remember`), `webfetch`) are byte-compatible with their built-in former selves.
+
+| Example | Kind | What it does |
+|---|---|---|
+| `ls` | script tool | directory listing; the reference tool the host used to carry built in, kept byte-compatible |
+| `plan` | script tool | the checklist (renamed from `update_plan`): a `{step, status}` list with at most one `in_progress`; the plan lives in the model's own tool call, so no harness-side state |
+| `search` | script tool | the `grep`/`glob` pair over ripgrep, read-only over the tree; read-tier, never prompts |
+| `memory` | resident | memory (renamed from `remember`): injects global and project memory sections and maintains `~/.yak/YAK.md` / project `.yak/YAK.md` (`action=list|add|patch|remove|compact`, one dated deduped line per add, hash-guarded maintenance, 16 KiB injection budget); write-tier |
+| `commands` | resident | Markdown prompt-template commands from project and user directories; frontmatter `system` becomes task-local system text |
+| `export` | resident | `/export` command forwarding the current thread to the core `yak export --thread` implementation |
+| `status` | resident | `/status` command rendering the live session context supplied to `run_command` |
+| `webfetch` | resident | the page fetcher; the one way off the machine; exec-tier. On a deepseek-model session a failed or JS-hollow direct GET retries via DeepSeek's Fetch API (server-rendered Markdown, `markdown: true` forces it; key from `DEEPSEEK_API_KEY` or the deepseek provider in config.json) |
+| `template.py` / `template.rs` / `template.js` | templates | starter templates in the three languages; `template.js` runs as-is under node >= 23.6 (native type stripping), bun and deno work too; `template.rs` is compiled by the host with rustc, content-hash cached |
+| `r_stats/` | script tool, R | base-R numeric summary; `main.yak.json` selects `main.R` and launches `Rscript --vanilla`, no R packages required |
+| `bioinformatics/` | resident, Python | native search-and-call access to 74 bioinformatics providers (357 capabilities), paginated discovery and provider constraints; no MCP backend; [installation, dependencies and constraints](../examples/extensions/bioinformatics/README.md) |
+| `mcp_bridge.py` | resident | mounts an MCP server (stdio or streamable HTTP) as one `<server>__<tool>` per MCP tool; config in `mcp_bridge/config.json`; a server declaring the `resources` capability also mounts `<server>__resources` + `<server>__resource`; `defer: true` mounts `<server>__search` + `<server>__call` instead of the server's whole list — the model searches the cached tools/list by name/purpose and calls through the bridge |
+| `subagent.py` | resident | runs another `yak` in its own context window against an agent definition from `~/.yak/extensions/subagent/agents/` or `.yak/agents/`; `fork: true` runs the child on a forked branch of this conversation instead (`--session <id> --fork`, the parent thread id taken from the call frame's `context`) |
+| `evolve/` | resident, Python stdlib | automatic task-end memory/skill review in a restricted child yak; reuses `memory` and `skills`, with `/refine [focus]` for manual review — see [automatic learning](usage.md#automatic-learning) |
+| `session_log.py` | resident | the `session_log` tool: a bounded read over this conversation's persisted thread file — `list` gives one row per round (positions), `show` replays full rounds from/to — so rounds and tool results the context projection dropped (compaction, output caps) can be recovered instead of lost; reads `context.thread` off the frame, never guesses it |
+| `skills` | resident | SKILL.md discovery as a plugin: the `<available_skills>` system-prompt section, the banner/`/help` skill list and every `/skill:<name>` command — the user namespace (`~/.yak/extensions/skills/`: real dirs are self-owned skills, symlinks are collection installs out of the unscanned `repos/` store, provenance in `registry.json`), `~/.agents/skills`, and project-level (nearest `.yak/skills`/`.agents/skills`/`.llm/skills`/`.yak/extensions/skills`; bounded by the git root) homes, project shadowing user by name; `skill_manage` maintains real-directory skills through guarded reads/writes (`references/` and `templates/` helpers included) and `/curator` indexes, dedupes, archives, installs and uninstalls them — see [automatic learning](usage.md#automatic-learning) |
+| `repeat_guard.py` | resident | a `tool_call` deny gate for stuck loops |
+| `session_search/` | resident, Python | the `session_search` tool over a disposable SQLite FTS5 index of the persisted transcripts (`search`, `read`, `reindex`); active branch by default, thread/turn/role provenance on every hit, transcripts never modified |
+| `vector_search/` | resident, Python | the `vector_search` tool: explicit `add`/`search`/`delete`/`list` over SQLite-stored embeddings with an exact cosine rank, no vector database; `vector_search/config.json` names the OpenAI-compatible embeddings endpoint, key (`${ENV}`) and model, and a collection is pinned to that identity |
+| `workspace_checkpoint.py` | resident | workspace snapshots, no git required: a `turn_start` full mirror + `session_before_tree` roll-back that `/tree` rides, plus a `tool_call` observer that snapshots the files `write`/`edit` are about to touch (`YAK_CHECKPOINT_BASH=1` mirrors the whole tree before `bash` too) and an `/undo [N]` command that walks those pre-tool snapshots back (consumed as it goes; files the rolled-back call created are removed again) |
+| `notify.py` | resident | an `approval`/`agent_end` subscriber that raises a desktop notification; approval prompts and finished answers reach you outside the terminal; in Konsole a native bell notification returns to its originating tab when clicked |
+| `model_here` | resident | the project-model pin: `/model-here` reads and writes `models.default` in `<project>/.yak/config.json`, honored inside the project |
+| `model_pin` | resident | the per-directory model pin, kept automatically: an `agent_start` subscriber that writes `<cwd>: <model>` into `<user_dir>/extensions/model_pin/pins.json` for non-subagent tasks, so a child model cannot change the next session’s default |
+| `websearch` | resident | a `/web` command plus `web_search` tool; DeepSeek's Search API (model-facing summaries, query operators like `site:`/`lang:`/`after:` pass through) when the session's model is a deepseek one — key from `DEEPSEEK_API_KEY` or the deepseek provider in config.json — then Brave's Search API when `BRAVE_API_KEY` is set, else a keyless DuckDuckGo→Wikipedia chain |
+| `ssh.py` | resident | remote access over plain `ssh` subprocesses with hardened arguments (BatchMode, no forwarding, host keys pinned in the extension's own known_hosts); `ssh_exec`/`ssh_read`/`ssh_write` and a `/ssh` status command; hosts in `ssh.json` |
+| `workflow.py` | resident | resumable graph orchestration: JSON graphs of agent/tool/router/parallel/human/subgraph nodes, each agent node its own model and tool subset run as a `yak --json` child; append-only event logs under `~/.yak/workflows/`, replay-based resume, `/workflow` commands and a `workflow_run` tool; graphs and their format live in `examples/workflows/` (see its README) |
+| `compact_summary` | resident | a `compact` subscriber that distills the dropped tool results into a `preserved` digest block (tools ran, first line of each result) appended to the built-in summary |
+| `scheduler` | resident | entries in `~/.yak/schedules.json` (`at "HH:MM"` or `every_minutes`) fire standalone `yak -p` runs in the background, transcripts under `~/.yak/scheduler-logs/`; `/schedule` lists, pauses and fires by hand |
+| `review_gate` | resident | `/review [focus]` spawns a read-only `yak --json` child (its own model, or `$YAK_REVIEW_MODEL`) over the uncommitted diff and returns the reviewer's verdict |
+| `todo_board` | resident | `todo_read`/`todo_write` tools keep a persisted {step, status} board per working directory (at most one `in_progress`), rendered live as a lane row while a write runs; `/todos` shows what was left open |
+| `autolint.py` | resident | a `tool_result` observer that runs the written/edited file's formatter or linter and appends its diagnostics to what the model reads next — the cheapest moment to fix style; check-only by default (`AUTO_FIX = True` runs the formatter's write mode first), and the thread file keeps the tool's own result |
+| `session_context.py` | resident | a `system` section computed at session start — project, git branch/state, last commit and optional `.yak/rules/*.md` rule text — so the model starts knowing where it stands (the startup snapshot, not a live feed) |
+| `stop_guard.py` | resident | `/goal <text>` records a task's success condition and `/go [note]` submits it back as one continuation round — goal, previous answer and "keep working or declare DONE:" — advancing a long objective one deliberate round at a time; deliberately a command, not an automatic stop hook |
+| `usage_tracker.py` | resident | a `turn_end` ledger (`~/.yak/usage.jsonl`) plus `/usage [today\|month\|all]` totaling tokens by model, with an estimated cost when a `prices.json` beside the script maps model names to USD per million tokens (unmatched models report tokens only); subagent children are flagged `subagent: true` |
 
 ## Discovery
 
 | Home | Notes |
 |---|---|
-| `.llm/extensions/` (nearest walking up from cwd) | project copy, wins by name |
-| `<user_dir>/pkg/<pkg>/extensions/` (project-local, then user pkgs) | from `llm install` packages |
-| `~/.llm/extensions/` | user-global |
+| `.yak/extensions/` (nearest walking up from cwd) | project copy, wins by name |
+| `~/.yak/extensions/` | user-global |
 
-Every file (not directory) in these homes is scanned. Same stem name in two homes: the project
-copy wins. A file is either a **script tool** (it carries a manifest header, see below) or a
-**resident extension** (anything else, but it must be executable — the exec bit on unix, one of
-`.exe`/`.bat`/`.cmd`/`.ps1` on Windows). Config keys:
+Each home supports single-file extensions and directory extensions. A directory `<name>/` has one entry: `main.yak.json` can select it with `entry`; otherwise discovery uses `main.py` (run with Python, no executable bit required), executable `main`, or `main.exe` on Windows, in that priority order. Its identity is the complete directory name; directory entries win over same-name files within one home. Discovery never recursively executes helper files. Optional directory manifests live at `<name>/main.yak.json`. Configuration, caches and user content can live alongside the entry without becoming extensions. Project extensions take precedence over user extensions. An absent home is ignored; an unreadable home or invalid manifest fails discovery with its path. A file is either a **script tool** (it carries a manifest header, see below) or a **resident extension** (anything else, with either a sidecar `command` or an executable entry: the exec bit on unix, one of `.exe`/`.bat`/`.cmd`/`.ps1` on Windows). Config keys:
 
 ```json
 {
@@ -34,23 +63,65 @@ copy wins. A file is either a **script tool** (it carries a manifest header, see
 }
 ```
 
-`disabled` matches a file's stem or a script tool's declared manifest name —
-either spelling disables it.
+`disabled` matches a single file's stem, a directory extension's directory name, or a script tool's declared manifest name. Disabling keeps installed code and data intact so it can be enabled again without reinstalling.
 
-`/reload` re-discovers and respawns everything. A broken or slow extension degrades alone: it
-warns dimly and mounts nothing; `/status` shows the failure reason. Extension stderr is kept in
-a 20-line diagnostics tail — stray stdout that is not valid protocol lands there too.
+### Plugin-owned files
+
+Keep each plugin's code and data together. The shipped examples use `extensions/skills/` for installed skills (a pre-registry `local/` subdir is migrated into the namespace on first start) and `extensions/skills/repos/<repo>/` for intact collection clones, `extensions/commands/templates/` for prompt templates, `extensions/subagent/agents/` for agent definitions, `extensions/model_pin/pins.json` for directory pins, and `extensions/mcp_bridge/config.json` plus `cache.json` for MCP configuration and discovery cache.
+
+Updating the yak binary does not rewrite user-installed plugin scripts or move user data. To migrate an existing single-file plugin, stop its process, move its script to `<name>/main.py`, install the matching updated example, and move its owned files together. Move root `skills-src/` clones to `extensions/skills/repos/` before removing obsolete skill symlinks; a leftover `extensions/skills/local/` is migrated into the namespace automatically on the next start. Move root `commands/`, user-level `agents/*.md` (to `extensions/subagent/agents/`; a project `.yak/agents/` is still read, losing to the plugin home) and `model-pins.json` to the plugin-owned locations above, and move MCP's old `mcp.json` and `mcp_cache.json` to its `config.json` and `cache.json`. The former `pkg/` directory is no longer scanned. Copy any extensions, skills or prompt templates you still use into the homes above. Preserve credentials and repository contents; do not overwrite existing destinations or delete plugin-owned user files during an update. Restart or `/reload` after migration. The core still reads the legacy root pin table, with a warning, until that migration is complete.
+
+### The sidecar manifest: `<stem>.yak.json`
+
+An extension file may declare its identity, environment and launch command in an optional sidecar, `<stem>.yak.json` beside it (for both residents and script tools). Directory extensions always use `main.yak.json`, including when `entry` selects a different filename:
+
+```json
+{
+  "version": "1.2.0",
+  "env": ["AWS_*", "DEPLOY_TOKEN"]
+}
+```
+
+- `version` is informational: `/status` and the banner show the plugin as `stem@version`.
+- `env` narrows every spawn of the extension to a small baseline (`PATH`, `HOME`, `TMPDIR`, `LANG`, `TERM`) plus the variables matching the patterns (`*` wildcard, exact otherwise). Absent — or no sidecar at all — inherits the full environment, as always. Declare only what the extension genuinely reads: a whitelist is a trust statement, and a sidecar without the extension file itself stays inert.
+- `command` is an optional nonempty array of strings: program first, then fixed arguments. The host appends the entry file path, then the tool argument in `arg-mode: argv`. This overrides the script header's `interpreter`, the default Python launcher and automatic Rust compilation. Tokens support `${ENV_VAR}` expansion. No shell parses them: paths with spaces stay one token, and shell operators have no special meaning. A bare program name resolves through the inherited `PATH`; use an absolute program path to pin a runtime. Relative program paths resolve from the agent's working directory, not the plugin directory.
+- `entry` is directory-only: a nonempty relative file path inside the extension directory, without `..` components. The selected file must exist. It can be non-executable when `command` is provided or when it is a manifest script tool; otherwise normal executable requirements apply. For an explicitly selected `main.py`, the existing Python default still applies. Single-file sidecars cannot declare `entry`.
+- Unknown keys are ignored; a malformed sidecar fails discovery loudly (it declares a security boundary — half-applying one is worse than refusing the plugin). The sidecar file is never scanned as an extension and does not claim the stem.
+
+`/reload` re-discovers and respawns everything, incrementally: a resident whose file and sidecar still carry the same fingerprint keeps running untouched (its child process, tool state and live progress survive the reload) — only new, changed and removed files are spawned and shut down. A broken or slow extension degrades alone: it warns dimly and mounts nothing; `/status` shows the failure reason. Extension stderr is kept in a 20-line diagnostics tail: stray stdout that is not valid protocol lands there too.
+
+### Choosing Python, Node or R
+
+For a directory extension, select any language explicitly in `main.yak.json`:
+
+```json
+{
+  "entry": "main.R",
+  "command": ["Rscript", "--vanilla"]
+}
+```
+
+This launches `Rscript --vanilla <entry-path>`. For Node use `"entry": "main.js"` and `"command": ["node"]`; for a specific Python environment use `"entry": "main.py"` and `"command": ["/absolute/path/to/.venv/bin/python", "-u"]`. A single-file `stats.R` can instead have a `stats.yak.json` containing only `"command": ["Rscript", "--vanilla"]`.
+
+Without an explicit command, directory `main.py` uses `python3 -u` on Unix and `python -u` on Windows. Other executable entries run directly (on Unix the shebang chooses their interpreter); script tools can declare `interpreter` as below. yak does not activate `.venv`, inspect `.python-version` or `.nvmrc`, install runtimes, or choose a different interpreter after a launch failure. Activate your environment before starting yak, use a version manager already on `PATH`, or pin an absolute interpreter path in `command`. Missing runtimes surface as extension/tool errors.
+
+To try the base-R example, copy the complete directory (including its manifest), then restart or `/reload`:
+
+```sh
+mkdir -p ~/.yak/extensions
+cp -R examples/extensions/r_stats ~/.yak/extensions/
+Rscript --vanilla ~/.yak/extensions/r_stats/main.R '1,2,3,4'
+```
+
+The script prints count, mean, median, minimum and maximum; it rejects empty or non-finite inputs. As a yak tool it exposes `r_stats` with a `values` string argument. No R packages are needed. An R resident extension uses the same entry configuration, but implements the [resident protocol](#resident-extensions); JSON handling typically uses `jsonlite`, protocol replies must be flushed, and stdout is reserved for protocol messages.
 
 ## Script tools
 
-A comment header on any script makes it a tool. The host spawns it **per call**, feeds the
-arguments, collects stdout as the result and owns timeout and size caps. No exec bit needed —
-declare an interpreter and the host runs the script through it (this is what makes the form work
-on Windows too).
+A comment header on any script makes it a tool. The host spawns it **per call**, feeds the arguments, collects stdout as the result and owns timeout and size caps. No exec bit needed: declare an interpreter and the host runs the script through it (this is what makes the form work on Windows too).
 
 ```python
 #!/usr/bin/env python3
-# --- llm-tool: wordcount
+# --- yak-tool: charcount
 # description: count characters, words and lines of a text
 # args: text (string) the text to measure
 # arg-mode: argv
@@ -61,15 +132,14 @@ text = sys.argv[1] if len(sys.argv) > 1 else ""
 print(f"{len(text)} chars · {len(text.split())} words")
 ```
 
-Manifest fields (lines of `#` or `//` comments after the `--- llm-tool:` marker, until the first
-non-comment line):
+Manifest fields (lines of `#` or `//` comments after the `--- yak-tool:` marker, until the first non-comment line):
 
 | Field | Meaning |
 |---|---|
-| `--- llm-tool: <name>` | the marker + tool name (required) |
+| `--- yak-tool: <name>` | the marker + tool name (required) |
 | `description: <text>` | shown to the model in the tool list |
 | `args: <name> (<type>) <desc>` | one schema property; repeatable. Types: `string`, `int`/`integer`, `number`/`float`, `bool`/`boolean`, `list`/`array`. Every declared arg is required |
-| `arg-mode: argv` | single declared argument arrives as plain `argv[1]` instead of stdin JSON |
+| `arg-mode: argv` | exactly one declared argument (required); its value arrives as plain `argv[1]` instead of stdin JSON |
 | `interpreter: <prog>` | run the file through this program (`${ENV}` expanded); without it the file runs itself |
 | `timeout: <secs>` | per-call timeout; default `extensions.tool_timeout` (120s) |
 | `tier: read\|write\|exec` | trust tier the approval matrix sees; default `exec` |
@@ -77,65 +147,75 @@ non-comment line):
 Invocation contract:
 
 - default mode: the arguments object arrives as **one JSON line on stdin** (`{"text": "..."}`)
-- `arg-mode: argv`: the single declared argument arrives as `argv[1]` as plain text — shell
-  scripts never parse JSON
+- `arg-mode: argv`: requires exactly one declared argument, delivered as `argv[1]` as plain text; an absent value fails the call rather than being replaced with an empty string
 - stdout is the tool result (stderr is appended when non-empty; both are capped)
 - exit code `0` → normal result, anything else → error result (the exit code is appended)
 - timeout → the call is interrupted and returned as an error result
 - cwd is the agent's working directory
 - script tools are exec-tier unless the manifest declares otherwise: the approval matrix applies (see below)
 
+### Rust script tools
+
+A `.rs` file with the same header is a script tool too — Rust has no interpreter, so the host compiles it instead: first call runs `rustc --edition 2021 -O` and caches the binary under `~/.yak/tmp/rs-cache/<stem>-<content-hash>` (rebuilt only when the source changes; the cache rides the weekly tmp sweep). The compile shares the tool's timeout and rustc's stderr reaches the tool log, so a broken tool fails with its diagnostics.
+
+```rust
+// --- yak-tool: rustgreet
+// description: greet a name
+// args: name (string) the name to greet
+// arg-mode: argv
+fn main() {
+    let name = std::env::args().nth(1).unwrap_or_default();
+    println!("hello, {name}");
+}
+```
+
+The stdlib is what a bare `rustc` gives you: no crates, no Cargo project — single-file sources only (the manifest header lines are comments, so they compile as-is). Crates need a real build; for that build a binary the normal way (`cargo build --release`) and drop the executable in as a resident extension instead. A missing rustc is an error with install instructions (rustup or a system package), never a silent fallback.
+
 ## Resident extensions
 
-For hooks, commands and multi-call tools: the process is spawned **once** per session and speaks
-one JSON message per line over stdio. stdout carries only the protocol — anything else goes to the
-diagnostics tail. stderr is the human channel, and while a call is in flight it is also **live
-progress**: every line the extension prints is shown in the session's tool log for that call
-(dim, same as a tool's own output) and none of it reaches the model — the tool result stays exactly
-the string your reply carries. Use it for "found 3 of 50 files" reporting from a long tool; the
-buffer is bounded (the last 64 lines per call) and drained when the next call starts, so stderr is
-progress, never a result channel.
+For hooks, commands and multi-call tools: the process is spawned **once** per session and speaks one JSON message per line over stdio. stdout carries only the protocol: anything else goes to the diagnostics tail. stderr is the human channel, and while a call is in flight it is also **live progress**: every line the extension prints is shown in the session's tool log for that call (dim, same as a tool's own output) and none of it reaches the model: the tool result stays exactly the string your reply carries. Use it for "found 3 of 50 files" reporting from a long tool; the buffer is bounded (the last 64 lines per call) and drained when the next call starts, so stderr is progress, never a result channel.
 
 ### Lifecycle
 
 1. Host spawns the file (cwd = agent working directory).
 2. Host sends `initialize`; the extension must reply within **10s**.
-3. Requests flow: `call_tool`, `run_command`, `event` — each answered by id.
-4. On exit or `/reload`: host sends `shutdown` and waits up to 0.5s for a clean exit, then kills
-   the process. A dead extension is respawned lazily on its next use (tool call, command or hook) — a crash
-   costs one call, not the rest of the session. `/reload` still re-reads the discovery dirs.
+3. Requests flow: `call_tool`, `run_command`, `event`: each answered by id.
+4. On exit or `/reload`: host sends `shutdown` and waits up to 0.25s for a clean exit, then kills the process. A dead extension is respawned lazily on its next use (tool call, command or hook): a crash costs one call, not the rest of the session. `/reload` still re-reads the discovery dirs.
 
 ### Messages
 
-Every request carries `id` (and `"v": 1`), every reply echoes it. Requests you do not understand
-may be ignored silently — the host times them out.
+Every request carries `id` (and `"v": 1`), every reply echoes it. Requests you do not understand may be ignored silently: the host times them out.
 
-**`initialize`** — advertise what you provide:
+**`initialize`**: advertise what you provide:
 
 ```json
-→ {"id": 1, "type": "initialize", "v": 1, "params": {"version": "0.1.9", "cwd": "/home/me/proj"}}
+→ {"id": 1, "type": "initialize", "v": 1, "params": {"version": "0.1.9", "cwd": "/home/me/proj", "user_dir": "/home/me/.yak"}}
 ← {"id": 1, "result": {
      "tools":    [{"name": "deploy", "description": "Deploy the current tree",
                     "parameters": {"type": "object", "properties": {}, "required": []}}],
      "commands": ["guard"],
      "events":   ["tool_call", "turn_end"],
+     "system":   "a section appended to the agent system prompt",
+     "skills":   [{"name": "pdf", "description": "extract tables", "model_invocation": true}],
      "tool_timeout": 900
    }}
 ```
 
-`parameters` is JSON Schema; `commands` and `events` may be empty lists or omitted. Each tool may
-carry an optional `"tier": "read" | "write" | "exec"` (default `exec`).
+`parameters` is JSON Schema; `commands` and `events` may be empty lists or omitted. Each tool may carry an optional `"tier": "read" | "write" | "exec"` (default `exec`).
 
-`tool_timeout` (seconds, optional) is your own deadline for `call_tool` — ask for it when your tool
-legitimately runs for minutes (spawning a build, running another agent). It replaces the config
-default for this extension and is clamped to one hour; omit it and `extensions.tool_timeout`
-applies. The wait stays interruptible either way.
+`params.user_dir` is the resolved yak user directory (honors `YAK_USER_PATH`), so an extension can find its global homes without guessing at `~`.
 
-Tool names are registry-wide: a name that collides with a built-in or another extension is
-exposed as `<extension-stem>__<name>` (the wire protocol keeps the original name).
+Three more reply keys mount surfaces beyond tools and commands:
 
-**`call_tool`** — the model invoked one of your tools (deadline: the `tool_timeout` you asked for
-at `initialize`, else `extensions.tool_timeout`, 120s default):
+- **`system`** (string): appended to the agent system prompt for the session — the seam a skill index, a project glossary or house rules ride on (the `skills` example builds its `<available_skills>` block here). Continuations keep the stored prompt verbatim, sections included.
+- **`skills`** (list of `{name, description, model_invocation?}`): the skills your extension mounts; the banner, `/help` and `/skill:` completion list them. `model_invocation` defaults true (listed to the model in whatever `system` section you contribute).
+- **`task`** in a `run_command` reply (see below).
+
+`tool_timeout` (seconds, optional) is your own deadline for `call_tool`: ask for it when your tool legitimately runs for minutes (spawning a build, running another agent). It replaces the config default for this extension and is clamped to one hour; omit it and `extensions.tool_timeout` applies. The wait stays interruptible either way.
+
+Tool names are registry-wide: a name that collides with a built-in or another extension is exposed as `<extension-stem>__<name>` (the wire protocol keeps the original name).
+
+**`call_tool`**: the model invoked one of your tools (deadline: the `tool_timeout` you asked for at `initialize`, else `extensions.tool_timeout`, 120s default):
 
 ```json
 → {"id": 2, "type": "call_tool", "v": 1, "name": "deploy", "args": {}, "tool_call_id": "call_7f3"}
@@ -143,23 +223,26 @@ at `initialize`, else `extensions.tool_timeout`, 120s default):
 ← {"id": 2, "error": "deploy script not found"}        // error tool result
 ```
 
-`tool_call_id` is the model's own id for this call: key per-call state on it when several calls of your
-tool can be in flight (the read-only batch runs them concurrently). A script tool (`# --- llm-tool:`)
-does not see it — the host feeds those the arguments only.
+`tool_call_id` is the model's own id for this call: key per-call state on it when several calls of your tool can be in flight (the read-only batch runs them concurrently). A script tool (`# --- yak-tool:`) does not see it: the host feeds those the arguments only.
 
-The reply's `result` should be a string; any other JSON value is serialized as its pretty form.
+Every `call_tool` frame also carries the live session `context`, the same shape a `run_command` frame has: `thread` (the conversation's thread id — null until the first round persists, and always null under `--no-session`), `cwd`, `model` (bare id), `qualified_model` (`provider/model`), `context_tokens` (the same value as `context.tokens`), `context` (occupancy projection, below), `messages`, `turn` (the last persisted round's turn id; fresh on the round boundary, null otherwise), `usage`, `last_usage`, `tools` (count), `tool_names` (the selected tool names), `thinking`, `persist_error` (a transcript write failure, otherwise null) and `plugins`. Extensions that need the session read it here and never guess it: the thread store is not scanned by name or directory. The host refreshes the shared value at session build and task boundaries, `/clear` and `/resume`; each round also publishes the current turn id, thread id and any persistence error immediately, before subsequent tool calls or `agent_end`. The remaining fields are task-boundary snapshots, not a live model trace.
 
-**`run_command`** — the user typed your `/command` (deadline 120s):
+The nested `context` object is also returned by RPC `get_state`: `tokens` (estimated current occupancy), `window` (model capacity or null), `percent` (unclamped occupancy percentage or null), `remaining` (capacity minus occupancy, floored at zero, or null), `compact_at` (effective automatic compaction threshold or null when off), `source` (`provider_calibrated` or `estimated`), `breakdown` (`system`, `tools`, `messages`, each a local token estimate) and `unpriced_attachments` (number of nonempty attachment payloads omitted from the local heuristic). Provider calibration includes cached input once, not as extra occupancy. The breakdown is independently estimated and need not sum to the calibrated total. All totals remain projections, not exact next-request counts; older hosts omit `context` entirely.
+
+The reply's `result` should be a string; a list lays out as **segments** — strings are text items, `{"text": .., "console": true}` items are console lines — with more than one text item each headed `==> text N/M <==` and console lines following in one `<console_output>` block. Any other JSON value is serialized as its pretty form. A string over the shared caps (2000 lines / 50 KB / a 12k-token estimate) is cut to the tail and the cut **marked in the text** (`[output truncated to fit the context window]`), exactly as the builtin tools mark theirs: the model must be able to tell a complete answer from a truncated one.
+
+**`run_command`**: the user typed your `/command` (deadline 120s):
 
 ```json
-→ {"id": 3, "type": "run_command", "v": 1, "name": "web", "args": "rust ureq"}
+→ {"id": 3, "type": "run_command", "v": 1, "name": "web", "args": "rust ureq", "context": {"thread": "01H…", "cwd": "/home/me/proj", "model": "provider/model", "context_tokens": 12000}}
 ← {"id": 3, "result": "via duckduckgo\n1. ureq - docs.rs\n   https://docs.rs/ureq …"}
 ```
 
-`args` is everything after the command name, as one string. The reply prints dim in the session.
+The host unwraps the envelope's `result` once. A string result prints as text, line breaks and Unicode intact; any other value prints as its pretty JSON form unless it selects the task behavior below.
 
-**`event`** — see the table below (deadline 5s). Only `tool_call` and `tool_result` replies are
-interpreted; other events are fire-and-forget (reply `null` or nothing).
+`args` is everything after the command name, as one string. `context` carries the live session's thread id, cwd, model, usage, context estimate, tool count and mounted plugin rows; extensions that do not need it may ignore it. The reply prints dim in the session. A command whose answer is *work for the model* replies with a task instead of text — `{"result": {"task": "…", "system": "…"}}` — and the session submits that string as one agent task (the `/skill:<name>` shape: the `skills` example reads the SKILL.md off disk and hands back a `<skill name dir>` prompt). The optional `system` is appended only for this task and is restored afterwards. `task` wins over a printed `result` when both ride the reply.
+
+**`event`**: see the table below. Only `tool_call`, `tool_result`, `compact` and `session_before_tree` replies are interpreted, and only those four wait for one (deadline 5s). Every other event is fire-and-forget: the host delivers it and moves on, so a subscriber answers `null` (or nothing at all) and a slow/no answer costs the session nothing.
 
 ```json
 → {"id": 4, "type": "event", "v": 1, "name": "tool_call",
@@ -167,32 +250,50 @@ interpreted; other events are fire-and-forget (reply `null` or nothing).
 ← {"id": 4, "result": {"decision": "deny", "reason": "build dir is mounted"}}
 ```
 
-**`interrupt`** — the user pressed ctrl+c while your tool call was running, so the host has stopped
-waiting and gone on with the turn:
+**`interrupt`**: the user pressed ctrl+c while your tool call was running, so the host has stopped waiting and gone on with the turn:
 
 ```json
 → {"id": 6, "type": "interrupt", "v": 1, "cancelled": 5}
 ```
 
-No reply is expected (the request is already abandoned; answer if you like, the reply is dropped as
-unknown). Most extensions can ignore it — your call's deadline is what ends it. It exists for tools
-that own work of their own: stop child processes, release locks, then return early. An extension
-that only learns about it from its main loop hears it late, because that loop is blocked inside the
-call; `subagent.py` reads stdin on a second thread for exactly this reason.
+No reply is expected (the request is already abandoned; answer if you like, the reply is dropped as unknown). Most extensions can ignore it: your call's deadline is what ends it. It exists for tools that own work of their own: stop child processes, release locks, then return early. An extension that only learns about it from its main loop hears it late, because that loop is blocked inside the call; `subagent.py` reads stdin on a second thread for exactly this reason.
 
-**`shutdown`** — `{"type": "shutdown"}` with no id; clean up and exit.
+**`shutdown`**: `{"type": "shutdown"}` with no id; clean up and exit.
+
+### Lane frames
+
+While a call is in flight an extension may stream **lane frames** on stdout — id-less lines the terminal renders as one status row per lane, rewritten in place as work moves (stderr stays the fire-and-forget diagnostics channel):
+
+```json
+→ {"type": "lane", "v": 1, "lane": "1/2 coder", "text": "bash: cargo test"}
+```
+
+- one lane name = one row on screen; an update with a known name rewrites that row, an unknown name appends a row below the block
+- `text` is one line (overlong rows wrap to the terminal); the whole block retracts before any other output prints and repaints below it, so rows never interleave with streamed tool output
+- scoped to the running call: the block is gone at the next `tool_start`, and lanes never enter the transcript — the tool result is the report
+- `--json` surfaces each frame as a `{"type": "lane", "lane": .., "text": ..}` event, so a wrapper can mirror the parallel view
+- a lane frame missing `lane` or `text` is not an error: it lands in the diagnostics tail like any other id-less line
+
+`subagent.py` drives its whole live view this way: every child's tool activity, worktree verdict and final state update that child's row, so two parallel writers read as two rows each ticking on their own.
 
 ### Events
 
+Every event frame also carries a top-level `context` with the same shape as `call_tool` and `run_command`. In particular, the first task's persisted thread id is already available to `agent_end`; under `--no-session` it stays null. Observational events do not wait for a reply: start long background work on a worker thread and keep reading shutdown/interrupt frames.
+
 | Event | Fired | `params` |
 |---|---|---|
-| `agent_start` | once per task, before the first model call | `{cwd, task}` |
-| `input` | the pending user message, before each model call | `{text, attachments: [{path, url, mime_type}]}` |
+| `agent_start` | once per task, before the first model call | `{cwd, task, model}`: `model` is the task's resolved `provider/model` |
+| `input` | the pending user message, before each model call | `{text, attachments: [{path, url, mime_type}], cwd, focused?}`: same `cwd`/`focused` semantics as `agent_end` |
 | `turn_start` | each agent loop turn | `{turn}` |
 | `turn_end` | each completed model call | `{turn, usage: [in, out, cached] or null}` |
-| `tool_call` | **before** each tool runs — see gate semantics | `{tool, args}` |
-| `tool_result` | after each tool call (once), before it enters the transcript | `{tool, args, tool_call_id, summary, is_error, error, content}` — reply `{"content": ..}` to replace it, see below |
-| `agent_end` | task finished or interrupted | `{final_text, interrupted}` |
+| `tool_call` | **before** each tool runs: see gate semantics | `{tool, args}` |
+| `tool_result` | after each tool call (once), before it enters the transcript | `{tool, args, tool_call_id, summary, is_error, error, content}`: reply `{"content": ..}` to replace it, see below |
+| `compact` | a compaction is due — the pre-request check, an overflow refusal, a silent overflow, or the manual `/compact` — before the built-in summarizer runs | `{reason: "trigger"\|"overflow"\|"stalled"\|"manual", trigger_tokens, keep_recent_tokens, instructions?, dropped_tool_results}`: `instructions` rides only a manual `/compact [text]`; `dropped_tool_results` lets an extension recover state after resume; reply `{"decision": "compact", "summary": .., "keep_recent_tokens": n}` to replace it, see below |
+| `approval` | an approval prompt is about to surface, before it blocks | `{cwd, tool, preview, pattern, focused?}`: `pattern` is the matched ask-list line for a bash ask, else null — the desktop-notification seam (see `notify.py`); fire-and-forget. Auto-allowed calls (read-tier, allow policies, `tool_call` pre-allow without a blacklist hit) never fire it |
+| `agent_end` | task finished or interrupted | `{cwd, final_text, interrupted, focused?}`: `cwd` (on both events, and on `agent_start`) is the session's working directory — with more than one yak running it is what tells the notifications apart. `focused` (on both events) is present only when the terminal reports focus (`ESC[I`/`ESC[O`, the focus-report mode held while yak reads input): true means the window is focused, so the user is already looking and a notification is noise — `notify.py` stays quiet then (its `NOTIFY_WHEN = "always"` opts out); absent means focus is unknown, and a gate must not guess |
+| `session_before_tree` | `/tree` picked a turn, before the session moves to it | `{thread, kept_turns, dropped_turns, dropped_ids}`: the ids leaving the active branch (the active chain minus the chain the jump lands on; the turns stay in the file as a sibling branch — nothing is deleted) — restore the workspace here (see the checkpoint example); a hook error or timeout aborts the jump before the transcript moves |
+
+The `notify.py` example uses native bell notifications on Linux/Konsole when the host has a real terminal and `tput` is available. Konsole owns the notification text (its tab title), the click action and Wayland activation, so no window-search helper or click-listener process is needed. Enable Konsole's popup for “Bell in Non-Visible Session” if it is disabled. The extension writes through the host's terminal stderr, never either process's JSON stdout. Runs without a terminal and other platforms retain desktop-notifier delivery with the answer's first line and working directory; those generic notifications do not promise click-to-terminal activation. Focus suppression, interrupted-task suppression, subagent suppression and the approval cooldown apply to both paths.
 
 ### The `tool_call` gate
 
@@ -205,14 +306,11 @@ A `tool_call` reply may do nothing, deny, rewrite, or pre-allow:
 | `{"args": {..}}` | the call runs with your rewritten arguments |
 | `{"decision": "allow"}` | skips the approval prompt for this one call |
 
-Multiple subscribed extensions fire in order; the first deny wins, and argument rewrites compose
-(last write wins). The gate runs **before** the approval matrix — denials never prompt.
+Multiple subscribed extensions fire in order; the first deny wins, and argument rewrites compose (last write wins). The gate runs **before** the approval matrix: denials never prompt.
 
 ### Replacing a tool result
 
-A `tool_result` subscriber is handed the tool's **full content** and may rewrite what the model
-reads — the seam a log-reducer or redactor plugs into. Subscribing is the opt-in, because the
-payload is the whole result:
+A `tool_result` subscriber is handed the tool's **full content** and may rewrite what the model reads: the seam a log-reducer or redactor plugs into. Subscribing is the opt-in, because the payload is the whole result:
 
 ```json
 → {"id": 5, "type": "event", "v": 1, "name": "tool_result",
@@ -221,64 +319,56 @@ payload is the whole result:
 ← {"id": 5, "result": {"content": "<what the model should read instead>"}}
 ```
 
-`error` is the refusal class when the call did not run as an ordinary failing tool:
-`"failed"` (ran and failed), `"denied"` (approval, a gate, or bad arguments), `"unknown_tool"`,
-`"interrupted"` — `null` on success, and always consistent with `is_error`.
+`error` is the refusal class when the call did not run as an ordinary failing tool: `"failed"` (ran and failed), `"denied"` (approval, a gate, or bad arguments), `"unknown_tool"`, `"interrupted"`: `null` on success, and always consistent with `is_error`.
 
-Reply without a `content` field (or `null`) to observe only. The replacement is re-capped like any
-tool output (2000 lines / 50 KB), the last rewrite wins when several extensions reply, and the
-whole path is **fail-open**: a timeout, a crash or a malformed reply leaves the tool's own result
-exactly as produced. The thread file still keeps the original, so a bad rewrite cannot erase
-evidence from the session log — the model can re-run the command or re-read the file.
+Reply without a `content` field (or `null`) to observe only. The replacement is re-capped like any tool output (2000 lines / 50 KB), the last rewrite wins when several extensions reply, and the whole path is **fail-open**: a timeout, a crash or a malformed reply leaves the tool's own result exactly as produced. The thread file still keeps the original, so a bad rewrite cannot erase evidence from the session log: the model can re-run the command or re-read the file.
+
+### Replacing a compaction
+
+A `compact` subscriber sees that a compaction is due and may replace the built-in summarize-the-prefix step with its own summary — the seam a privacy filter, a domain-specific distiller or a side-model call plugs into. It may also return `{"preserved": [{"label": "...", "content": "..."}]}`; those opaque text blocks are appended to the built-in or replacement summary. This is the generic seam for extension-owned state that must survive compaction; the host does not know which tool produced it. The event tells you why it fired: `trigger` (the token estimate crossed the trigger), `overflow` (the provider refused the prompt as too large), `stalled` (a previous attempt failed; this is the retry), `manual` (the user ran `/compact`; `instructions` carries its optional focus text):
+
+```json
+→ {"id": 7, "type": "event", "v": 1, "name": "compact",
+    "params": {"reason": "trigger", "trigger_tokens": 64000, "keep_recent_tokens": 20000}}
+← {"id": 7, "result": {"decision": "compact", "summary": "<the new context prefix>", "keep_recent_tokens": 8000}}
+```
+
+An extension that only wants to preserve text may reply with `{"preserved": [{"label": "active task list", "content": "..."}]}` and let the built-in summarizer run.
+
+`trigger_tokens` is the resolved trigger (0 when automatic compaction is off — a `manual` event can still arrive then, because `/compact` is never gated on it).
+
+A reply carrying `decision: "compact"` and a non-empty `summary` replaces the whole compaction: your summary becomes the context prefix (a `Summary` message the model reads as ``<summary>``-wrapped history). During a task the replacement **ends** the task — the summary is a verdict, not a recap, so no model round follows it and the summary text is the task's final answer; a manual `/compact` folds the idle session and returns to the prompt instead. `keep_recent_tokens` is optional: it re-derives how much recent history stays readable beside the summary (omit it to keep the configured cut). Replying anything else observes only, and the built-in summarizer runs. Like every hook the path is **fail-open**: a timeout, a crash or a malformed reply falls back to the built-in compaction, never to a dropped compaction. With no subscriber at all the event costs nothing.
 
 ## Approval, tiers and policies
 
-Every extension tool is **exec-tier** by default and runs free like `bash`. A tool may declare a
-lower tier — `# tier: write` in a script manifest, or `"tier": "read"` on a tool in the
-`initialize` reply — which groups it into the read-only parallel batch. There is no ask mode: a call
-runs unless a per-tool policy says otherwise, the hardcoded core refuses it, or the blacklist asks.
-A command in the hardcoded core (privilege escalation, filesystem or machine destruction, a fork
-bomb, a write into a device node) or one you added to `~/.llm/blacklist` or `.llm/blacklist` is
-refused or asks; the blacklist is matched against the `bash` tool's command line only — an extension
-tool is whatever its script does, so gate it with `tool_call` if it can do damage. The blacklist
-file only *adds* refusals; the core cannot be edited away. Explicit per-tool policies in config.json
-win over everything, in either direction:
+Every extension tool is **exec-tier** by default and runs free like `bash`. A tool may declare a lower tier (`# tier: write` in a script manifest, or `"tier": "read"` on a tool in the `initialize` reply) which groups it into the read-only parallel batch. There is no ask mode: a call runs unless a per-tool policy says otherwise, the hardcoded core refuses it, or the blacklist asks. A command in the hardcoded core (privilege escalation, filesystem or machine destruction, a fork bomb, a write into a device node) or one you added to `~/.yak/blacklist` or `.yak/blacklist` is refused or asks; the blacklist is matched against the `bash` tool's command line only: an extension tool is whatever its script does, so gate it with `tool_call` if it can do damage. The blacklist file only *adds* refusals; the core cannot be edited away. Explicit per-tool policies in config.json win over everything, in either direction:
 
 ```json
 {"agent": {"tools": {"deploy": "allow", "git_push": "deny"}}}
 ```
 
-`--tools name1,name2` selects a subset of the mounted registry at startup. For project-specific
-guardrails regardless of mode, write a `tool_call` gate.
+`--tools name1,name2` selects a subset of the mounted registry at startup. For project-specific guardrails regardless of mode, write a `tool_call` gate.
 
 ## Timeouts and limits
 
 | Phase | Limit | Override |
 |---|---|---|
 | spawn + initialize | 10s | — |
-| tool call (resident) | 120s | the extension's `tool_timeout` in its `initialize` reply (≤ 1h), else `extensions.tool_timeout` |
+| tool call (resident) | 120s | the extension's `tool_timeout` in its `initialize` reply (≤ 1h), else `extensions.tool_timeout`; timeout kills the resident process before another call may respawn it |
 | script-tool call | `timeout:` manifest field | defaults to the same config value |
 | event hook | 5s | — |
-| tool output | capped like the bash tool (lines + 50KB) | — |
+| resident stdout/stderr frame | 1 MiB per newline-delimited line; an oversized stdout frame closes the connection and fails pending calls | — |
+| tool output | capped like the bash tool (lines + 50KB + a 12k-token estimate), the cut marked in the text | — |
 
-## Pi compatibility
+## Host API compatibility
 
-`examples/extensions/template.js` embeds a shim that accepts pi's extension API surface —
-`pi.registerTool`, `pi.registerCommand`, `pi.on(...)` — and maps it onto this stdio
-protocol, so most tool/command/hook extensions written for pi paste straight in. APIs that need
-the host process (UI, editors, hotkeys) raise with a clear message instead of silently no-oping.
+`examples/extensions/template.js` embeds a shim that accepts the host API surface (`host.registerTool`, `host.registerCommand`, `host.on(...)`) and maps it onto this stdio protocol, so most tool/command/hook extensions written against the shim paste straight in. APIs that need the host process (UI, editors, hotkeys) raise with a clear message instead of silently no-oping.
 
-`examples/extensions/websearch` is trimmed to `web_search` + `/web`, since page fetching is the
-built-in `webfetch`. Extension *logic* is portable; extension *chrome* belongs to whichever host
-renders it, and a capability the host already offers belongs in the host.
+`examples/extensions/websearch` is trimmed to `web_search` + `/web`, since page fetching is `examples/extensions/webfetch`. Extension *logic* is portable; extension *chrome* belongs to whichever host renders it, and a capability the host already offers belongs in the host.
 
 ## Mounting MCP servers: the `mcp_bridge.py` example
 
-The MCP support lives here rather than in the binary: `examples/extensions/mcp_bridge.py` is a
-resident extension that starts every server in an `mcp.json` beside itself and mounts each of their
-tools as `<server>__<tool>`, exec-tier, so the approval matrix applies as usual. Entries pick their
-transport — `command` (stdio, `args`/`env`) or `url` (streamable HTTP, `headers`) — and `${VAR}` in
-any string value expands from the environment, so a token never has to sit in the file:
+The MCP support lives here rather than in the binary: `examples/extensions/mcp_bridge.py` is a resident extension that starts every server in a `config.json` beside its directory entry and mounts each of their tools as `<server>__<tool>`, exec-tier, so the approval matrix applies as usual. Entries pick their transport (`command` (stdio, `args`/`env`) or `url` (streamable HTTP, `headers`)) and `${VAR}` in any string value expands from the environment, so a token never has to sit in the file:
 
 ```json
 {
@@ -291,38 +381,31 @@ any string value expands from the environment, so a token never has to sit in th
 }
 ```
 
-The HTTP transport is streamable HTTP: one POST per JSON-RPC message, a JSON body or an SSE stream
-back, and the server's `Mcp-Session-Id` echoed once it hands one out (DELETE ends the session).
-Servers that only do the older two-endpoint SSE dance, or OAuth without a static token, are out of
-scope — a server that fails its handshake is skipped with a dim warning on stderr and the rest stay
-up.
+The HTTP transport is streamable HTTP: one POST per JSON-RPC message, a JSON body or an SSE stream back, and the server's `Mcp-Session-Id` echoed once it hands one out (DELETE ends the session). Requests carry a real `User-Agent` (CDN firewalls drop the python-urllib default — Cloudflare's own edge answers it with error 1010). `tools/list` follows the server's `nextCursor` pagination, so a server with more tools than fit one page still mounts them all. A server's tool listing is cached in `cache.json` beside the script, keyed by a hash of its entry, together with whether the handshake declared the `resources` capability: a warm cache mounts those tools without spawning the server (the child starts on its first call), and a changed entry or a drifted listing refreshes the cache. An entry may carry a `"tools": {"only": [...], "except": [...]}` filter (fnmatch against the MCP-side names) that cuts tools at the mount: schemas ride every request, so a tool the session never wants costs tokens whether or not it is called. Servers that only do the older two-endpoint SSE dance, or OAuth without a static token, are out of scope: a server that fails its handshake is skipped with a dim warning on stderr and the rest stay up.
+The token-cost shape of a server is the server's own choice. Cloudflare's API server (2,500+ endpoints behind OAuth) exposes two tools — `search` and `execute` (the search-and-execute Code Mode pattern, ~1k tokens where full schemas would cost ~1.17M) — and its docs server at `https://docs.mcp.cloudflare.com/mcp` needs no auth at all, two tools, under 1k tokens of schema. Pick servers that respect the injection; disable the rest per session with `extensions.disabled`.
 
-## Running another llm: the `subagent.py` example
+## MCP resources
 
-The one example that exercises every part of this page at once: `subagent.py` mounts a `subagent`
-tool that spawns a real `llm` child in its own context window and hands the conclusion back as a
-tool result.
+A server that declares `resources` in its initialize capabilities mounts two more tools beside its tools. `<server>__resources` lists the server's resources and its resource templates, following `nextCursor` on both, so a template is visible before anything is read from it. `<server>__resource` reads one by `uri`; a template uri is filled in by the caller. Text contents come back as they are, a blob is rendered as its type and size with the bytes left on the server, and a read over 48 KB is cut with the cut marked. Both are exec-tier. The capability rides the listing cache, so the mounted set is the same on a cold and a warm start; a server that stops declaring it answers the next listing with an error rather than an empty list. Prompts and sampling are not bridged.
+
+## Running another yak: the `subagent.py` example
+
+The one example that exercises every part of this page at once: `subagent.py` mounts a `subagent` tool that spawns a real `yak` child in its own context window and hands the conclusion back as a tool result.
 
 ```bash
-llm --json --no-session --tools read,grep \
+yak --json --no-session --tools read,grep \
     -m <model> --thinking <level> --append-system-prompt "<agent body>" "Task: ..."
 ```
 
-- The child's *agent definition* is markdown with frontmatter, from `~/.llm/agents/<name>.md` or the
-  project's `.llm/agents/<name>.md` (nearest wins): `name`, `description`, `tools`, `model`,
-  `thinking`, and the body becomes the appended system prompt. Discovery, parsing and the depth
-  guard live in the extension — the core knows nothing about agents.
-- `--json` is what makes the child observable: one JSON object per line (`text`, `reasoning`,
-  `tool_start`, `tool_log`, `tool_end`, `turn_end`, `result`). The extension turns those into the
-  parent's live tool log and reads the final answer off the `result` object, which is why it needs
-  no parsing of human-facing text.
-- The child is stopped on the host's `interrupt` and on its own deadline, `LLM_SUBAGENT_DEPTH`
-  refuses nesting, and the `--tools` whitelist keeps it from calling `subagent` at all.
-- The `subagent` call runs free like any exec tool (there is no ask mode); the definition's
-  `tools:` line is what bounds the child.
+- `fork: true` starts the child on a branch of the parent's conversation rather than in a blank window; the child still has its own context and tool subset.
+- `mode: "team"` starts a resident `yak --rpc` teammate addressed through `send_message` and `wait_agent`. Teammates share one checkout and the `team_board.py` task board: compare-and-set ownership, a dependency DAG and advisory write-scope overlap warnings. This coordination is an extension concern, not a second core agent loop.
+- The child's *agent definition* is markdown with frontmatter, from `~/.yak/extensions/subagent/agents/<name>.md` or the project's `.yak/agents/<name>.md` (nearest wins): `name`, `description`, `tools`, `model`, `thinking`, and the body becomes the appended system prompt. Discovery, parsing and the depth guard live in the extension: the core knows nothing about agents.
+- `--json` is what makes the child observable: one JSON object per line (`text`, `reasoning`, `tool_start`, `tool_log`, `tool_end`, `turn_end`, `result`). The extension turns those into the parent's live tool log and reads the final answer off the `result` object, which is why it needs no parsing of human-facing text.
+- The child is stopped on the host's `interrupt` and on its own deadline, `YAK_SUBAGENT_DEPTH` refuses nesting, and the `--tools` whitelist keeps it from calling `subagent` at all. The env var doubles as a child marker for user extensions: a subagent child inherits `~/.yak/extensions/`, so `notify.py` reads `YAK_SUBAGENT_DEPTH` and stays silent inside one (a child's `agent_end` is subagent machinery, not work you submitted — without the gate every child in a `$TMPDIR` worktree would raise its own notification).
+- The `subagent` call runs free like any exec tool (there is no ask mode); the definition's `tools:` line is what bounds the child.
+- **Worktree isolation**: when the child is a *writer* — its definition's `tools:` line names a mutating tool (`write`, `edit` or `bash`) — it does not run in place by default. The extension pins the current `HEAD` commit and forks a fresh `git worktree` (`$TMPDIR/yak-wt-<pid>/wt-<n>`, branch `yak/subagent-<pid>-<n>`), runs the child there, commits the diff, and merges the branch back into the parent repo under a lock (parallel writers merge serially; their runs stay parallel). The verdict rides the tool result — `merge merged: <git line>`, `merge conflict: <CONFLICT line> — branch <name> kept; resolve with git merge <name>`, or `merge none: no changes`. A conflict is aborted (`merge --abort`) so the parent tree is never left mid-merge; the branch and its worktree are **kept** for the human, as is anything from a failed run (“kept for inspection”). Nothing a writer did is ever silently dropped. If the worktree cannot be created, the writer does not start. Set `YAK_SUBAGENT_WORKTREES=0` to explicitly run writers in place; readers run in place either way.
 
-`examples/agents/` ships four definitions to copy: `scout` and `reviewer` (read-only), `planner`
-(think-only) and `worker` (can edit and run commands).
+`examples/agents/` ships four definitions to copy: `scout` and `reviewer` (read-only), `planner` (think-only) and `worker` (can edit and run commands).
 
 ## Debugging checklist
 

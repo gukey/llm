@@ -115,7 +115,7 @@ pub fn build_body(
     // orphan pairing resolved from the borrowed history: no Vec<Msg> copy
     // of the whole conversation per round
     let last_result = super::last_result_index(input.history);
-    let mut messages: Vec<Value> = Vec::new();
+    let mut messages: Vec<Value> = Vec::with_capacity(input.history.len() + 2);
     let mut pending_results: Vec<Value> = Vec::new();
     // assembled position of the last message the previous request carried:
     // the stable anchor a cache breakpoint can read back. The caller names a
@@ -140,8 +140,21 @@ pub fn build_body(
                 tool_calls,
                 reasoning,
                 reasoning_meta,
+                effort: _,
             } => {
                 flush_results(&mut messages, &mut pending_results);
+                // An interrupted, unsigned thinking-only response stays in
+                // the transcript, but has no replayable content on this wire.
+                // Sending it as an empty assistant would make recovery fail.
+                if text.is_empty()
+                    && tool_calls.is_empty()
+                    && reasoning_meta
+                        .as_ref()
+                        .and_then(|meta| meta["signature"].as_str())
+                        .is_none()
+                {
+                    continue;
+                }
                 if tool_calls.is_empty() && reasoning_meta.is_none() {
                     messages.push(json!({"role": "assistant", "content": text}));
                 } else {
@@ -185,7 +198,7 @@ pub fn build_body(
                 attachments,
                 ..
             } => {
-                // Anthropic's tool_result natively takes image blocks — pi
+                // Anthropic's tool_result natively takes image blocks
                 // inlines them too — so the shared string-only helper is
                 // bypassed: text parts first, then attachment blocks
                 let blocks = if attachments.is_empty() {
@@ -235,6 +248,8 @@ pub fn build_body(
 
     let mut body = json!({
         "model": m.model_id,
+        // Messages requires an explicit output limit. Retain the original
+        // compatibility default; optional-limit protocols use server defaults.
         "max_tokens": 8192,
         "messages": messages,
         "stream": stream,
@@ -262,14 +277,9 @@ pub fn build_body(
             last["cache_control"] = marker(input.cache_ttl);
         }
         body["tools"] = Value::Array(tools);
-        // no parallel flag here: Anthropic allows parallel tool use by
-        // default (`tool_choice.disable_parallel_tool_use` is false), unlike
-        // the OpenAI-compat wire which wants an explicit
-        // `parallel_tool_calls: true`.
     }
-    super::apply_options(&mut body, &m.options);
-    // effort level → thinking budget; applied after the -o loop so a
-    // hand-set max_tokens is respected unless the budget needs more room
+    // Build defaults for an explicitly selected effort first. Raw wire
+    // options below have the last word, including thinking and max_tokens.
     if let Some(level) = input.reasoning
         && let Some(budget) = super::thinking_budget(level)
     {
@@ -279,6 +289,8 @@ pub fn build_body(
             body["max_tokens"] = json!(budget + 4096);
         }
     }
+    super::apply_options(&mut body, &m.options);
+    super::schema::normalize_tools(m, &mut body);
     Ok(body)
 }
 
@@ -415,7 +427,9 @@ pub(crate) fn feed_complete(value: &Value, on_event: &mut dyn FnMut(Event)) -> O
                 if let Some(text) = block["thinking"].as_str() {
                     on_event(Event::ReasoningDelta {
                         text: text.to_string(),
-                        meta: None,
+                        meta: block["signature"]
+                            .as_str()
+                            .map(|signature| json!({"signature": signature})),
                     });
                 }
             }
@@ -453,10 +467,15 @@ pub fn run(
     let body = build_body(m, input, stream)?.to_string();
     super::check_request_body(&body, input)?;
     super::dispatch(
-        HttpRequest { url, headers, body },
+        HttpRequest {
+            url,
+            headers,
+            body: std::sync::Arc::new(body),
+        },
         stream,
         |event_type, chunk, usage, stop, on_event| {
-            feed_event(event_type, chunk, usage, stop, on_event)
+            feed_event(event_type, chunk, usage, stop, on_event);
+            Ok(())
         },
         |value, on_event| {
             feed_complete(value, on_event);
@@ -475,6 +494,26 @@ mod tests {
         crate::providers::testutil::model(kind)
     }
     use serde_json::json;
+
+    #[test]
+    fn unsigned_thinking_only_history_does_not_send_an_empty_assistant() {
+        let history = vec![
+            Msg::user("go"),
+            Msg::Assistant {
+                text: String::new(),
+                tool_calls: vec![],
+                reasoning: Some("unfinished".into()),
+                reasoning_meta: None,
+                effort: None,
+            },
+        ];
+        let mut request = input(&history, &[]);
+        request.prompt = "Continue";
+        let body = build_body(&model("anthropic"), &request, true).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(messages.iter().all(|msg| msg["role"] == "user"));
+    }
 
     #[test]
     fn pdf_attachment_rides_a_document_block() {
@@ -567,6 +606,7 @@ mod tests {
                 }],
                 reasoning: Some("weighing options".into()),
                 reasoning_meta: Some(json!({"signature": "sig-abc"})),
+                effort: None,
             },
             Msg::tool_result("t1", "ls", "a"),
         ];
@@ -593,6 +633,7 @@ mod tests {
                 tool_calls: vec![],
                 reasoning: Some("hmm".into()),
                 reasoning_meta: None,
+                effort: None,
             },
         ];
         let mut i = input(&history, &[]);
@@ -652,6 +693,7 @@ mod tests {
                 ],
                 reasoning: None,
                 reasoning_meta: None,
+                effort: None,
             },
             Msg::tool_result("t1", "ls", "a"),
             Msg::ToolResult {
@@ -714,6 +756,7 @@ mod tests {
                 tool_calls: vec![],
                 reasoning: None,
                 reasoning_meta: None,
+                effort: None,
             },
         ];
         i.history = &history;
@@ -771,7 +814,7 @@ mod tests {
         let history = vec![Msg::user("hi"), Msg::assistant("ok")];
         let tools = [crate::providers::testutil::tool_def()];
         let mut i = input(&history, &tools);
-        i.system = Some("you are llm");
+        i.system = Some("you are yak");
         i.cache_anchor = Some(2);
         i.cache_ttl = Some(CacheTtl::Hour);
         let body = build_body(&model("anthropic"), &i, false).unwrap();
@@ -830,7 +873,7 @@ mod tests {
             body["thinking"],
             json!({"type": "enabled", "budget_tokens": 16384})
         );
-        // default max_tokens (8192) must exceed the budget
+        // the default must still exceed the thinking budget
         assert_eq!(body["max_tokens"], json!(16384 + 4096));
 
         // a user-set max_tokens above the budget is left alone
@@ -842,6 +885,30 @@ mod tests {
         // unset → no thinking block at all
         let body = build_body(&model("anthropic"), &input(&[], &[]), false).unwrap();
         assert!(body.get("thinking").is_none());
+    }
+
+    #[test]
+    fn explicit_anthropic_thinking_and_output_limits_are_never_replaced() {
+        let mut m = model("anthropic");
+        let mut i = input(&[], &[]);
+        i.reasoning = Some("medium");
+        for thinking in [
+            json!({"type":"disabled"}),
+            json!({"type":"adaptive"}),
+            json!({"type":"enabled","budget_tokens":1024}),
+        ] {
+            m.options = vec![
+                ("thinking".into(), thinking.to_string()),
+                ("max_tokens".into(), "2048".into()),
+            ];
+            let body = build_body(&m, &i, false).unwrap();
+            assert_eq!(body["thinking"], thinking);
+            assert_eq!(body["max_tokens"], 2048);
+        }
+        m.options = vec![("max_tokens".into(), "2048".into())];
+        let body = build_body(&m, &i, false).unwrap();
+        assert_eq!(body["max_tokens"], 2048);
+        assert_eq!(body["thinking"]["budget_tokens"], 16384);
     }
 
     #[test]
@@ -932,6 +999,7 @@ mod tests {
                 }],
                 reasoning: None,
                 reasoning_meta: None,
+                effort: None,
             },
             Msg::tool_result("t1", "bash", "out"),
         ];
@@ -1125,6 +1193,47 @@ mod tests {
         assert_eq!(calls[0].id, "toolu_1");
         assert_eq!(calls[0].name, "read");
         assert_eq!(calls[0].arguments, json!({"path": "a"}));
+    }
+
+    #[test]
+    fn buffered_thinking_signature_is_replayed_with_tool_calls() {
+        let response = json!({
+            "content": [
+                {"type": "thinking", "thinking": "reason", "signature": "signed"},
+                {"type": "tool_use", "id": "t1", "name": "read", "input": {"path": "a"}}
+            ],
+            "stop_reason": "tool_use"
+        });
+        let mut reasoning = None;
+        let mut meta = None;
+        feed_complete(&response, &mut |event| {
+            if let Event::ReasoningDelta {
+                text,
+                meta: signature,
+            } = event
+            {
+                reasoning = Some(text);
+                meta = signature;
+            }
+        });
+        let history = vec![Msg::Assistant {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "t1".into(),
+                name: "read".into(),
+                arguments: json!({"path": "a"}),
+            }],
+            reasoning,
+            reasoning_meta: meta,
+            effort: None,
+        }];
+        let body = build_body(&model("anthropic"), &input(&history, &[]), false).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"][0],
+            json!({
+                "type": "thinking", "thinking": "reason", "signature": "signed"
+            })
+        );
     }
 
     #[test]

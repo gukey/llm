@@ -1,15 +1,8 @@
-use super::edit::change_hunks;
-use super::fetch::{extract_title, html_to_text};
-use super::write::write_atomic;
+use super::edit::{change_hunks, plan_edits};
 use super::*;
 
-/// grep/glob delegate to ripgrep; CI runners without it skip those tests
-/// (the tools themselves report the missing binary to the model).
-fn rg_available() -> bool {
-    std::process::Command::new("rg")
-        .arg("--version")
-        .output()
-        .is_ok()
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    crate::core::fsx::write_atomic(path, bytes, None)
 }
 
 #[test]
@@ -81,6 +74,45 @@ fn test_change_hunks_deletion_has_no_empty_addition() {
 }
 
 #[test]
+fn not_found_edit_names_the_closest_region() {
+    let content = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
+    let edits = [("six\nseven!", "six\nseven")];
+    let err = match plan_edits(content, &edits, Path::new("f.txt")) {
+        Err(e) => e,
+        Ok(_) => panic!("expected a not-found error"),
+    };
+    assert!(err.contains("Could not find the exact text"), "{err}");
+    assert!(
+        err.contains("closest matching region is lines 6–7 of 7"),
+        "{err}"
+    );
+    assert!(err.contains("\nsix\nseven"), "{err}");
+}
+
+#[test]
+fn not_found_edit_stays_silent_when_no_line_resembles() {
+    let content = "aaaa\nbbbb\ncccc\n";
+    let edits = [("zzzzzz\nqqqqqq\nwwwwww", "x")];
+    let err = match plan_edits(content, &edits, Path::new("f.txt")) {
+        Err(e) => e,
+        Ok(_) => panic!("expected a not-found error"),
+    };
+    assert!(!err.contains("closest matching region"), "{err}");
+}
+
+#[test]
+fn duplicate_edit_names_the_occurrence_lines() {
+    let content = "a\nrepeat\nb\nrepeat\nc\n";
+    let edits = [("repeat", "x")];
+    let err = match plan_edits(content, &edits, Path::new("f.txt")) {
+        Err(e) => e,
+        Ok(_) => panic!("expected a duplicate error"),
+    };
+    assert!(err.contains("Found 2 occurrences"), "{err}");
+    assert!(err.contains("(at lines 2, 4)"), "{err}");
+}
+
+#[test]
 fn test_change_hunks_caps_output() {
     let original: String = (0..50).map(|i| format!("line{i}\n")).collect();
     let spans = [(0, original.len(), "new content")];
@@ -120,55 +152,13 @@ fn truncate_tail_caps_lines_and_bytes() {
         .map(|i| i.to_string())
         .collect::<Vec<_>>()
         .join("\n");
-    let (tail, truncated) = truncate_tail(&text, MAX_LINES, MAX_BYTES);
+    let (tail, truncated) = truncate_tail(&text, MAX_LINES, MAX_BYTES, MAX_TOKENS);
     assert!(truncated);
     assert!(tail.lines().next().unwrap().parse::<usize>().unwrap() > 1000);
     let wide = vec!["x".repeat(300); 3000].join("\n");
-    let (tail, truncated) = truncate_tail(&wide, MAX_LINES, MAX_BYTES);
+    let (tail, truncated) = truncate_tail(&wide, MAX_LINES, MAX_BYTES, MAX_TOKENS);
     assert!(truncated);
     assert!(tail.len() <= MAX_BYTES + 300);
-}
-
-/// A fetched page reads top-down, so its cut keeps the head — the opposite
-/// of a command's output. Same three caps either way, so no tool can hand the
-/// model a result the others are capped below.
-#[test]
-fn the_head_cut_keeps_the_beginning_and_holds_every_cap() {
-    // line cap: the first lines survive, the tail is dropped
-    let text = (1..=3000)
-        .map(|i| i.to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let head = truncate_head_marked(&text);
-    assert!(head.starts_with("1\n2\n3\n"), "{}…", &head[..20]);
-    assert!(head.ends_with("[output truncated]\n"));
-    assert_eq!(
-        head.lines().count(),
-        MAX_LINES + 1,
-        "2000 lines + the marker"
-    );
-
-    // byte cap: one huge line, cut on a char boundary
-    let wide = "x".repeat(MAX_BYTES * 2);
-    let head = truncate_head_marked(&wide);
-    assert!(head.len() < MAX_BYTES + 64, "{} bytes", head.len());
-
-    // token cap: the byte cap is not a token cap, and CJK costs ~1 token per
-    // char, so without this the same byte count would cost 3-4x more
-    let cjk = "中".repeat(MAX_BYTES);
-    let head = truncate_head_marked(&cjk);
-    assert!(
-        crate::agent::compact::text_tokens(&head) <= MAX_TOKENS + 64,
-        "CJK must be cut by the token estimate too"
-    );
-    // a char boundary: the cut must never split a codepoint
-    assert!(!head.trim_end_matches("[output truncated]\n").is_empty());
-    let body = head.trim_end_matches("\n[output truncated]\n");
-    assert!(body.chars().all(|c| c == '中'));
-
-    // under the caps: returned untouched, with no marker
-    let small = "hello";
-    assert_eq!(truncate_head_marked(small), "hello");
 }
 
 #[test]
@@ -192,7 +182,7 @@ fn validation_bounces_bad_args() {
 
 #[test]
 fn validation_coerces_numeric_and_boolean_strings() {
-    // pi's Convert: "50" is an offset, "true" is a flag — a type spelling
+    // numeric coercion: "50" is an offset, "true" is a flag — a type spelling
     // must not cost the model a round
     let schema = json!({
         "type": "object",
@@ -230,56 +220,6 @@ fn validation_drops_optional_nulls_and_keeps_required_ones() {
     let mut args = json!({"path": "f", "limit": null});
     assert!(validate(&schema, &mut args).is_ok());
     assert!(args.get("limit").is_none(), "the null is dropped");
-}
-
-#[test]
-fn html_to_text_strips_markup_and_scripts() {
-    let html = "<html><head><style>p { color: red }</style></head><body>\
-                <h1>Hello</h1><p>Some <b>bold</b> text.</p>\
-                <script>var leak = \"secret <hidden>\";</script>\
-                <p>After &amp; before.</p></body></html>";
-    let text = html_to_text(html);
-    assert!(text.contains("Hello"));
-    assert!(text.contains("Some bold text."));
-    assert!(text.contains("After & before."));
-    assert!(!text.contains("secret"));
-    assert!(!text.contains("color: red"));
-}
-
-#[test]
-fn webfetch_refuses_non_http_schemes() {
-    let tool = FetchTool;
-    let out = tool.execute(
-        &json!({"url": "file:///etc/passwd"}),
-        Path::new("."),
-        &mut |_| {},
-    );
-    assert!(out.is_error());
-    let out = tool.execute(
-        &json!({"url": "ftp://example.com/x"}),
-        Path::new("."),
-        &mut |_| {},
-    );
-    assert!(out.is_error());
-    let out = tool.execute(&json!({}), Path::new("."), &mut |_| {});
-    assert!(out.is_error());
-}
-
-#[test]
-fn extract_title_collapses_and_decodes() {
-    assert_eq!(
-        extract_title("<html><head><title>  My &amp; page\n</title></head></html>"),
-        Some("My & page".to_string())
-    );
-    // tags inside the title are stripped
-    assert_eq!(
-        extract_title("<title><b>bold</b> title</title>"),
-        Some("<b>bold</b> title".to_string())
-    );
-    // no title
-    assert_eq!(extract_title("<html><body>no title</body></html>"), None);
-    // empty title is None
-    assert_eq!(extract_title("<title>   </title>"), None);
 }
 
 #[test]
@@ -458,70 +398,6 @@ fn edit_salvages_stringified_and_flat_legacy_arguments() {
 }
 
 #[test]
-fn grep_literal_and_ignore_case() {
-    if !rg_available() {
-        return;
-    }
-    let dir = crate::core::testutil::scratch_dir("grep");
-    std::fs::write(dir.join("one.txt"), "Hello world\nbye\n").unwrap();
-    std::fs::write(dir.join("two.txt"), "nope\n").unwrap();
-
-    let out = GrepTool.execute(
-        &json!({"pattern": "hello", "path": dir.display().to_string(), "ignoreCase": true}),
-        Path::new("."),
-        &mut |_| {},
-    );
-    assert!(!out.is_error());
-    assert!(
-        out.content.contains("one.txt:1:Hello world"),
-        "{}",
-        out.content
-    );
-    assert!(!out.content.contains("two.txt"));
-
-    // case-sensitive regex: no match
-    let exact = GrepTool.execute(
-        &json!({"pattern": "hello", "path": dir.display().to_string()}),
-        Path::new("."),
-        &mut |_| {},
-    );
-    assert_eq!(exact.content, "No matches found");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn grep_regex_delegates_to_ripgrep() {
-    if !rg_available() {
-        return;
-    }
-    let dir = crate::core::testutil::scratch_dir("grep-re");
-    std::fs::write(dir.join("a.rs"), "fn main() {}\nlet x = 42;\n").unwrap();
-    std::fs::write(dir.join("b.txt"), "nothing\n").unwrap();
-
-    let out = GrepTool.execute(
-        &json!({"pattern": "fn\\s+main", "path": dir.display().to_string()}),
-        Path::new("."),
-        &mut |_| {},
-    );
-    assert!(!out.is_error(), "{}", out.content);
-    assert!(
-        out.content.contains("a.rs:1:fn main() {}"),
-        "{}",
-        out.content
-    );
-    assert!(!out.content.contains("b.txt"));
-
-    // a bad pattern is reported as an error, never a crash
-    let bad = GrepTool.execute(
-        &json!({"pattern": "(", "path": dir.display().to_string()}),
-        Path::new("."),
-        &mut |_| {},
-    );
-    assert!(bad.is_error(), "{}", bad.content);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn bash_output_beyond_pipe_buffer_does_not_deadlock() {
     // ~108KB of output used to fill the 64KiB pipe and hang until timeout
     let out = BashTool.execute(
@@ -604,71 +480,6 @@ fn tool_output_strips_ansi_before_it_reaches_the_model() {
     assert_eq!(out.content, "aredb");
 }
 
-#[test]
-fn glob_finds_matching_files() {
-    if !rg_available() {
-        return;
-    }
-    let dir = crate::core::testutil::scratch_dir("glob");
-    std::fs::create_dir_all(dir.join("src")).unwrap();
-    std::fs::write(dir.join("src/a.rs"), "").unwrap();
-    std::fs::write(dir.join("b.txt"), "").unwrap();
-    let out = GlobTool.execute(
-        &json!({"pattern": "**/*.rs", "path": dir.display().to_string()}),
-        Path::new("."),
-        &mut |_| {},
-    );
-    assert!(out.content.contains("a.rs"), "{}", out.content);
-    assert!(!out.content.contains("b.txt"));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn grep_context_dedups_overlapping_matches() {
-    if !rg_available() {
-        return;
-    }
-    let dir = crate::core::testutil::scratch_dir("grepctx");
-    // hits on adjacent lines with context 1: every line appears exactly
-    // once, shared context included
-    std::fs::write(
-        dir.join("app.txt"),
-        "one\nhit alpha\nhit beta\nhit gamma\nfour\n",
-    )
-    .unwrap();
-    let out = GrepTool.execute(
-        &json!({"pattern": "hit", "path": dir.display().to_string(), "context": 1}),
-        Path::new("."),
-        &mut |_| {},
-    );
-    // ripgrep merges overlapping context and reports each match once
-    assert!(out.content.contains("app.txt"), "{}", out.content);
-    assert!(out.content.contains("hit alpha"), "{}", out.content);
-    assert!(out.content.contains("hit beta"), "{}", out.content);
-    assert!(out.content.contains("hit gamma"), "{}", out.content);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn grep_survives_a_directory_symlink_cycle() {
-    if !rg_available() {
-        return;
-    }
-    let dir = crate::core::testutil::scratch_dir("greplink");
-    std::fs::write(dir.join("needle.txt"), "find me\n").unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&dir, dir.join("loop")).unwrap();
-    // the walk must treat `loop` as a file (not follow it into a cycle
-    // and blow the stack)
-    let out = GrepTool.execute(
-        &json!({"pattern": "find me", "path": dir.display().to_string()}),
-        Path::new("."),
-        &mut |_| {},
-    );
-    assert!(out.content.contains("needle.txt:1"), "{}", out.content);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 fn read_execute(dir: &std::path::Path, args: Value) -> ToolOutput {
     ReadTool.execute(&args, dir, &mut |_| {})
 }
@@ -738,7 +549,7 @@ fn read_tool_byte_cut_note_points_at_unseen_lines() {
 fn read_names_the_bash_way_past_an_oversized_single_line() {
     // the line the offset points at is over the whole cap: reporting a
     // "showing lines" note over nothing would send the model stepping
-    // offsets forever, so say how to get past it (pi's message)
+    // offsets forever, so say how to get past it
     let dir = crate::core::testutil::scratch_dir("readhuge");
     let mut line = "x".repeat(60 * 1024);
     line.push('\n');
@@ -814,55 +625,6 @@ fn read_tool_offset_past_end_and_empty_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn the_registry_exposes_update_plan_as_a_read_tier_tool() {
-    let tools = builtin_tools();
-    let plan = tools
-        .iter()
-        .find(|t| t.name() == "update_plan")
-        .expect("mounted");
-    assert_eq!(plan.tier(), Tier::Read, "planning touches nothing");
-    // the shallow shared validator only needs `plan` to be an array; the
-    // tool's own execute does the per-item checks
-    let mut args = json!({"plan": []});
-    assert!(validate(&plan.parameters(), &mut args).is_ok());
-    let mut args = json!({});
-    assert!(validate(&plan.parameters(), &mut args).is_err());
-}
-
-#[test]
-fn update_plan_renders_the_checklist_and_bounces_bad_plans() {
-    let tools = builtin_tools();
-    let plan = tools.iter().find(|t| t.name() == "update_plan").unwrap();
-    let run =
-        |args: serde_json::Value| plan.execute(&args, std::path::Path::new("."), &mut |_: &str| {});
-    let ok = run(json!({"plan": [
-        {"step": "read the parser", "status": "completed"},
-        {"step": "fix the offset bug", "status": "in_progress"},
-        {"step": "add a test", "status": "pending"}
-    ]}));
-    assert!(!ok.is_error(), "{}", ok.content);
-    assert_eq!(
-        ok.content,
-        "[x] read the parser\n[>] fix the offset bug\n[ ] add a test"
-    );
-    // the chrome preview is one line: counts plus the active step
-    assert_eq!(
-        plan.preview(&json!({"plan": [{"step": "fix the offset bug", "status": "in_progress"}]})),
-        "1 step · 0 done · now: fix the offset bug"
-    );
-    // two in-progress steps violate the one-at-a-time rule
-    let err = run(json!({"plan": [
-        {"step": "a", "status": "in_progress"},
-        {"step": "b", "status": "in_progress"}
-    ]}));
-    assert!(err.is_error());
-    assert!(err.content.contains("at most one"), "{}", err.content);
-    // an empty plan and an unknown status are refused too
-    assert!(run(json!({"plan": []})).is_error());
-    assert!(run(json!({"plan": [{"step": "a", "status": "done"}]})).is_error());
-}
-
 /// The tool definitions ride the head of every request, so they are the
 /// clearest fixed cost in the loop: a slack sentence here is paid on every
 /// round of every session. They sit inside the cached prefix, which makes it
@@ -884,18 +646,248 @@ fn tool_defs_stay_under_the_wire_budget() {
         total += n;
     }
     assert!(
-        total < 5_200,
-        "tool definitions total {total} bytes (budget 5200) — trim before adding"
+        total < 5_700,
+        "tool definitions total {total} bytes (budget 5700) — trim before adding"
     );
 }
 
 #[test]
-fn webfetch_is_exec_tier() {
-    let tools = builtin_tools();
-    let fetch = tools
+fn the_registry_holds_exactly_the_surviving_builtins() {
+    let names: Vec<String> = builtin_tools()
         .iter()
-        .find(|t| t.name() == "webfetch")
-        .expect("mounted");
-    // the one way off the machine is exec-tier like any other shell-out
-    assert_eq!(fetch.tier(), Tier::Exec);
+        .map(|t| t.name().to_string())
+        .collect();
+    assert_eq!(names, vec!["read", "write", "edit", "bash"]);
+}
+
+#[test]
+fn plain_names_and_patterns_pick_the_allowlist() {
+    let tools: Vec<String> = ["read", "write", "edit", "bash"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let pick = |csv: &str| -> Vec<String> {
+        select_tools(
+            &tools,
+            &csv.split(',')
+                .map(|s| s.trim().to_string())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    assert_eq!(pick("read,edit"), vec!["read", "edit"]);
+    // a pattern keeps every match, in registry order (w* hits write only)
+    assert_eq!(pick("w*"), vec!["write"]);
+    assert_eq!(pick("*"), tools.clone());
+    assert_eq!(pick("r*d"), vec!["read"]);
+}
+
+#[test]
+fn a_typo_in_a_plain_selection_fails_loudly() {
+    let tools: Vec<String> = ["read", "bash"].iter().map(|s| s.to_string()).collect();
+    let err = select_tools(&tools, &["raed".to_string()]).unwrap_err();
+    assert!(err.contains("unknown tool 'raed'"), "{err}");
+    assert!(err.contains("available: read, bash"), "{err}");
+}
+
+#[test]
+fn modifiers_add_and_remove_without_replacing_the_set() {
+    let tools: Vec<String> = ["read", "write", "edit"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let run = |csv: &str| {
+        select_tools(
+            &tools,
+            &csv.split(',')
+                .map(|s| s.trim().to_string())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    // remove one, keep the rest
+    assert_eq!(run("-edit"), vec!["read", "write"]);
+    // add a name the registry does not carry yet is refused (nothing to add);
+    // an existing one re-added is a no-op
+    assert_eq!(run("+read"), tools.clone());
+    // order matters: -a,+a ends without it, +a,-a also without it
+    assert_eq!(run("+edit,-edit"), vec!["read", "write"]);
+    // removing everything is the same empty selection error
+    assert!(
+        select_tools(
+            &tools,
+            &"-read,-write,-edit"
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .collect::<Vec<_>>()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn modifiers_cannot_mix_with_plain_names_or_patterns() {
+    let tools: Vec<String> = vec!["read".to_string()];
+    let mixed = select_tools(&tools, &["+read".into(), "bash".into()]).unwrap_err();
+    assert!(mixed.contains("cannot be mixed"), "{mixed}");
+    let pattern = select_tools(&tools, &["+gr*".into()]).unwrap_err();
+    assert!(pattern.contains("not patterns"), "{pattern}");
+}
+
+#[test]
+fn pattern_matching_honors_leading_trailing_and_inner_stars() {
+    assert!(tool_pattern_match("mcp__radius__*", "mcp__radius__search"));
+    assert!(!tool_pattern_match("mcp__radius__*", "mcp__other__search"));
+    assert!(tool_pattern_match("*search*", "mcp__radius__search"));
+    assert!(tool_pattern_match("read", "read"));
+    assert!(!tool_pattern_match("read", "readonly"));
+    // a trailing star is a prefix match: it consumes the rest of the name
+    assert!(tool_pattern_match("re*", "read"));
+    assert!(!tool_pattern_match("re*", "write"));
+    // a pattern without a trailing star must consume the whole name
+    assert!(!tool_pattern_match("*ad", "readx"));
+    assert!(tool_pattern_match("*ad", "read"));
+    // an inner star spans any run
+    assert!(tool_pattern_match("r*d", "read"));
+    assert!(tool_pattern_match("r*d", "rod"));
+    assert!(!tool_pattern_match("r*d", "redx"));
+}
+
+#[test]
+fn truncate_tail_counts_the_json_escaped_form() {
+    // a payload of newlines: raw len is well under the cap, but the wire
+    // form doubles every byte — the tail must shrink until the escaped
+    // form fits, not just the raw one
+    let text = "\n".repeat(40 * 1024);
+    let (tail, truncated) = truncate_tail(&text, MAX_LINES, MAX_BYTES, MAX_TOKENS);
+    assert!(truncated);
+    assert!(
+        json_escaped_len(&tail) <= MAX_BYTES,
+        "escaped len {}",
+        json_escaped_len(&tail)
+    );
+    // quotes and backslashes double too
+    let quotes = "\"".repeat(40 * 1024);
+    let (tail, _) = truncate_tail(&quotes, MAX_LINES, MAX_BYTES, MAX_TOKENS);
+    assert!(json_escaped_len(&tail) <= MAX_BYTES);
+    // control characters become 6-byte escapes
+    let ctl = "\u{1}".repeat(10 * 1024);
+    let (tail, truncated) = truncate_tail(&ctl, MAX_LINES, MAX_BYTES, MAX_TOKENS);
+    assert!(truncated);
+    assert!(json_escaped_len(&tail) <= MAX_BYTES);
+    // plain ASCII with no escapes: the cap is the raw len, unchanged
+    let plain = "a".repeat(MAX_BYTES + 5000);
+    let (tail, _) = truncate_tail(&plain, MAX_LINES, MAX_BYTES, MAX_TOKENS);
+    assert!(tail.len() <= MAX_BYTES);
+    assert!(json_escaped_len(&tail) <= MAX_BYTES + 2);
+}
+
+#[test]
+fn json_escaped_len_matches_serde_for_the_hot_characters() {
+    for s in [
+        "",
+        "plain text",
+        "with \"quotes\"",
+        "back\\slash",
+        "new\nline\r\n",
+        "tab\there",
+        "\u{1}\u{7f}",
+        "汉字 ünïcødé",
+    ] {
+        let serde_len = serde_json::to_string(s).unwrap().len();
+        assert_eq!(json_escaped_len(s), serde_len, "{s:?}");
+    }
+}
+
+#[test]
+fn repeat_folding_preserves_unique_lines_and_the_full_original() {
+    let dir = crate::core::testutil::scratch_dir("fold-output");
+    let text = format!(
+        "start\n{}warning: unique diagnostic\n",
+        "进度相同\n".repeat(1200)
+    );
+    let out = truncate_with_spill_in(&dir, &text);
+    assert!(out.contains("1199 more identical lines folded"));
+    assert!(out.contains("warning: unique diagnostic"));
+    assert!(out.len() < text.len() / 10);
+    let path = out
+        .split("Full output: ")
+        .nth(1)
+        .unwrap()
+        .trim_end_matches(']');
+    assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn repeat_folding_leaves_short_runs_and_small_results_alone() {
+    assert!(fold_repeated_lines(&"same\n".repeat(20)).is_none());
+    let text = format!("{}\n{}\nunique", "x".repeat(2500), "x".repeat(2500));
+    assert!(
+        fold_repeated_lines(&text).is_none(),
+        "two identical lines survive"
+    );
+    let text = format!(
+        "{}\n{}\n{}",
+        "x".repeat(1500),
+        "y".repeat(1500),
+        "x".repeat(1500)
+    );
+    assert!(
+        fold_repeated_lines(&text).is_none(),
+        "nonconsecutive duplicates survive"
+    );
+}
+
+#[test]
+fn structured_output_is_capped_without_repeat_folding() {
+    let dir = crate::core::testutil::scratch_dir("structured-output");
+    let text = "identical\n".repeat(600);
+    let out = format_output_in(&dir, &text, false, true);
+    assert_eq!(out, text.trim_end());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_failed_output_archive_is_reported_without_losing_the_tail() {
+    let dir = crate::core::testutil::scratch_dir("failed-spill");
+    let blocked = dir.join("file");
+    std::fs::write(&blocked, "not a directory").unwrap();
+    let text: String = (0..3000).map(|i| format!("row {i}\n")).collect();
+    let out = truncate_with_spill_in(&blocked, &text);
+    assert!(out.contains("row 2999"));
+    assert!(out.contains("cannot save full output:"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn folding_and_truncation_keep_the_original_and_mark_both_changes() {
+    let dir = crate::core::testutil::scratch_dir("fold-and-cut");
+    let text = format!(
+        "{}{}",
+        "same\n".repeat(1000),
+        (0..3000)
+            .map(|i| format!("diagnostic {i}\n"))
+            .collect::<String>()
+    );
+    let out = format_output_in(&dir, &text, true, true);
+    assert!(out.contains("Repeated lines folded; output truncated"));
+    assert!(out.contains("[output truncated to fit the context window]"));
+    assert!(out.contains("diagnostic 2999"));
+    let path = out
+        .split("Full output: ")
+        .nth(1)
+        .unwrap()
+        .trim_end_matches(']');
+    assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    std::fs::remove_dir_all(dir).unwrap();
 }

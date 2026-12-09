@@ -41,6 +41,7 @@ fn orphan_pairing_follows_the_last_result_index() {
             }],
             reasoning: None,
             reasoning_meta: None,
+            effort: None,
         },
         Msg::Assistant {
             text: "done".into(),
@@ -51,6 +52,7 @@ fn orphan_pairing_follows_the_last_result_index() {
             }],
             reasoning: None,
             reasoning_meta: None,
+            effort: None,
         },
         Msg::tool_result("b", "read", "content"),
     ];
@@ -90,13 +92,22 @@ fn glm_text_models_are_text_only() {
         "glm-5.1",
         "glm-5.2",
         "glm-5.3",
+        "glm-4.5",
+        "glm-4.5-air",
     ] {
         assert!(!rm("zai", id).supports_images(), "{id} should be text-only");
     }
     assert!(rm("zai", "glm-4.5v").supports_images());
     assert!(rm("zai", "glm-4.6v").supports_images());
+    assert!(rm("zai", "glm-4.5v").supports_images());
     assert!(rm("zai", "glm-5.3-flash").supports_images());
     assert!(rm("opencode-go", "glm-5.3-flash").supports_images());
+}
+
+#[test]
+fn deepseek_v4_pro_is_text_only_while_flash_sees_images() {
+    assert!(!rm("deepseek", "deepseek-v4-pro").supports_images());
+    assert!(rm("deepseek", "deepseek-flash").supports_images());
 }
 
 fn attachment(name: &str, base64_len: usize) -> Attachment {
@@ -181,7 +192,7 @@ fn a_body_over_budget_without_attachments_says_so() {
 #[test]
 fn tool_result_images_flush_at_the_run_end_never_the_tail() {
     use testutil::att;
-    // the "图收到" loop: a screenshot rode a read result, the conversation
+    // the "image received" loop: a screenshot rode a read result, the conversation
     // moved on — later rounds must not re-meet the image as fresh input
     let img = Msg::ToolResult {
         call_id: "r".into(),
@@ -268,4 +279,314 @@ fn consecutive_tool_result_images_share_one_user_message() {
         .unwrap();
     assert_eq!(msgs[pos - 1]["role"], "tool");
     assert_eq!(msgs[pos + 1]["role"], "user");
+}
+
+#[test]
+fn project_default_beats_the_stored_default() {
+    let cfg = crate::core::config::Config {
+        providers: [(
+            "p".to_string(),
+            crate::core::config::Provider {
+                kind: "openai".to_string(),
+                base_url: "https://p.test/v1".to_string(),
+                api_key: None,
+                models: vec!["m1".to_string(), "m2".to_string()],
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let dir = crate::core::testutil::scratch_dir("proj-model");
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(proj.join(".yak")).unwrap();
+    std::fs::write(
+        proj.join(".yak/config.json"),
+        r#"{"models": {"default": "p/m2"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        project_default_model_at(&cfg, &proj),
+        Some("p/m2".to_string())
+    );
+    // outside the project: nothing
+    assert_eq!(project_default_model_at(&cfg, &dir), None);
+}
+
+#[test]
+fn an_unresolvable_project_default_is_dropped() {
+    let cfg = crate::core::config::Config {
+        providers: [(
+            "p".to_string(),
+            crate::core::config::Provider {
+                kind: "openai".to_string(),
+                base_url: "https://p.test/v1".to_string(),
+                api_key: None,
+                models: vec!["m1".to_string()],
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let dir = crate::core::testutil::scratch_dir("proj-model-bad");
+    std::fs::create_dir_all(dir.join(".yak")).unwrap();
+    std::fs::write(
+        dir.join(".yak/config.json"),
+        r#"{"models": {"default": "ghost/nope"}}"#,
+    )
+    .unwrap();
+    assert_eq!(project_default_model_at(&cfg, &dir), None);
+}
+
+#[test]
+fn a_git_root_bounds_the_project_walk() {
+    let cfg = crate::core::config::Config::default();
+    let dir = crate::core::testutil::scratch_dir("proj-model-bound");
+    // outer .yak with a default, inner git repo without one
+    std::fs::create_dir_all(dir.join(".yak")).unwrap();
+    std::fs::write(
+        dir.join(".yak/config.json"),
+        r#"{"models": {"default": "x"}}"#,
+    )
+    .unwrap();
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir(repo.join(".git")).unwrap();
+    assert_eq!(project_default_model_at(&cfg, &repo), None);
+}
+
+#[test]
+fn the_closest_path_pin_wins() {
+    let cfg = crate::core::config::Config {
+        providers: [(
+            "p".to_string(),
+            crate::core::config::Provider {
+                kind: "openai".to_string(),
+                base_url: "https://p.test/v1".to_string(),
+                api_key: None,
+                models: vec!["m1".to_string(), "m2".to_string()],
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let dir = crate::core::testutil::scratch_dir("pins-closest");
+    let pins = dir.join("model-pins.json");
+    std::fs::write(
+        &pins,
+        serde_json::json!({
+            dir.join("work").display().to_string(): "p/m1",
+            dir.join("work/a/deep").display().to_string(): "p/m2",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        path_pinned_model_at(&cfg, &pins, &dir.join("work/a/deep/src")),
+        Some("p/m2".to_string())
+    );
+    assert_eq!(
+        path_pinned_model_at(&cfg, &pins, &dir.join("work/b")),
+        Some("p/m1".to_string())
+    );
+    // outside every pin: nothing
+    assert_eq!(
+        path_pinned_model_at(&cfg, &pins, &dir.join("elsewhere")),
+        None
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn path_pins_match_by_component_not_bytes() {
+    let cfg = crate::core::config::Config::default();
+    let dir = crate::core::testutil::scratch_dir("pins-bytes");
+    let pins = dir.join("model-pins.json");
+    std::fs::write(
+        &pins,
+        serde_json::json!({dir.join("a/b").display().to_string(): "p/m1"}).to_string(),
+    )
+    .unwrap();
+    // /a/bc is a sibling, not a child, of /a/b
+    assert_eq!(path_pinned_model_at(&cfg, &pins, &dir.join("a/bc")), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_unresolvable_path_pin_is_dropped() {
+    let cfg = crate::core::config::Config::default();
+    let dir = crate::core::testutil::scratch_dir("pins-bad");
+    let pins = dir.join("model-pins.json");
+    std::fs::write(
+        &pins,
+        serde_json::json!({dir.display().to_string(): "ghost/nope"}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(path_pinned_model_at(&cfg, &pins, &dir), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_stored_context_window_survives_the_cli_option_merge() {
+    let mut cfg = crate::core::config::Config::default();
+    cfg.providers.insert(
+        "p".to_string(),
+        crate::core::config::Provider {
+            kind: "openai".to_string(),
+            base_url: "https://p.test/v1".to_string(),
+            api_key: None,
+            models: vec!["m1".to_string()],
+        },
+    );
+    cfg.model_options.insert(
+        "p/m1".to_string(),
+        [("context_window".to_string(), "20000".to_string())]
+            .into_iter()
+            .collect(),
+    );
+    // the tail resolve lifts the stored window into the model
+    let model = resolve_model_tail(&cfg, "p/m1", |_| None).expect("resolves");
+    assert_eq!(model.context_window, Some(20000));
+    assert!(model.options.is_empty(), "metadata never rides the wire");
+    // re-running the lift (what the CLI -o merge path does when no pair
+    // names it) must not erase what the stored table set
+    let mut again = ResolvedModel::from_config("p", cfg.providers.get("p").unwrap(), "m1", None);
+    again.context_window = model.context_window;
+    if again.options.iter().any(|(k, _)| k == "context_window") {
+        again.context_window = ResolvedModel::take_context_window(&mut again.options).unwrap();
+    }
+    assert_eq!(again.context_window, Some(20000));
+    // a CLI pair replaces it, not layers under it
+    let mut cli = ResolvedModel::from_config("p", cfg.providers.get("p").unwrap(), "m1", None);
+    cli.options
+        .push(("context_window".to_string(), "999".to_string()));
+    cli.context_window = ResolvedModel::take_context_window(&mut cli.options).unwrap();
+    assert_eq!(cli.context_window, Some(999));
+}
+
+fn responses_stream(body: &str) -> (Result<(), String>, Vec<Value>) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let body = body.to_owned();
+    let server = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        crate::core::testutil::read_request(&mut conn);
+        write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+    });
+    let req = HttpRequest {
+        url: format!("http://{addr}/responses"),
+        headers: vec![],
+        body: std::sync::Arc::new("{}".to_string()),
+    };
+    let mut events = Vec::new();
+    let result = stream_events(&req, |_, value| {
+        events.push(value.clone());
+        Ok(())
+    });
+    server.join().unwrap();
+    (result, events)
+}
+
+#[test]
+fn responses_terminal_events_finish_without_done_sentinel() {
+    for kind in ["response.done", "response.completed", "response.incomplete"] {
+        let terminal = json!({"type": kind, "response": {"usage": {"input_tokens": 12}}});
+        let (result, events) = responses_stream(&format!("data: {terminal}\n\n"));
+        assert_eq!(result, Ok(()));
+        assert_eq!(events, vec![terminal]);
+    }
+}
+
+#[test]
+fn responses_failure_surfaces_the_server_message() {
+    let (result, _) = responses_stream(
+        "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"quota exhausted\"}}}\n\n",
+    );
+    assert_eq!(result, Err("quota exhausted".into()));
+}
+
+#[test]
+fn responses_stream_without_terminal_event_is_truncated() {
+    let (result, _) = responses_stream("data: {\"type\":\"response.created\"}\n\n");
+    assert_eq!(result, Err(TRUNCATED_STREAM.into()));
+}
+
+#[test]
+fn multiline_sse_data_is_decoded_as_one_event() {
+    let (result, events) = responses_stream(
+        ": keepalive\r\nevent: response.completed\r\ndata: {\r\ndata: \"type\": \"response.completed\",\r\ndata: \"response\": {}}\r\n\r\n",
+    );
+    assert_eq!(result, Ok(()));
+    assert_eq!(
+        events,
+        vec![json!({"type": "response.completed", "response": {}})]
+    );
+}
+
+#[test]
+fn untyped_stream_error_survives_done_and_later_events() {
+    let (result, events) = responses_stream(
+        "data: {\"error\":{\"message\":\"upstream failed\"}}\n\ndata: {\"choices\":[]}\n\ndata: [DONE]\n\n",
+    );
+    assert_eq!(result, Err("upstream failed".into()));
+    assert!(events.is_empty());
+}
+
+#[test]
+fn malformed_stream_json_cannot_finish_successfully() {
+    let (result, _) = responses_stream("data: {broken\n\ndata: [DONE]\n\n");
+    assert!(result.unwrap_err().starts_with("invalid SSE JSON:"));
+}
+
+#[test]
+fn final_sse_frame_without_blank_line_is_processed() {
+    assert_eq!(responses_stream("data: [DONE]").0, Ok(()));
+}
+
+/// Completion and error frames must finish even when the HTTP peer leaves
+/// its body open. The server's deadline bounds a regression to two seconds.
+#[test]
+fn terminal_sse_frames_do_not_wait_for_http_eof() {
+    use std::io::Write;
+    for (body, expected) in [
+        ("data: [DONE]\n\n", Ok(())),
+        (
+            "data: {\"reject\":true}\n\n",
+            Err("decoder rejected".into()),
+        ),
+        ("event: message_stop\ndata: {}\n\n", Ok(())),
+        ("data: {\"type\":\"response.completed\"}\n\n", Ok(())),
+        (
+            "data: {\"error\":{\"message\":\"failed\"}}\n\n",
+            Err("failed".into()),
+        ),
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            crate::core::testutil::read_request(&mut conn);
+            write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}").unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(2)).is_ok()
+        });
+        let request = HttpRequest {
+            url: format!("http://{addr}/chat/completions"),
+            headers: vec![],
+            body: std::sync::Arc::new("{}".to_string()),
+        };
+        let result = stream_events(&request, |_, value| {
+            if value["reject"] == true {
+                Err("decoder rejected".into())
+            } else {
+                Ok(())
+            }
+        });
+        let _ = release.send(());
+        assert!(server.join().unwrap(), "stream waited for HTTP EOF: {body}");
+        assert_eq!(result, expected);
+    }
 }

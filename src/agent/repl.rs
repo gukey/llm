@@ -2,23 +2,22 @@
 //! switching, session resume and shell passthrough.
 
 use crate::agent::session::Session;
+use crate::core::threads::StoredTurn;
 use std::io::{IsTerminal, Write};
-
-use crate::term::render::{cache_note, humanize_tokens};
 
 pub fn repl(
     mut session: crate::agent::session::Session,
-    mut skills: Vec<crate::agent::skills::SkillDef>,
     mut attachments: Vec<crate::providers::Attachment>,
+    mut settings: crate::agent::settings::AgentSettings,
 ) -> Result<i32, String> {
-    let mut settings = crate::agent::settings::load();
     let mut editor = crate::term::lineedit::LineEditor::new();
 
     // ctrl-c during a running task interrupts it instead of killing the REPL
     crate::term::install_sigint_handler();
 
-    print_banner(&session, &skills);
-    render_history(&session.seed);
+    print_banner(&session);
+    render_history(&session.seed, &session.tools);
+    let (mut skill_names, mut command_names, mut command_set) = completion_data(&session);
 
     let mut exit_presses = crate::term::DoubleInterrupt::new();
     loop {
@@ -33,23 +32,12 @@ pub fn repl(
         }
         let p = crate::theme::err();
         let prompt = format!("{}>{} ", p.bold, p.reset);
-        let help = repl_help(&session, &skills);
-        let skill_names: Vec<String> = skills.iter().map(|s| s.name.clone()).collect();
+        let help = repl_help(&session);
         let cwd = session.cwd.display().to_string();
-        let command_names = session.extensions.command_names();
-        // the echo highlight rides this predicate: registered names only, so
-        // a `/`-prefixed path (`/home/you/shot.png`) stays plain task text
-        let command_set = {
-            let mut names: Vec<String> = SLASH_COMMANDS
-                .iter()
-                .map(|c| c.strip_prefix('/').unwrap_or(c).to_string())
-                .collect();
-            names.extend(command_names.clone());
-            names.sort();
-            names
-        };
-        let is_command = move |buf: &str| slash_command_line(buf, &command_set);
-        let completer = move |buf: &str| {
+        // These lists change only after an extension reload or a command
+        // directory change, not after every submitted line.
+        let is_command = |buf: &str| slash_command_line(buf, &command_set);
+        let completer = |buf: &str| {
             let mut out = completions(buf, &skill_names, &cwd);
             if let Some(arg) = buf.strip_prefix('/')
                 && !arg.contains(' ')
@@ -99,18 +87,19 @@ pub fn repl(
             }
             continue;
         }
-        if let Some(name) = text.strip_prefix("/skill:") {
-            run_skill(&mut session, &skills, name);
-            continue;
-        }
-        if text.starts_with('/') {
-            if repl_command(&mut session, &mut settings, text, &mut skills) {
+        // a line whose first word is a path is task text, not a command: a
+        // ctrl+v paste substitutes the temp path at the head of the line, and
+        // that must reach the auto-attach path below, not a command fallback
+        // that never attaches anything
+        if text.starts_with('/') && !path_like(text) {
+            if repl_command(&mut session, &mut settings, text) {
                 break;
             }
+            (skill_names, command_names, command_set) = completion_data(&session);
             continue;
         }
 
-        attach_local_files(
+        let attached = attach_local_files(
             text,
             &mut attachments,
             session
@@ -118,42 +107,43 @@ pub fn repl(
                 .as_ref()
                 .is_some_and(|m| m.kind == "anthropic"),
         );
-        run_task_logged(&mut session, text, &mut attachments);
-
-        // steering lines typed after the final model call become new tasks;
-        // a task can itself draw steering, so drain until the queue is empty
-        loop {
-            let leftover = session.take_steer_leftover();
-            if leftover.is_empty() {
-                break;
-            }
-            for line in leftover {
-                eprintln!(
-                    "{}→ {line}{}",
-                    crate::theme::err().dim,
-                    crate::theme::err().reset
-                );
-                run_task_logged(&mut session, &line, &mut Vec::new());
-            }
-        }
+        run_task_logged(&mut session, text, &mut attachments, attached > 0);
     }
     restore_default_sigint();
     Ok(0)
+}
+
+fn completion_data(session: &Session) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let skills = session
+        .extensions
+        .skills()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    let commands = session.extensions.command_names();
+    let mut all: Vec<String> = SLASH_COMMANDS
+        .iter()
+        .map(|c| c.strip_prefix('/').unwrap_or(c).to_string())
+        .collect();
+    all.extend(commands.iter().cloned());
+    all.sort();
+    (skills, commands, all)
 }
 
 /// Local file paths mentioned in a prompt ride the message automatically:
 /// a whitespace token naming an existing image (always) or PDF (anthropic
 /// models support document blocks) loads as an attachment with a dim notice;
 /// ctrl+v pastes an image as exactly such a path. A pasted path is often
-/// glued to the words typed right after it with no space between (`…png这个
-/// 框要一样大`), so the longest existing-file prefix of the token is what
-/// counts, not the whole token.
+/// glued to the words typed right after it with no space between (like
+/// `…png make-it-this-big`), so the longest existing-file prefix of the
+/// token is what counts, not the whole token.
 fn attach_local_files(
     text: &str,
     queue: &mut Vec<crate::providers::Attachment>,
     supports_pdf: bool,
-) {
+) -> usize {
     use std::io::Read;
+    let mut attached = 0;
     for token in text.split_whitespace() {
         let Some(path_str) = existing_file_prefix(token) else {
             continue;
@@ -180,37 +170,85 @@ fn attach_local_files(
         };
         if let Ok(loaded) = crate::core::attachments::load(path_str, Some(mime)) {
             let req = loaded.request();
+            // the text can name a file an -a/queued attachment already
+            // carries; one copy per task
+            if queue.iter().any(|a| a.path.as_deref() == Some(path_str)) {
+                continue;
+            }
+            // hard-wrapped: a tmp paste path plus its mime runs past 80
+            // cells and a soft-wrapped chrome row would leave the terminal's
+            // autowrap artifact on the row above the prompt
+            let width = crate::term::columns().max(20).saturating_sub(2);
+            // a clipboard paste lives under the user tmp dir with an opaque
+            // ULID name: the directory says nothing and the full path is
+            // noise, so the file name alone carries it
+            let tmp = crate::core::config::user_dir().join("tmp");
+            let shown = if path.starts_with(&tmp) {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path_str.to_string())
+            } else {
+                path_str.to_string()
+            };
+            let notice = crate::core::render_md::wrap_block(
+                &format!("→ attached {shown} ({})", req.mime_type),
+                width,
+                2,
+            );
             eprintln!(
-                "{}→ attached {} ({}){}",
+                "{}{notice}{}",
                 crate::theme::err().dim,
-                path_str,
-                req.mime_type,
                 crate::theme::err().reset
             );
             queue.push(req);
+            attached += 1;
         }
     }
+    attached
 }
 
 /// The longest prefix of `token` at a char boundary that names an existing
 /// file, so a path glued to trailing text still resolves. `None` when no
 /// prefix is a file (the common case: a plain word).
 fn existing_file_prefix(token: &str) -> Option<&str> {
-    (1..=token.len())
-        .rev()
-        .find(|&end| token.is_char_boundary(end) && std::path::Path::new(&token[..end]).is_file())
-        .map(|end| &token[..end])
+    if std::path::Path::new(token).is_file() {
+        return Some(token);
+    }
+    // A plain word cannot be a glued path. For path-like tokens, probe only
+    // boundaries after common attachment extensions instead of stat-ing every
+    // UTF-8 character prefix.
+    let extensions = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".pdf"];
+    let mut ends = Vec::new();
+    for (start, _) in token.char_indices() {
+        for ext in extensions {
+            if token[start..].starts_with(ext) {
+                ends.push(start + ext.len());
+            }
+        }
+    }
+    ends.sort_unstable();
+    ends.dedup();
+    ends.into_iter().rev().find_map(|end| {
+        if token.is_char_boundary(end) && std::path::Path::new(&token[..end]).is_file() {
+            Some(&token[..end])
+        } else {
+            None
+        }
+    })
 }
 
-/// One agent task with interrupt chrome — the shared path for typed input,
-/// /skill:name and steering leftovers. Persistence runs inside run_task.
+/// One agent task with interrupt chrome — the shared path for typed input
+/// and /skill:name. Persistence runs inside run_task. `announced` is true when
+/// the caller has just printed one `→ attached …` row per file; the count row
+/// would only repeat it.
 fn run_task_logged(
     session: &mut Session,
     text: &str,
     attachments: &mut Vec<crate::providers::Attachment>,
+    announced: bool,
 ) {
     crate::core::http::clear_interrupt();
-    if !attachments.is_empty() {
+    if !announced && !attachments.is_empty() {
         eprintln!(
             "{}→ {} attachment{} ride this task{}",
             crate::theme::err().dim,
@@ -218,15 +256,18 @@ fn run_task_logged(
             if attachments.len() == 1 { "" } else { "s" },
             crate::theme::err().reset
         );
-        // the queue can already crowd the request ceiling: the same heads-up
-        // the CLI prints for -a, before the pre-flight refuses anything
-        if let Some(warning) =
-            crate::providers::attachment_weight(attachments, session.max_request_bytes)
-        {
-            eprintln!("Warning: {warning}");
-        }
     }
-    // cloned in, cleared on success: a failed task keeps them queued
+    // the queue can already crowd the request ceiling: the same heads-up the
+    // CLI prints for -a, before the pre-flight refuses anything
+    if !attachments.is_empty()
+        && let Some(warning) =
+            crate::providers::attachment_weight(attachments, session.max_request_bytes)
+    {
+        eprintln!("Warning: {warning}");
+    }
+    // cloned in and dropped when the task ends, either way: a failed prompt
+    // never lands in the history, so keeping its attachment queued would ride
+    // every later, unrelated message (and re-bill the image each time)
     match session.run_task(text, attachments.clone()) {
         Ok((outcome, _reasoning)) => {
             attachments.clear();
@@ -243,50 +284,10 @@ fn run_task_logged(
         }
         Err(e) => {
             eprintln!("Error: {e}");
+            attachments.clear();
             // run_task restores the seed so the session survives errors
         }
     }
-}
-
-/// `/skill:name` — load the skill file and submit it as one task.
-fn run_skill(session: &mut Session, skills: &[crate::agent::skills::SkillDef], name: &str) {
-    let Some(skill) = skills.iter().find(|s| s.name == name) else {
-        eprintln!(
-            "{}unknown skill '{name}' (see /help){}",
-            crate::theme::err().dim,
-            crate::theme::err().reset
-        );
-        return;
-    };
-    let Ok(body) = std::fs::read_to_string(&skill.path) else {
-        eprintln!(
-            "{}cannot read {}{}",
-            crate::theme::err().dim,
-            skill.path.display(),
-            crate::theme::err().reset
-        );
-        return;
-    };
-    let prompt = skill_prompt(&skill.name, &skill.path, &body);
-    run_task_logged(session, &prompt, &mut Vec::new());
-}
-
-/// The task `/skill:name` submits: the SKILL.md body plus its directory, so
-/// the `references/`, `scripts/` and assets a skill points at resolve from
-/// anywhere in the repo. A skill body is written relative to its own home
-/// (model-invoked skills get the path in the system prompt; a slash
-/// invocation had no path at all, so `references/x.md` read against the cwd).
-fn skill_prompt(name: &str, path: &std::path::Path, body: &str) -> String {
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(path);
-    format!(
-        "<skill name=\"{name}\" dir=\"{}\">\n{}\n</skill>\n\nApply this skill. \
-         The files it references (references/, scripts/) live in that dir.",
-        dir.display(),
-        body.trim_end()
-    )
 }
 
 fn restore_default_sigint() {
@@ -311,31 +312,55 @@ fn abbrev_home(path: &str) -> String {
 }
 
 /// Full help page shown on ctrl+o.
-fn repl_help(session: &Session, skills: &[crate::agent::skills::SkillDef]) -> String {
+fn repl_help(session: &Session) -> String {
     let p = crate::theme::err();
-    let mut h = format!(
-        "{}keys      enter submit · ctrl+j, alt+enter or \\ at end = newline · tab complete · ctrl+g editor",
-        p.dim
+    let mut h = String::from(
+        "keys      enter submit · ctrl+j, alt+enter or \\ at end = newline · tab complete · ctrl+g editor",
     );
     h.push_str("\n           ↑/↓ history (or move between lines) · ctrl+o this help · esc/ctrl+c interrupt · ctrl+c×2 exit · ctrl+d exit");
-    h.push_str("\ncommands   /model /thinking /login /logout /resume /tree /clear /status /reload /exit · !cmd runs shell · /help lists all");
-    h.push_str(&info_rows(session, skills, "    "));
+    h.push_str("\ncommands   /model /thinking /login /logout /resume /tree /clear /reload /exit · !cmd runs shell · /help lists all\n");
+    h.push_str(&info_rows(session, "    ", true));
     let model = match &session.thinking {
         Some(level) => format!("{} {level}", model_label(session)),
         None => model_label(session),
     };
     h.push_str(&format!("model      {model}\n"));
-    h.push_str(p.reset.as_str());
-    h
+    format!(
+        "{}{}{}",
+        p.dim,
+        wrap_help_rows(&h, crate::term::columns().saturating_sub(1)),
+        p.reset
+    )
 }
 
-/// How many names a banner row lists before it says `+N more`: the rows
-/// stay one line wide on a normal terminal.
-const NAME_CAP: usize = 6;
+/// Align help values and hard-wrap them without relying on terminal autowrap.
+fn wrap_help_rows(text: &str, width: usize) -> String {
+    let margin = 11.min(width.saturating_sub(1));
+    let mut out = String::new();
+    for line in text.lines() {
+        let (label, value) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let wrapped = crate::core::render_md::wrap_block(value.trim_start(), width, margin);
+        out.push_str(label);
+        if !wrapped.is_empty() {
+            out.push_str(&" ".repeat(margin.saturating_sub(label.len())));
+            out.push_str(&wrapped[margin..]);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Names a compact banner row lists inline before it collapses to a count
+/// (failures stay named at any size): a small install keeps its names, a
+/// large one reads as a number, and the full lists live one ctrl+o away.
+const INLINE_CAP: usize = 4;
 
 /// The context/session rows shared by the banner and the ctrl+o page.
-/// `pad` widens the label to match the surrounding layout.
-fn info_rows(session: &Session, skills: &[crate::agent::skills::SkillDef], pad: &str) -> String {
+/// `full` lists every plugin and skill name — the ctrl+o page wraps these
+/// rows at display time. The compact banner form counts the surfaces instead and names
+/// only what failed to load, so a broken extension is visible at a glance
+/// without two long name rows. `pad` widens labels to the layout column.
+fn info_rows(session: &Session, pad: &str, full: bool) -> String {
     let mut rows = String::new();
     // project instructions directly in the working directory, file name only
     let context = ["CLAUDE.md", "AGENTS.md"]
@@ -344,28 +369,46 @@ fn info_rows(session: &Session, skills: &[crate::agent::skills::SkillDef], pad: 
         .map(|s| s.to_string())
         .unwrap_or_else(|| "none".to_string());
     rows.push_str(&format!(
-        "work{pad}{} · context {context}\n",
+        "work:{pad}{} · context: {context}\n",
         abbrev_home(&session.cwd.display().to_string())
     ));
     if let Some(cid) = &session.conversation_id {
-        rows.push_str(&format!("session{pad}{cid}\n"));
+        rows.push_str(&format!("session:{pad}{cid}\n"));
     }
-    // the plugin surface, pi-style: what is actually mounted right now, so a
+    // the plugin surface: what is actually mounted right now, so a
     // skill or extension that never loaded is visible here and not only in
-    // /help and /status (a label is 7 cells, matching `session`)
+    // /help (a label is 7 cells, matching `session`)
     let plugins = session.extensions.plugin_names();
-    let skills: Vec<String> = skills.iter().map(|s| s.name.clone()).collect();
-    rows.push_str(&name_row("plugins", pad, &plugins));
-    rows.push_str(&name_row("skills ", pad, &skills));
+    let skills: Vec<String> = session
+        .extensions
+        .skills()
+        .into_iter()
+        .map(|s| s.name.clone())
+        .collect();
+    if full {
+        rows.push_str(&full_row("plugins:", pad, &plugins));
+        rows.push_str(&full_row("skills:", pad, &skills));
+    } else {
+        let mut halves = Vec::new();
+        if !plugins.is_empty() {
+            halves.push(format!("plugins: {}", compact_surface(&plugins)));
+        }
+        if !skills.is_empty() {
+            halves.push(format!("skills: {}", compact_surface(&skills)));
+        }
+        if !halves.is_empty() {
+            rows.push_str(&format!("{}\n", halves.join(" · ")));
+        }
+    }
     // sticky persistence failure: the run continues in memory only, and a
     // healthy-looking banner would hide lost work until /resume
     if let Some(e) = &session.persist_error {
-        rows.push_str(&format!("persist{pad}NOT SAVED — {e}\n"));
+        rows.push_str(&format!("persist:{pad}NOT SAVED — {e}\n"));
     }
     rows
 }
 
-/// The model shown in the banner and /status: its qualified id, or a
+/// The model shown in the banner: its qualified id, or a
 /// pointer to the setup commands when the session has none yet.
 fn model_label(session: &Session) -> String {
     match &session.model {
@@ -374,28 +417,33 @@ fn model_label(session: &Session) -> String {
     }
 }
 
-/// One `names` row, or nothing at all when the list is empty (a bare banner
-/// stays bare for someone who mounts neither).
-fn name_row(label: &str, pad: &str, names: &[String]) -> String {
+/// Every name, no cap: the ctrl+o page wraps the resulting row.
+fn full_row(label: &str, pad: &str, names: &[String]) -> String {
     if names.is_empty() {
         return String::new();
     }
-    let mut list = names
-        .iter()
-        .take(NAME_CAP)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-    if names.len() > NAME_CAP {
-        list.push_str(&format!(" +{} more", names.len() - NAME_CAP));
+    format!("{label}{pad}{}\n", names.join(", "))
+}
+
+/// One banner half-row's content: the names while the list is small, else
+/// a count that still names what failed to load (the `(failed)` marker
+/// rides `plugin_names`), never hiding a broken extension behind a number.
+fn compact_surface(names: &[String]) -> String {
+    if names.len() <= INLINE_CAP {
+        return names.join(", ");
     }
-    format!("{label}{pad}{list}\n")
+    let failed: Vec<&String> = names.iter().filter(|n| n.contains("(failed)")).collect();
+    let mut out = names.len().to_string();
+    for f in failed {
+        out.push_str(&format!(" · {f}"));
+    }
+    out
 }
 
 const SLASH_COMMANDS: &[&str] = &[
     "/help",
     "/clear",
-    "/status",
+    "/compact",
     "/exit",
     "/model",
     "/thinking",
@@ -404,8 +452,17 @@ const SLASH_COMMANDS: &[&str] = &[
     "/resume",
     "/tree",
     "/export",
+    "/name",
     "/reload",
 ];
+
+/// Whether the line opens with a path rather than a command name. The first
+/// word carries a second `/` (`/home/me/shot.png`, `/tmp/x`), or it names an
+/// existing file — either way `/` is a root here, not a command sigil.
+fn path_like(text: &str) -> bool {
+    let word = text.split_whitespace().next().unwrap_or("");
+    word.get(1..).is_some_and(|rest| rest.contains('/')) || std::path::Path::new(word).is_file()
+}
 
 /// Is this buffer a command line for the echo highlight? Only when its
 /// first word is a registered command — exact (arguments allowed) or, still
@@ -422,6 +479,9 @@ fn slash_command_word(buf: &str, names: &[String]) -> bool {
     let Some(rest) = buf.strip_prefix('/') else {
         return false;
     };
+    if path_like(buf) {
+        return false;
+    }
     let (word, has_space) = rest
         .split_once(' ')
         .map_or((rest, false), |(w, _)| (w, true));
@@ -434,74 +494,64 @@ fn slash_command_word(buf: &str, names: &[String]) -> bool {
     names.iter().any(|n| n == word || n.starts_with(word))
 }
 
-/// `/resume`: pick a past conversation — this directory's, newest first —
-/// and load it into this session (history replays, the next task appends to
-/// the same thread).
-fn resume_pick(session: &mut Session) -> Result<(), String> {
-    let Some(cid) = crate::commands::threads::pick_thread(&session.cwd, "resume:")? else {
-        return Ok(());
+/// `/resume [ID]`: with an argument, that conversation (full id or an
+/// unambiguous prefix); without one, a picker over this directory's history,
+/// newest first. Either way the history replays into this session and the
+/// next task appends to the same thread.
+fn resume(session: &mut Session, arg: &str) -> Result<(), String> {
+    let cid = if arg.is_empty() {
+        match crate::commands::threads::pick_thread(&session.cwd, "resume:")? {
+            Some(cid) => cid,
+            None => return Ok(()),
+        }
+    } else {
+        crate::commands::threads::resolve_prefix(&session.cwd, arg)?
     };
     let store = crate::core::threads::Store::open()?;
     let turns = store.read_thread(&cid)?;
-    let rebuilt = crate::agent::session::rebuild_turns(&turns);
-    session.seed = rebuilt.messages;
-    session.system = rebuilt.system;
-    session.usage = rebuilt.usage;
-    session.conversation_id = Some(cid);
-    render_history(&session.seed);
+    session.restore_thread(&cid, &turns)?;
+    render_history(&session.seed, &session.tools);
+    // a remote reply or a scripted `/resume <prefix>` remembers what it
+    // landed on; the picker's row was already on screen
+    let p = crate::theme::err();
+    eprintln!("{}resumed {cid}{}", p.dim, p.reset);
     // the replay above shows the thread as stored; the projection happens
     // before the next request, where it belongs
     session.prune_seed_to_fit();
+    session.refresh_extension_context();
     Ok(())
 }
 
-/// The action(s) a round ran, read off its assistant message's `tool_calls` —
-/// the same `$ <verb> <preview>` the terminal printed. Empty for a round that
-/// called no tool.
-fn round_actions(messages: &[crate::providers::Msg]) -> Vec<String> {
-    use crate::providers::Msg;
-    let tools = crate::agent::tools::builtin_tools();
-    let mut actions = Vec::new();
-    for msg in messages {
-        if let Msg::Assistant { tool_calls, .. } = msg {
-            for call in tool_calls {
-                let verb = crate::agent::tools::display_verb(&call.name);
-                let preview = tools
-                    .iter()
-                    .find(|t| t.name() == call.name)
-                    .map(|t| t.preview(&call.arguments))
-                    .unwrap_or_else(|| call.name.clone());
-                actions.push(format!("{verb} {preview}"));
-            }
-        }
-    }
-    actions
+/// The picker rows for `/tree`: one per turn in file order, indented to its
+/// branch depth, the active branch marked with `*`. Rows are plain text —
+/// the picker filters on them, so the depth indent keeps a branch's rows
+/// matching a query together.
+fn tree_rows(turns: &[StoredTurn], chain: &[usize]) -> Vec<String> {
+    let depths = crate::core::threads::tree_depths(turns);
+    let on_chain: std::collections::HashSet<usize> = chain.iter().copied().collect();
+    turns
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let mark = if on_chain.contains(&i) { "* " } else { "  " };
+            let indent = "  ".repeat(depths[i]);
+            format!(
+                "{mark}{indent}{} · \"{}\"",
+                &t.ts[..t.ts.len().min(19)],
+                crate::term::render::turn_label(t)
+                    .chars()
+                    .take(50)
+                    .collect::<String>()
+            )
+        })
+        .collect()
 }
 
-/// One `/tree` row label: the user's text when the round carried one,
-/// otherwise the action(s) it ran, otherwise its answer's first line. A tool
-/// round used to render as `--`, which made a long task's rounds
-/// indistinguishable.
-fn turn_label(t: &crate::core::threads::StoredTurn) -> String {
-    let clip = |s: &str| -> String { s.replace('\n', " ").chars().take(50).collect() };
-    if !t.prompt.trim().is_empty() {
-        return clip(&t.prompt);
-    }
-    let actions = round_actions(&t.messages);
-    if !actions.is_empty() {
-        return clip(&actions.join(" · "));
-    }
-    let text = clip(&t.response);
-    if text.trim().is_empty() {
-        "--".to_string()
-    } else {
-        text
-    }
-}
-
-/// `/tree`: jump to any past turn of this session — the seed and the thread
-/// file are truncated to just after the picked turn, and the next task
-/// continues from there.
+/// `/tree`: pick any turn of this session and continue from there — the
+/// next task branches the thread off that turn instead of extending it.
+/// The old rounds are not removed: they stay in the file as a sibling
+/// branch (the store is append-only; the transcript never loses a turn),
+/// and the tree below shows every branch so the jump can land anywhere.
 fn tree_jump(session: &mut Session) -> Result<(), String> {
     let Some(cid) = session.conversation_id.clone() else {
         eprintln!(
@@ -521,33 +571,80 @@ fn tree_jump(session: &mut Session) -> Result<(), String> {
         );
         return Ok(());
     }
-    let items: Vec<String> = turns
-        .iter()
-        .map(|t| format!("{} · \"{}\"", &t.ts[..t.ts.len().min(19)], turn_label(t)))
-        .collect();
-    let Some(i) = crate::term::lineedit::pick(
-        "jump to turn (everything after it is dropped):",
-        &items,
-        true,
-    ) else {
+    // the active branch: last line walked back to the root. It matches the
+    // seed the session already carries — landing anywhere else is the
+    // jump, landing on it is a no-op that still shows the tree.
+    let active = crate::core::threads::chain_indices(&turns, turns.len() - 1)?;
+    let items: Vec<String> = tree_rows(&turns, &active);
+    let Some(picked) =
+        crate::term::lineedit::pick("jump to turn (the next task branches here):", &items, true)
+    else {
         return Ok(());
     };
-    // the wire messages of the kept turns are the new seed; the picked turn
-    // itself stays — "everything after it is dropped"
-    let cut: usize = turns[..=i].iter().map(|t| t.messages.len()).sum();
-    session.seed.truncate(cut);
-    store.truncate_thread(&cid, i + 1)?;
+    // `picked` indexes the file-order rows, so it may name a turn on a
+    // sibling branch — the chain that ends at that turn is its own walk
+    // to the root, which is exactly the conversation the jump replays
+    let landed = crate::core::threads::chain_indices(&turns, picked)?;
+    // A workspace restore must succeed before the transcript moves. Other
+    // event hooks stay fail-open; this one cannot silently leave code and
+    // conversation on different branches.
+    session
+        .extensions
+        .before_tree(&tree_event_params(&cid, &turns, &active, &landed))?;
+    // rebuild the seed from the chain that ends at the picked turn, then
+    // arm the branch: the next persisted round lands with the picked
+    // turn's id as its parent and the thread grows a branch instead of a
+    // continuation
+    let rebuilt = crate::agent::session::rebuild_chain(&turns, &landed)?;
+    session.seed = rebuilt.messages;
+    session.context_marker = None;
+    session.usage = rebuilt.usage;
+    session.branch_parent = Some(turns[picked].id.clone());
+    session.refresh_extension_context();
+    let side = if picked + 1 == turns.len() {
+        "on the active branch's newest turn"
+    } else if active.contains(&picked) {
+        "to an earlier turn of the active branch"
+    } else {
+        "onto another branch"
+    };
     eprintln!(
-        "{}rewound to turn {} — type the next task{}",
+        "{}jumped {side}; the next task branches off it (older rounds stay in the thread){}",
         crate::theme::err().dim,
-        i + 1,
         crate::theme::err().reset
     );
     Ok(())
 }
 
+/// The `session_before_tree` payload: which thread's active branch is
+/// about to move, and which turns leave it — the active chain minus the
+/// chain the jump landed on. Ids, not labels, because the extension keys
+/// its snapshots on what the store persists. The turns stay in the file
+/// (the thread only grows); what the extension restores is the workspace
+/// those turns wrote.
+fn tree_event_params(
+    thread: &str,
+    turns: &[StoredTurn],
+    active: &[usize],
+    landed: &[usize],
+) -> serde_json::Value {
+    let keep: std::collections::HashSet<usize> = landed.iter().copied().collect();
+    let dropped: Vec<&str> = active
+        .iter()
+        .copied()
+        .filter(|i| !keep.contains(i))
+        .map(|i| turns[i].id.as_str())
+        .collect();
+    serde_json::json!({
+        "thread": thread,
+        "kept_turns": landed.len(),
+        "dropped_turns": dropped.len(),
+        "dropped_ids": dropped,
+    })
+}
+
 /// Startup banner: bold identity line, then dim label-aligned rows.
-fn print_banner(session: &Session, skills: &[crate::agent::skills::SkillDef]) {
+fn print_banner(session: &Session) {
     let thinking = session
         .thinking
         .as_deref()
@@ -555,7 +652,7 @@ fn print_banner(session: &Session, skills: &[crate::agent::skills::SkillDef]) {
         .unwrap_or_default();
     let p = crate::theme::err();
     eprintln!(
-        "{p0}llm agent{r} {d}v{v} ·{r} {b}{m}{t}{r}",
+        "{p0}yak{r} {d}v{v} ·{r} {b}{m}{t}{r}",
         p0 = p.bold,
         r = p.reset,
         d = p.dim,
@@ -564,110 +661,87 @@ fn print_banner(session: &Session, skills: &[crate::agent::skills::SkillDef]) {
         m = model_label(session),
         t = thinking,
     );
-    eprint!("{}{}{}", p.dim, info_rows(session, skills, " "), p.reset);
+    eprint!("{}{}{}", p.dim, info_rows(session, " ", false), p.reset);
 }
 
-/// Replay the loaded conversation on resume, so the user actually sees what
-/// was there before the prompt (bounded to the most recent stretch).
-fn render_history(seed: &[crate::providers::Msg]) {
-    let width = crate::term::columns().saturating_sub(1).max(20);
+/// Replay the stored conversation through the same static chrome as live turns.
+/// Never execute tools (including filesystem-based diff generation) on replay.
+fn render_history(seed: &[crate::providers::Msg], tools: &[Box<dyn super::tools::Tool>]) {
     let p = crate::theme::err();
-    for row in history_rows(seed, width) {
-        match row.style {
-            RowStyle::User => eprintln!("{}{}{}", p.bold, row.text, p.reset),
-            RowStyle::Plain => eprintln!("{}", row.text),
-            RowStyle::Dim => eprintln!("{}{}{}", p.dim, row.text, p.reset),
+    for entry in history_entries(seed, tools) {
+        match entry {
+            HistoryEntry::User(text) => {
+                let width = crate::term::columns().saturating_sub(2).max(20);
+                let wrapped = crate::core::render_md::wrap_plain(&text, width, 2);
+                eprintln!("{}> {wrapped}{}", p.bold, p.reset);
+            }
+            HistoryEntry::Answer(text) => {
+                let shown = crate::core::render_md::render_once(&text, 2);
+                print!("{shown}");
+                let _ = std::io::stdout().flush();
+            }
+            HistoryEntry::Action { name, preview } => {
+                super::tools::print_action_line(super::tools::display_verb(&name), &preview, None);
+            }
+            HistoryEntry::Result { summary, is_error } => {
+                super::tools::print_result_block(&summary, is_error);
+            }
+            HistoryEntry::Summary(text) => {
+                super::tools::print_output_block(&format!("<summary> {text}"));
+            }
         }
     }
 }
 
-/// How a replayed row is painted; the text itself is style-free so the
-/// clipping can be tested without a terminal or a palette.
-enum RowStyle {
-    User,
-    Plain,
-    Dim,
+#[derive(Debug, PartialEq)]
+enum HistoryEntry {
+    User(String),
+    Answer(String),
+    Action { name: String, preview: String },
+    Result { summary: String, is_error: bool },
+    Summary(String),
 }
 
-struct Row {
-    style: RowStyle,
-    text: String,
-}
-
-/// The replay's rows, each clipped to `width` cells. History is a scan, not
-/// an answer: a row that wraps would bury the next one under a long tool
-/// payload, so every entry gets exactly one line and the payload is cut with
-/// an ellipsis instead. `width` is a parameter (and callers pass one column
-/// less than the terminal) because a row landing on the last cell can trip
-/// the terminal's autowrap and double-space the whole replay.
-fn history_rows(seed: &[crate::providers::Msg], width: usize) -> Vec<Row> {
-    use crate::core::render_md::{cell_width, truncate_cells};
+/// No message cap: a long tool sequence must not hide its initiating prompt.
+/// A removed extension still gets its generic argument preview; built-in
+/// previews remain available even when the current tool selection excludes them.
+fn history_entries(
+    seed: &[crate::providers::Msg],
+    tools: &[Box<dyn super::tools::Tool>],
+) -> Vec<HistoryEntry> {
     use crate::providers::Msg;
-    const CAP: usize = 40; // messages shown on resume; older history is noted
-    let mut rows = Vec::new();
-    if seed.is_empty() {
-        return rows;
-    }
-    let clip = |payload: &str, used: usize| truncate_cells(payload, width.saturating_sub(used));
-    let skip = seed.len().saturating_sub(CAP);
-    if skip > 0 {
-        rows.push(Row {
-            style: RowStyle::Dim,
-            text: format!("── {skip} earlier message(s) omitted ──"),
-        });
-    }
-    for m in &seed[skip..] {
-        match m {
-            Msg::User { text, .. } => {
-                for line in text.split('\n') {
-                    rows.push(Row {
-                        style: RowStyle::User,
-                        text: format!("> {}", clip(line, 2)),
-                    });
-                }
-            }
+    let builtins = super::tools::builtin_tools();
+    let mut entries = Vec::new();
+    for message in seed {
+        match message {
+            Msg::User { text, .. } => entries.push(HistoryEntry::User(text.clone())),
             Msg::Assistant {
                 text, tool_calls, ..
             } => {
-                for line in text.lines() {
-                    rows.push(Row {
-                        style: RowStyle::Plain,
-                        text: format!("  {}", clip(line, 2)),
+                if !text.is_empty() {
+                    entries.push(HistoryEntry::Answer(text.clone()));
+                }
+                for call in tool_calls {
+                    let preview = tools
+                        .iter()
+                        .chain(&builtins)
+                        .find(|tool| tool.name() == call.name)
+                        .map(|tool| tool.preview(&call.arguments))
+                        .unwrap_or_else(|| super::tools::args_preview(&call.name, &call.arguments));
+                    entries.push(HistoryEntry::Action {
+                        name: call.name.clone(),
+                        preview,
                     });
                 }
-                for c in tool_calls {
-                    let head = format!("  [tool: {}] ", c.name);
-                    let used = cell_width(&head);
-                    rows.push(Row {
-                        style: RowStyle::Dim,
-                        text: format!("{head}{}", clip(&c.arguments.to_string(), used)),
-                    });
-                }
             }
-            Msg::ToolResult {
-                name,
-                content,
-                error,
-                ..
-            } => {
-                let first = content.lines().next().unwrap_or("");
-                let flag = if error.is_some() { " ✗" } else { "" };
-                let head = format!("  [result{flag} · {name}] ");
-                let used = cell_width(&head);
-                rows.push(Row {
-                    style: RowStyle::Dim,
-                    text: format!("{head}{}", clip(first, used)),
-                });
-            }
-            Msg::Summary { text } => {
-                rows.push(Row {
-                    style: RowStyle::Dim,
-                    text: format!("  <summary> {}", clip(text, 12)),
-                });
-            }
+            Msg::ToolResult { content, error, .. } => entries.push(HistoryEntry::Result {
+                summary: super::summarize(content),
+                is_error: error.is_some(),
+            }),
+            Msg::Summary { text } => entries.push(HistoryEntry::Summary(text.clone())),
         }
     }
-    rows
+    entries
 }
 
 fn completions(buf: &str, skill_names: &[String], cwd: &str) -> Vec<String> {
@@ -809,11 +883,23 @@ fn path_files(word: &str, cwd: &str) -> Vec<String> {
 }
 
 /// Handle a /command. Returns true when the REPL should exit.
+fn command_context(session: &Session) -> serde_json::Value {
+    session.context_json()
+}
+
+/// The rows a `/command` reply prints: a string result verbatim, its line
+/// breaks and Unicode intact, any other value as its pretty JSON form.
+fn command_reply_text(reply: &serde_json::Value) -> String {
+    match reply.as_str() {
+        Some(text) => text.to_string(),
+        None => crate::jsonfmt::dumps_indent(reply, 2),
+    }
+}
+
 fn repl_command(
     session: &mut Session,
     settings: &mut crate::agent::settings::AgentSettings,
     text: &str,
-    skills: &mut Vec<crate::agent::skills::SkillDef>,
 ) -> bool {
     let (cmd, arg) = match text.split_once(' ') {
         Some((c, a)) => (c, a.trim()),
@@ -823,15 +909,16 @@ fn repl_command(
         "/help" => {
             // one command per line, scannable while the picker is open
             for line in [
-                "/model         switch model",
+                "/model         switch model and save the global default",
                 "/thinking      reasoning effort",
-                "/login         add a provider",
+                "/login         add a provider (or /login NAME to skip the list)",
                 "/logout        remove one",
-                "/resume        load a past session",
+                "/resume [ID]   load a past session (id/prefix, or pick)",
                 "/tree          jump between branches of this session",
                 "/export [PATH] write this conversation to markdown",
+                "/name [TEXT]   show, set or clear this session's title",
+                "/compact [TEXT] fold the context now, with optional focus",
                 "/clear         fresh session",
-                "/status        usage, context and plugins",
                 "/reload        reload skills/extensions",
                 "/exit          quit",
                 "paste an image with ctrl+v, or just type its path",
@@ -843,15 +930,17 @@ fn repl_command(
                     crate::theme::err().reset
                 );
             }
-            // skills are commands (/skill:<name>): they live on the same
-            // slash plane, so /help lists them where the commands are
+            // skills are plugin commands (/skill:<name>): they live on
+            // the same slash plane, so /help lists them where the commands
+            // are — from what the plugins advertise
+            let skills = session.extensions.skills();
             if !skills.is_empty() {
                 let p = crate::theme::err();
                 eprintln!(
                     "{}  skills — run one with /skill:<name> (tab completes):{}",
                     p.dim, p.reset
                 );
-                for s in skills.iter() {
+                for s in &skills {
                     let hidden = if s.model_invocation { "" } else { " · hidden" };
                     let desc = crate::core::text::truncate_chars(&s.description, 64);
                     eprintln!("{}  /skill:{}{hidden} — {desc}{}", p.dim, s.name, p.reset);
@@ -872,6 +961,7 @@ fn repl_command(
             };
             match session.switch_model(&choice.model) {
                 Ok(()) => {
+                    session.refresh_extension_context();
                     eprintln!(
                         "{}model → {}{}",
                         crate::theme::err().dim,
@@ -886,12 +976,12 @@ fn repl_command(
             }
             if let Some(thinking) = choice.thinking {
                 session.thinking = thinking.clone();
+                session.refresh_extension_context();
                 if let Err(e) = crate::core::config::try_set_default_thinking(thinking.as_deref()) {
                     eprintln!("Warning: could not save thinking: {e}");
                 }
             }
-            // the picked model becomes the startup default (the old wizard
-            // behavior): the REPL always starts on the stored default
+            // Save the global default; directory memory belongs to extensions.
             if let Err(e) = crate::core::config::try_set_default_model(&choice.model) {
                 eprintln!("Warning: could not save the default: {e}");
             }
@@ -901,6 +991,7 @@ fn repl_command(
                 crate::commands::models::thinking_picker(session.thinking.as_deref())
             {
                 session.thinking = level.clone();
+                session.refresh_extension_context();
                 if let Err(e) = crate::core::config::try_set_default_thinking(level.as_deref()) {
                     eprintln!("Warning: could not save thinking: {e}");
                 }
@@ -921,12 +1012,39 @@ fn repl_command(
                 );
                 return false;
             }
-            match crate::commands::login::wizard() {
-                Ok(()) => eprintln!(
-                    "{}run /model to pick its models{}",
-                    crate::theme::err().dim,
-                    crate::theme::err().reset
-                ),
+            match crate::commands::login::wizard((!arg.is_empty()).then_some(arg)) {
+                Ok(()) => {
+                    // the wizard writes the picked model as the stored
+                    // default: adopt it into the live session when none is
+                    // resolved yet, so a first-run /login flows straight
+                    // into talking. A session that already runs a model
+                    // keeps it — adding a provider must not switch the
+                    // running conversation.
+                    let mut adopted = false;
+                    if session.model.is_none() {
+                        let cfg = crate::core::config::load();
+                        if let Some(q) = cfg.default_model.clone()
+                            && let Ok(m) = crate::providers::resolve_model_by_id(&q)
+                        {
+                            session.model = Some(m);
+                            session.rebuild_tools();
+                            adopted = true;
+                            eprintln!(
+                                "{}model → {}{}",
+                                crate::theme::err().dim,
+                                model_label(session),
+                                crate::theme::err().reset
+                            );
+                        }
+                    }
+                    if !adopted {
+                        eprintln!(
+                            "{}run /model to pick its models{}",
+                            crate::theme::err().dim,
+                            crate::theme::err().reset
+                        );
+                    }
+                }
                 Err(e) => eprintln!("Error: {e}"),
             }
         }
@@ -942,11 +1060,14 @@ fn repl_command(
             if let Err(e) = crate::commands::login::logout_picker() {
                 eprintln!("Error: {e}");
             }
-            // the default may have been cleared with it: re-resolve lazily on
-            // the next task, but warn now if the session model is orphaned
+            // Drop the resolved model and its credentials with the provider.
+            // Otherwise a subsequent /login keeps this stale model id/key
+            // instead of adopting the wizard's newly selected default.
             if let Some(qualified) = session.model.as_ref().map(|m| m.qualified_id())
                 && crate::providers::resolve_model_by_id(&qualified).is_err()
             {
+                session.model = None;
+                session.rebuild_tools();
                 eprintln!(
                     "{}current model {qualified} no longer resolves — run /model{}",
                     crate::theme::err().dim,
@@ -958,103 +1079,15 @@ fn repl_command(
             session.clear();
             eprint!("{}", crate::theme::cursor().clear_screen);
             let _ = std::io::stderr().flush();
-            *skills = crate::agent::skills::discover(
-                &crate::core::config::user_dir(),
-                &session.cwd,
-                &settings.disabled_skills,
-            );
-            print_banner(session, skills);
+            print_banner(session);
         }
-        "/status" => {
-            let p = crate::theme::err();
-            // the last round's input covers the entire conversation (each
-            // round resends it all) and its output the final answer: the
-            // real usage is exact, not a chars/4 estimate
-            let n = session.seed.len();
-            let used = crate::agent::compact::estimate_tokens(
-                &session.seed,
-                session.last_usage.map(|u| (n, u)),
-            );
-            eprintln!(
-                "  {d}model   {r}{b}{}{r}",
-                model_label(session),
-                d = p.dim,
-                r = p.reset,
-                b = p.bold
-            );
-            eprintln!(
-                "  {d}session {r}{}",
-                session
-                    .conversation_id
-                    .as_deref()
-                    .unwrap_or("new (not logged yet)"),
-                d = p.dim,
-                r = p.reset
-            );
-            if let Some(e) = &session.persist_error {
-                let red = crate::theme::err();
-                eprintln!(
-                    "  {d}persist {r}{}NOT SAVED — {e}{}",
-                    red.bold,
-                    red.reset,
-                    d = p.dim,
-                    r = p.reset
-                );
-            }
-            eprintln!(
-                "  {d}context {r}{} · {} messages",
-                humanize_tokens(used),
-                session.seed.len(),
-                d = p.dim,
-                r = p.reset
-            );
-            eprintln!(
-                "  {d}tokens  {r}cumulative input {} · output {}{} · tools {} · thinking {}",
-                humanize_tokens(session.usage.input),
-                humanize_tokens(session.usage.output),
-                cache_note(session.usage, session.last_usage),
-                session.tools.len(),
-                session.thinking.as_deref().unwrap_or("(model default)"),
-                d = p.dim,
-                r = p.reset
-            );
-            let rows = session.extensions.rows();
-            if !rows.is_empty() {
-                let total: usize = rows.iter().map(|r| r.2).sum();
-                let commands: usize = rows.iter().map(|r| r.3).sum();
-                eprintln!(
-                    "  {d}plugins {r}{} extension(s) · {} tool(s){} · /reload re-reads them",
-                    rows.len(),
-                    total,
-                    if commands > 0 {
-                        format!(" · {} command(s)", commands)
-                    } else {
-                        String::new()
-                    },
-                    d = p.dim,
-                    r = p.reset
-                );
-                for (name, _target, tools, cmds, reason) in &rows {
-                    if !reason.is_empty() {
-                        eprintln!("  {d}  {name}: {reason}{r}", d = p.dim, r = p.reset);
-                    } else {
-                        eprintln!(
-                            "  {d}  {name}: {} tool(s){}{r}",
-                            tools,
-                            if *cmds > 0 {
-                                format!(", {} command(s)", cmds)
-                            } else {
-                                String::new()
-                            },
-                            d = p.dim,
-                            r = p.reset
-                        );
-                    }
-                }
+        "/compact" => {
+            if let Err(e) = session.compact_manual((!arg.is_empty()).then_some(arg)) {
+                eprintln!("Error: {e}");
             }
         }
         "/resume" => {
-            if let Err(e) = resume_pick(session) {
+            if let Err(e) = resume(session, arg) {
                 eprintln!("Error: {e}");
             }
         }
@@ -1082,65 +1115,113 @@ fn repl_command(
                 crate::theme::err().reset
             ),
         },
-        "/reload" => {
-            *skills = crate::agent::skills::discover(
-                &crate::core::config::user_dir(),
-                &session.cwd,
-                &settings.disabled_skills,
-            );
-            *settings = crate::agent::settings::load();
-            session.extensions = crate::agent::ext::Extensions::connect(&session.cwd);
-            session.rebuild_tools();
-            eprintln!(
-                "{}reloaded skills, plugin tools and settings{}",
+        "/name" => match session.conversation_id.clone() {
+            // the hand-set title the lists show instead of the preview
+            // quote; `/name` with no argument shows (or clears with `off`)
+            Some(cid) => {
+                if arg.is_empty() {
+                    let current = crate::agent::names::thread_name(Some(&cid))
+                        .unwrap_or_else(|| "(none)".to_string());
+                    eprintln!(
+                        "{}{current} — /name TEXT sets it, /name off clears it{}",
+                        crate::theme::err().dim,
+                        crate::theme::err().reset
+                    );
+                } else {
+                    let clear = arg == "off";
+                    match crate::agent::names::set_thread_name(
+                        &cid,
+                        if clear { None } else { Some(arg) },
+                    ) {
+                        Ok(()) => eprintln!(
+                            "{}{}{}",
+                            crate::theme::err().dim,
+                            if clear {
+                                "name cleared".to_string()
+                            } else {
+                                format!("named \"{arg}\"")
+                            },
+                            crate::theme::err().reset
+                        ),
+                        Err(e) => eprintln!("Error: {e}"),
+                    }
+                }
+            }
+            None => eprintln!(
+                "{}no session yet — the first task creates one{}",
                 crate::theme::err().dim,
                 crate::theme::err().reset
-            );
+            ),
+        },
+        "/reload" => {
+            // incremental: residents whose files did not change keep running
+            // (state, live progress and children survive), only new, changed
+            // and removed plugins are spawned and dropped
+            match session.extensions.reload(&session.cwd) {
+                Ok(()) => {
+                    *settings = crate::agent::settings::load();
+                    session.rebuild_tools();
+                    session.refresh_extension_context();
+                    eprintln!(
+                        "{}reloaded plugin tools and settings{}",
+                        crate::theme::err().dim,
+                        crate::theme::err().reset
+                    );
+                }
+                Err(e) => eprintln!("plugin reload failed: {e}"),
+            }
         }
         "/exit" => return true,
         other => {
             let name = other.strip_prefix('/').unwrap_or(other);
-            // an extension-registered command runs out-of-process and its
-            // reply prints
+            // an extension-registered command runs out-of-process; its
+            // reply either prints (`result`) or submits as one agent task
+            // (`task` — the /skill:<name> shape: a command whose answer is
+            // work for the model, not text for the terminal)
             if other.starts_with('/')
                 && let Some(ext) = session.extensions.command_owner(name)
             {
-                match ext.run_command(name, arg) {
-                    Ok(text) => {
-                        for line in text.lines() {
-                            eprintln!(
-                                "  {}{line}{}",
-                                crate::theme::err().dim,
-                                crate::theme::err().reset
-                            );
+                let context = command_context(session);
+                match ext.run_command(name, arg, Some(&context)) {
+                    Ok(reply) => {
+                        if let Some(task) = reply.get("task").and_then(serde_json::Value::as_str)
+                            && !task.trim().is_empty()
+                        {
+                            let base = session.system.clone();
+                            if let Some(system) = reply
+                                .get("system")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                session.system = Some(match &base {
+                                    Some(b) => format!("{b}\n\n{system}"),
+                                    None => system.to_string(),
+                                });
+                                session.context_marker = None;
+                            }
+                            run_task_logged(session, task, &mut Vec::new(), false);
+                            if session.system != base {
+                                session.system = base;
+                                session.context_marker = None;
+                                session.refresh_extension_context();
+                            }
+                        } else {
+                            for line in command_reply_text(&reply).lines() {
+                                eprintln!(
+                                    "  {}{line}{}",
+                                    crate::theme::err().dim,
+                                    crate::theme::err().reset
+                                );
+                            }
                         }
                     }
                     Err(e) => eprintln!("Error: {e}"),
                 }
                 return false;
             }
-            // otherwise a commands-dir prompt template: the file's body
-            // (plus any trailing words) becomes one agent task
-            if let Some(cmd) = crate::core::commands_md::find(name) {
-                let input = arg.trim();
-                let (prompt, system) = crate::core::commands_md::expand(&cmd, input);
-                // frontmatter `system` rides this task only, appended to the
-                // session prompt (the `--append-system-prompt` semantic) so
-                // the agent keeps its tool guidance; restored afterwards
-                let base = session.system.clone();
-                if let Some(s) = &system {
-                    session.system = Some(match &base {
-                        Some(b) => format!("{b}\n\n{s}"),
-                        None => s.clone(),
-                    });
-                }
-                run_task_logged(session, &prompt, &mut Vec::new());
-                session.system = base;
-                return false;
-            }
-            // not a builtin and not a commands-dir command: plain task text
-            // (covers path-looking words like "/home/me/shot.jpg 看看?").
-            run_task_logged(session, text, &mut Vec::new());
+            // not a builtin and not an extension command: plain task text
+            // (covers path-looking words like "/home/me/shot.jpg see?").
+            run_task_logged(session, text, &mut Vec::new(), false);
             return false;
         }
     }
@@ -1150,25 +1231,80 @@ fn repl_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::threads::tree_depths;
+    use crate::term::render::turn_label;
 
     #[test]
-    fn name_row_lists_the_plugin_surface_and_caps_it() {
-        // neither surface mounted: no row at all
-        assert_eq!(name_row("skills ", " ", &[]), "");
-        // the labels stay 7 cells wide, so the banner is one column
+    fn command_replies_print_strings_as_text_and_other_values_as_json() {
+        let text = command_reply_text(&serde_json::json!("model   m · 12 tokens\nsession 01"));
+        assert_eq!(text, "model   m · 12 tokens\nsession 01");
+        assert!(
+            !text.contains("\\n"),
+            "string replies must not print JSON escapes"
+        );
+        let json = command_reply_text(&serde_json::json!({"a": 1}));
+        assert_eq!(json, "{\n  \"a\": 1\n}");
+    }
+
+    #[test]
+    fn banner_rows_collapse_to_counts_and_full_rows_list_everything() {
+        // the compact surface: small installs keep names, large ones read
+        // as a count with failures named, never a number hiding a break
         assert_eq!(
-            name_row("skills ", " ", &["demo".into(), "probe".into()]),
-            "skills  demo, probe\n"
+            compact_surface(&["demo".into(), "probe".into()]),
+            "demo, probe"
+        );
+        let many: Vec<String> = (0..7).map(|i| format!("s{i}")).collect();
+        assert_eq!(compact_surface(&many), "7");
+        let mut broken = many.clone();
+        broken.push("indexer (failed)".into());
+        assert_eq!(compact_surface(&broken), "8 · indexer (failed)");
+        // the ctrl+o page's row: every name, no cap
+        assert_eq!(full_row("skills:", " ", &[]), "");
+        assert_eq!(
+            full_row("plugins:", "    ", &[("tool (failed)").into()]),
+            "plugins:    tool (failed)\n"
         );
         assert_eq!(
-            name_row("plugins", "    ", &[("tool (failed)").into()]),
-            "plugins    tool (failed)\n"
+            full_row("skills:", " ", &many),
+            "skills: s0, s1, s2, s3, s4, s5, s6\n"
         );
-        // more than the cap: the extra count, never a second line
-        let many: Vec<String> = (0..NAME_CAP + 3).map(|i| format!("s{i}")).collect();
+    }
+
+    #[test]
+    fn help_rows_align_values_and_keep_row_boundaries() {
         assert_eq!(
-            name_row("skills ", " ", &many),
-            "skills  s0, s1, s2, s3, s4, s5 +3 more\n"
+            wrap_help_rows(
+                "commands   /help lists all\nwork:    ~/projects/yak\nplugins:    demo\nskills:    review\nmodel      provider/model\n",
+                100
+            ),
+            "commands   /help lists all\nwork:      ~/projects/yak\nplugins:   demo\nskills:    review\nmodel      provider/model\n"
+        );
+    }
+
+    #[test]
+    fn help_rows_wrap_wide_text_with_hanging_indent_without_losing_names() {
+        let value = "academic-paper, nature-reader, 中文技能, final-skill";
+        let wrapped = wrap_help_rows(&format!("skills:    {value}\n"), 32);
+        let lines: Vec<_> = wrapped.lines().collect();
+        assert!(lines.len() > 1);
+        assert!(
+            lines
+                .iter()
+                .all(|line| crate::core::render_md::cell_width(line) <= 32)
+        );
+        assert!(
+            lines[1..]
+                .iter()
+                .all(|line| line.starts_with("           "))
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| &line[11..])
+                .collect::<String>()
+                .replace(' ', ""),
+            value.replace(' ', "")
         );
     }
 
@@ -1192,70 +1328,136 @@ mod tests {
     }
 
     #[test]
-    fn slash_skill_prompt_carries_the_skill_dir() {
-        let path = std::path::Path::new("/pkg/shuorenhua/SKILL.md");
-        let prompt = skill_prompt("shuorenhua", path, "body\n");
-        assert!(prompt.starts_with("<skill name=\"shuorenhua\" dir=\"/pkg/shuorenhua\">"));
-        assert!(prompt.contains("\nbody\n</skill>"));
-        assert!(prompt.ends_with("live in that dir."));
-        // a path with no parent still renders (never panic on the dir)
-        assert!(
-            skill_prompt("x", std::path::Path::new("SKILL.md"), "b").contains("dir=\"SKILL.md\"")
+    fn history_replay_preserves_the_complete_ordered_conversation() {
+        use crate::providers::{Msg, ToolCall};
+        let answer = format!("**发布完成**\n\n{}", "长回答".repeat(100));
+        let mut seed = vec![Msg::user("发布")];
+        for i in 0..50 {
+            seed.push(Msg::Assistant {
+                text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: i.to_string(),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({"command": "echo hello"}),
+                }],
+                reasoning: None,
+                reasoning_meta: None,
+                effort: None,
+            });
+            seed.push(Msg::ToolResult {
+                call_id: i.to_string(),
+                name: "bash".into(),
+                content: "hello".into(),
+                error: None,
+                attachments: vec![],
+            });
+        }
+        seed.push(Msg::assistant(&answer));
+        let entries = history_entries(&seed, &[]);
+        assert_eq!(entries.len(), 102);
+        assert_eq!(entries[0], HistoryEntry::User("发布".into()));
+        for pair in entries[1..101].as_chunks::<2>().0 {
+            assert_eq!(
+                pair[0],
+                HistoryEntry::Action {
+                    name: "bash".into(),
+                    preview: "echo hello".into()
+                }
+            );
+            assert_eq!(
+                pair[1],
+                HistoryEntry::Result {
+                    summary: "hello".into(),
+                    is_error: false
+                }
+            );
+        }
+        assert_eq!(entries[101], HistoryEntry::Answer(answer));
+        assert!(history_entries(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn history_replay_uses_live_previews_and_result_limits() {
+        use crate::providers::{Msg, ToolCall, ToolError};
+        let tools = super::super::tools::builtin_tools();
+        let args = serde_json::json!({"path": "absent.txt", "offset": 8, "limit": 3});
+        let output = (0..15)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let seed = vec![
+            Msg::Assistant {
+                text: "Checking".into(),
+                tool_calls: vec![ToolCall {
+                    id: "c".into(),
+                    name: "read".into(),
+                    arguments: args.clone(),
+                }],
+                reasoning: None,
+                reasoning_meta: None,
+                effort: None,
+            },
+            Msg::ToolResult {
+                call_id: "c".into(),
+                name: "read".into(),
+                content: output.clone(),
+                error: Some(ToolError::Denied),
+                attachments: vec![],
+            },
+        ];
+        let entries = history_entries(&seed, &tools);
+        assert_eq!(entries[0], HistoryEntry::Answer("Checking".into()));
+        assert_eq!(
+            entries[1],
+            HistoryEntry::Action {
+                name: "read".into(),
+                preview: tools
+                    .iter()
+                    .find(|t| t.name() == "read")
+                    .unwrap()
+                    .preview(&args)
+            }
+        );
+        assert_eq!(
+            entries[2],
+            HistoryEntry::Result {
+                summary: super::super::summarize(&output),
+                is_error: true
+            }
         );
     }
 
     #[test]
-    fn history_replay_clips_every_row_to_the_terminal_width() {
+    fn history_replay_retains_removed_extension_calls_and_summaries() {
         use crate::providers::{Msg, ToolCall};
-        let long = "x".repeat(400);
-        let seed = vec![
-            Msg::user("a user line that is quite long indeed\nsecond line"),
-            Msg::Assistant {
-                text: long.clone(),
-                tool_calls: vec![ToolCall {
-                    id: "c1".into(),
-                    name: "bash".into(),
-                    arguments: serde_json::json!({ "command": long.clone() }),
-                }],
-                reasoning: None,
-                reasoning_meta: None,
-            },
-            Msg::ToolResult {
-                call_id: "c1".into(),
-                name: "bash".into(),
-                content: format!("{long}\nmore"),
-                error: Some(crate::providers::ToolError::Failed),
-                attachments: Vec::new(),
-            },
-            Msg::Summary { text: long.clone() },
-        ];
-        let width = 40;
-        let rows = history_rows(&seed, width);
-        // every row fits, wide glyphs charged their real cells
-        for r in &rows {
-            assert!(
-                crate::core::render_md::cell_width(&r.text) <= width,
-                "row overflows {width} cells: {}",
-                r.text
-            );
-        }
-        assert_eq!(rows.len(), 6); // two user lines, assistant text, tool, result, summary
-        assert!(rows[0].text.starts_with("> a user line"));
-        assert!(rows[3].text.contains("[tool: bash]"));
-        assert!(rows[4].text.contains("[result ✗ · bash]"));
-        assert!(rows[5].text.starts_with("  <summary>"));
-        // a short history is replayed whole, with no omission note
-        assert!(history_rows(&[Msg::user("hi")], width)[0].text == "> hi");
-        assert!(history_rows(&[], width).is_empty());
-    }
-
-    #[test]
-    fn history_replay_notes_the_dropped_prefix() {
-        use crate::providers::Msg;
-        let seed: Vec<Msg> = (0..45).map(|i| Msg::user(format!("m{i}"))).collect();
-        let rows = history_rows(&seed, 80);
-        assert!(rows[0].text.contains("5 earlier message(s) omitted"));
-        assert_eq!(rows.len(), 41);
+        let args = serde_json::json!({"query": "hello"});
+        let entries = history_entries(
+            &[
+                Msg::Summary {
+                    text: "earlier context".into(),
+                },
+                Msg::Assistant {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "c".into(),
+                        name: "removed".into(),
+                        arguments: args.clone(),
+                    }],
+                    reasoning: None,
+                    reasoning_meta: None,
+                    effort: None,
+                },
+            ],
+            &[],
+        );
+        assert_eq!(entries[0], HistoryEntry::Summary("earlier context".into()));
+        assert_eq!(
+            entries[1],
+            HistoryEntry::Action {
+                name: "removed".into(),
+                preview: super::super::tools::args_preview("removed", &args)
+            }
+        );
     }
 
     #[test]
@@ -1302,16 +1504,37 @@ mod tests {
         let shot = dir.join("shot.png");
         std::fs::write(&shot, [0x89, b'P', b'N', b'G', 0, 0]).unwrap();
         // ctrl+v drops the path in, then the user keeps typing with no space
-        let text = format!("{}这个框要一样大", shot.display());
+        let text = format!("{}make-it-this-big", shot.display());
         let mut queue = Vec::new();
-        attach_local_files(&text, &mut queue, false);
+        assert_eq!(attach_local_files(&text, &mut queue, false), 1);
         assert_eq!(queue.len(), 1, "the glued path attaches");
         assert_eq!(queue[0].filename.as_deref(), Some("shot.png"));
+        // a second mention of the same file is not a second attachment
+        let twice = format!("{} and {}", shot.display(), shot.display());
+        assert_eq!(attach_local_files(&twice, &mut queue, false), 0);
+        assert_eq!(queue.len(), 1);
         // a plain word names no file and attaches nothing
         let mut none = Vec::new();
-        attach_local_files("no file here 这个框", &mut none, false);
+        assert_eq!(
+            attach_local_files("no file here make-it-this-big", &mut none, false),
+            0
+        );
         assert!(none.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_line_that_opens_with_a_path_is_task_text_not_a_command() {
+        assert!(path_like("/home/me/shot.png look"));
+        assert!(path_like("/tmp/x"));
+        // a path glued to the words typed right after it (ctrl+v then no space)
+        assert!(path_like("/tmp/paste-01.jpg怎么"));
+        assert!(path_like("/etc/hosts"));
+        // command words, including ones with arguments, stay commands
+        assert!(!path_like("/help"));
+        assert!(!path_like("/model zai/glm-5.3"));
+        assert!(!path_like("/skill:foo"));
+        assert!(!path_like("plain task text"));
     }
 
     #[test]
@@ -1321,14 +1544,13 @@ mod tests {
             .map(|c| c.strip_prefix('/').unwrap())
             .collect();
         for gone in [
-            "memory", "init", "settings", "tools", "ask", "quit", "mcp", "trust", "skills",
-            "compact",
+            "memory", "init", "settings", "tools", "ask", "quit", "mcp", "skills",
         ] {
             assert!(!names.contains(&gone), "{gone} should be gone");
         }
         for kept in [
-            "model", "thinking", "login", "logout", "resume", "clear", "status", "reload", "tree",
-            "export", "help", "exit",
+            "model", "thinking", "login", "logout", "resume", "clear", "reload", "tree", "export",
+            "compact", "name", "help", "exit",
         ] {
             assert!(names.contains(&kept), "{kept} should be listed");
         }
@@ -1338,11 +1560,7 @@ mod tests {
     fn slash_highlight_matches_registered_commands_only() {
         // the editor's echo bolds only what actually dispatches as a
         // command; a `/`-prefixed path is ordinary task text
-        let names = [
-            "clear".to_string(),
-            "status".to_string(),
-            "export".to_string(),
-        ];
+        let names = ["clear".to_string(), "export".to_string()];
         assert!(slash_command_line("/clear", &names));
         assert!(slash_command_line("/c", &names));
         assert!(slash_command_line("/export /tmp/a.md", &names));
@@ -1367,6 +1585,7 @@ mod tests {
         let stored = |prompt: &str, response: &str, messages: Vec<Msg>| StoredTurn {
             v: 0,
             id: "t".into(),
+            parent: None,
             ts: "2026-09-24T11:14:07".into(),
             mode: "agent".into(),
             model: "m".into(),
@@ -1388,20 +1607,118 @@ mod tests {
                 text: String::new(),
                 tool_calls: vec![
                     call("read", serde_json::json!({"path": "R/cli.R"})),
-                    call("grep", serde_json::json!({"pattern": "theme"})),
+                    call("webfetch", serde_json::json!({"url": "https://x.dev"})),
                 ],
                 reasoning: None,
                 reasoning_meta: None,
+                effort: None,
             }],
         );
-        assert_eq!(turn_label(&tool_round), "read R/cli.R · grep \"theme\"");
+        assert_eq!(turn_label(&tool_round), "read R/cli.R · webfetch");
         // a user round shows the text, a plain answer its first line
         assert_eq!(
-            turn_label(&stored("读一下 cli.R", "", Vec::new())),
-            "读一下 cli.R"
+            turn_label(&stored("read cli.R", "", Vec::new())),
+            "read cli.R"
         );
         assert_eq!(turn_label(&stored("", "all done", Vec::new())), "all done");
         // nothing to say stays the placeholder, not an empty quote
         assert_eq!(turn_label(&stored("", "", Vec::new())), "--");
+    }
+
+    /// The tree view indents a branch one level under its parent and
+    /// marks only the active branch: the abandoned sibling sits unmarked
+    /// at the same depth as the work that replaced it.
+    #[test]
+    fn tree_rows_indent_and_mark_the_active_branch() {
+        use crate::core::threads::StoredTurn;
+        use crate::providers::Msg;
+        let turn = |id: &str, parent: Option<String>| StoredTurn {
+            v: 0,
+            id: id.into(),
+            parent,
+            ts: "2026-09-24T11:14:07".into(),
+            mode: "agent".into(),
+            model: "m".into(),
+            cwd: None,
+            system: None,
+            prompt: id.into(),
+            response: String::new(),
+            reasoning: None,
+            usage: None,
+            duration_ms: None,
+            options: Vec::new(),
+            messages: vec![Msg::User {
+                text: id.into(),
+                attachments: Vec::new(),
+            }],
+        };
+        // root, continuation, abandoned tip; then a branch off the root
+        let turns = vec![
+            turn("a", None),
+            turn("b", None),
+            turn("c", None),
+            turn("d", Some("a".into())),
+        ];
+        assert_eq!(tree_depths(&turns), vec![0, 0, 0, 1]);
+        // the active chain ends at the branch
+        let chain = crate::core::threads::chain_indices(&turns, 3).unwrap();
+        assert_eq!(chain, vec![0, 3]);
+        let rows = tree_rows(&turns, &chain);
+        assert_eq!(rows.len(), 4, "every turn of the file gets a row");
+        assert!(
+            rows[0].starts_with("* "),
+            "the root is on the chain: {}",
+            rows[0]
+        );
+        assert!(rows[1].starts_with("  "), "the sibling is off the chain");
+        assert!(
+            rows[3].starts_with("*   "),
+            "the branch is marked and indented"
+        );
+        // a bad edge renders at the top level rather than failing the view
+        let depths = tree_depths(&[turn("a", None), turn("e", Some("ghost".into()))]);
+        assert_eq!(depths[1], 0, "a dangling edge sits at the top");
+    }
+
+    #[test]
+    fn tree_jump_event_names_what_is_dropped() {
+        use crate::providers::Msg;
+        let turn = |id: &str| StoredTurn {
+            v: 0,
+            id: id.into(),
+            parent: None,
+            ts: "2026-09-24T11:14:07".into(),
+            mode: "agent".into(),
+            model: "m".into(),
+            cwd: None,
+            system: None,
+            prompt: "p".into(),
+            response: String::new(),
+            reasoning: None,
+            usage: None,
+            duration_ms: None,
+            options: Vec::new(),
+            messages: vec![Msg::User {
+                text: "p".into(),
+                attachments: Vec::new(),
+            }],
+        };
+        let turns = vec![turn("a"), turn("b"), turn("c"), turn("d")];
+        let chain: Vec<usize> = (0..4).collect();
+        let p = tree_event_params("thread-1", &turns, &chain, &chain[..2]);
+        assert_eq!(p["thread"], "thread-1");
+        assert_eq!(p["kept_turns"], 2);
+        assert_eq!(p["dropped_turns"], 2);
+        assert_eq!(p["dropped_ids"], serde_json::json!(["c", "d"]));
+        // jumping to the last turn leaves nothing inactive, but the event
+        // still fires: the extension learns the jump happened and that no
+        // work is undone
+        let none = tree_event_params("thread-1", &turns, &chain, &chain);
+        assert_eq!(none["dropped_ids"], serde_json::json!([]));
+        // landing on a sibling branch keeps only the shared prefix; the
+        // old tip counts as dropped even though it stays in the file
+        let sibling = vec![0, 1, 3];
+        let crossed = tree_event_params("thread-1", &turns, &chain, &sibling);
+        assert_eq!(crossed["dropped_ids"], serde_json::json!(["c"]));
     }
 }

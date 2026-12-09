@@ -1,4 +1,4 @@
-//! `llm export [PATH]` — write a conversation as one markdown file: the
+//! `yak export [PATH]` — write a conversation as one markdown file: the
 //! newest thread of the working directory, else the newest anywhere, i.e.
 //! whatever `-c` would have continued. The rendering and writing live in
 //! `core::export`; the REPL's `/export` shares that path with the live
@@ -6,17 +6,26 @@
 
 use crate::core::args::{OptSpec, render_help};
 use crate::flag_spec;
+use crate::value_spec;
 
-const SPECS: &[OptSpec] = &[flag_spec!("help", Some('h'), "Show this message and exit")];
+const SPECS: &[OptSpec] = &[
+    flag_spec!("help", Some('h'), "Show this message and exit"),
+    value_spec!("thread", None, "Thread id to export", "ID"),
+    flag_spec!(
+        "html",
+        None,
+        "Write one self-contained HTML file instead of markdown"
+    ),
+];
 
 fn help() -> String {
     render_help(
-        "llm export",
-        "Export a conversation as a markdown file",
+        "yak export",
+        "Export a conversation as markdown or self-contained HTML",
         SPECS,
         &[(
             "PATH",
-            "File to write (default: llm-<session>.md in the working directory)",
+            "File to write (default: yak-<session>.md in the working directory)",
         )],
     )
 }
@@ -32,7 +41,21 @@ pub fn run(argv: &[String]) -> i32 {
             return 1;
         }
     };
-    match crate::core::export::export_latest(&cwd, args.positionals.first().map(String::as_str)) {
+    let path = args.positionals.first().map(String::as_str);
+    let html = args.flag(&["html"]);
+    let cid = match args.opt(&["thread"]) {
+        Some(cid) => Ok(cid.to_string()),
+        None => crate::core::export::latest_thread_id(&cwd),
+    };
+    let result = cid.and_then(|cid| {
+        let export = if html {
+            crate::core::export::export_html_thread
+        } else {
+            crate::core::export::export_thread
+        };
+        export(&cid, &cwd, path).map(|path| (cid, path))
+    });
+    match result {
         Ok((cid, path)) => {
             println!("exported {cid} to {}", path.display());
             0

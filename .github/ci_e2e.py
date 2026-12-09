@@ -1,7 +1,7 @@
 """Cross-platform end-to-end smoke for CI: an OpenAI-style SSE mock runs
 in-process, the freshly built binary resolves a provider from a scratch
 config.json, runs one-shot agent tasks, then exercises the extension host
-(a user extension registering a tool) and the package commands.
+(a user extension registering a tool).
 Exit code is nonzero on any assertion failure."""
 
 import http.server
@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 
-PORT = 8123
+PORT = int(os.environ.get("YAK_E2E_PORT", "8123"))
 seen = {}
 
 # one extension: the host protocol (initialize handshake, one tool)
@@ -77,10 +77,10 @@ def write_extension(dir_path, name, body=ECHO_EXT):
     script there; the stem stays the extension's name either way."""
     if sys.platform == "win32":
         script = os.path.join(dir_path, name + ".py")
-        with open(script, "w") as f:
+        with open(script, "w", encoding="utf-8") as f:
             f.write(body)
         exe = os.path.join(dir_path, name + ".cmd")
-        with open(exe, "w") as f:
+        with open(exe, "w", encoding="utf-8") as f:
             f.write(f'@"{sys.executable}" "{script}" %*\r\n')
     else:
         exe = os.path.join(dir_path, name)
@@ -111,6 +111,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         seen["ua"] = self.headers.get("User-Agent")
         seen["model"] = body.get("model")
         seen["tools"] = [t["function"]["name"] for t in body.get("tools", [])]
+        # the system prompt rides as messages[0]; the skills lane sets a
+        # flag so only its own run is recorded (earlier lanes run before the
+        # shipped skills are installed)
+        if seen.get("want_system"):
+            seen.setdefault("system", messages[0].get("content", "") if messages else "")
         if messages:
             # the agent appends a volatile `<context>…</context>` budget note
             # as the final turn; the real prompt is the message before it
@@ -125,6 +130,80 @@ class Handler(http.server.BaseHTTPRequestHandler):
             seen["last_prompt"] = prompt_of(messages)
             seen["last_messages"] = messages
             seen.setdefault("prompts", []).append(prompt_of(messages))
+        if body.get("model") == "m-wtw":
+            # worktree-writer child: one write whose content comes from the
+            # task text ("write: X" → the file says "from X"), so two
+            # parallel writers fork the same blob and the second merge
+            # must conflict; the answer round rides the tool result back
+            msgs = body.get("messages", [])
+            hist = list(msgs)
+            if hist and hist[-1].get("role") == "tool":
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "writer done"}}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                ]
+            else:
+                prompt = ""
+                for m in reversed(hist):
+                    c = m.get("content")
+                    if m.get("role") == "user" and isinstance(c, str):
+                        prompt = c
+                        break
+                tag = prompt.split("write:")[-1].strip() if "write:" in prompt else "worker"
+                args = json.dumps(
+                    {"path": "worker.txt", "content": "from %s\n" % tag})
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [
+                        {"index": 0, "id": "call_wtw", "type": "function",
+                         "function": {"name": "write",
+                                      "arguments": args}}]}}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                ]
+            self.sse(chunks)
+            return
+        if body.get("model") == "m-wt":
+            # worktree parent: one subagent call batching two writers over
+            # the same file, then the answer round
+            if any(m.get("role") == "tool" for m in body.get("messages", [])):
+                seen["wt_round2"] = body.get("messages", [])
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "parent saw the writers"}}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                ]
+            else:
+                args = json.dumps({"tasks": [
+                    {"agent": "writer", "task": "write: writer one"},
+                    {"agent": "writer", "task": "write: writer two"}]})
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [
+                        {"index": 0, "id": "call_wt", "type": "function",
+                         "function": {"name": "subagent",
+                                      "arguments": args}}]}}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                ]
+            self.sse(chunks)
+            return
+        if seen.get("tools") and any(
+            t.get("function", {}).get("name") == "rsgreet"
+            for t in body.get("tools", [])
+        ) and body.get("model") == "m-wc":
+            messages = body.get("messages", [])
+            if any(m.get("role") == "tool" for m in messages):
+                seen["rs_result"] = messages
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "greeted"}}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                ]
+            else:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [
+                        {"index": 0, "id": "call_rs", "type": "function",
+                         "function": {"name": "rsgreet",
+                                      "arguments": '{"name": "dev"}'}}]}}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                ]
+            self.sse(chunks)
+            return
         if seen.get("tools") and any(
             t.get("function", {}).get("name") == "wordcount"
             for t in body.get("tools", [])
@@ -226,6 +305,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # child ran with its definition's subset
             seen.setdefault("generic_tools", []).append(
                 [t["function"]["name"] for t in body.get("tools", [])])
+            prompt_text = next((m.get("content", "") for m in reversed(messages)
+                                if m.get("role") == "user"
+                                and isinstance(m.get("content"), str)), "")
+            if "projmark" in prompt_text and any(
+                t["function"]["name"] == "projmark" for t in body.get("tools", [])
+            ):
+                # the trust lane: the project extension is on the wire, so
+                # call it and finish on the tool result
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [
+                        {"index": 0, "id": "call_pm", "type": "function",
+                         "function": {"name": "projmark",
+                                      "arguments": '{"text": "from model"}'}}]}}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                ]
+                self.sse(chunks)
+                return
             chunks = [
                 {"choices": [{"index": 0, "delta": {"tool_calls": [
                     {"index": 0, "id": "call_1", "type": "function",
@@ -319,15 +415,53 @@ def pin_thread_mtimes(user_dir, offsets):
             os.utime(path, (stamp, stamp))
 
 
-def run(cmd, env, cwd=None, stdin=None):
+def run(cmd, env, cwd=None, stdin=None, timeout=120):
     # the CLI writes UTF-8 whatever the platform default is, so the decode is
     # pinned: Windows would otherwise read it through the console code page
     # (cp1252) and kill the reader thread on a multi-byte glyph's byte, which
     # surfaces as a None stdout rather than the actual failure
-    return subprocess.run(
-        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-        env=env, cwd=cwd, stdin=stdin, timeout=120,
-    )
+    #
+    # the child gets its own process group (unix) so a timeout can take down
+    # the whole tree: the worktree lane spawns grandchildren (a subagent
+    # extension, child yaks), and a lone kill() would orphan them holding
+    # the very pipes the hung parent was waiting on
+    if sys.platform == "win32":
+        popen = lambda: subprocess.Popen(
+            cmd, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", env=env, cwd=cwd)
+    else:
+        popen = lambda: subprocess.Popen(
+            cmd, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", env=env, cwd=cwd,
+            start_new_session=True)
+    proc = popen()
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # communicate() discards what the child already wrote, so the timeout
+        # path kills first, then drains: a hang leaves a trail in the --json
+        # event stream (or stderr) saying where it stopped
+        proc.kill()
+        try:
+            out, err = proc.communicate(timeout=5)  # drains what a kill leaves behind
+        except subprocess.TimeoutExpired:
+            out, err = None, None
+        print("== TIMEOUT after %ss ==\ncmd: %r\n-- stdout tail --\n%s\n-- stderr tail --\n%s"
+              % (timeout, cmd, (out or "")[-4000:], (err or "")[-4000:],),
+              file=sys.stderr, flush=True)
+        # tree take-down: taskkill /T walks the spawn chain on windows, the
+        # process group gets the whole session on unix
+        try:
+            if sys.platform == "win32":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                               capture_output=True)
+            else:
+                import signal
+                os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err)
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
 HANDSHAKE = '{"id":1,"type":"initialize","params":{}}\n'
@@ -367,13 +501,20 @@ def probe_examples(ex_dir, env):
         with open(path, encoding="utf-8") as f:
             body = f.read()
         shebang = body.split("\n", 1)[0]
-        if "llm-tool:" in body[:400]:
-            # a manifest script tool: argv in, stdout out, no protocol
-            out = subprocess.run(
-                [sys.executable, "-c",
-                 "import sys; compile(open(sys.argv[1], encoding='utf-8').read(),"
-                 " sys.argv[1], 'exec')", path],
-                capture_output=True, text=True)
+        if "yak-tool:" in body[:400]:
+            # a manifest script tool: argv in, stdout out, no protocol.
+            # rust sources compile-check with rustc instead of python
+            if name.endswith(".rs"):
+                argv = ["rustc", "--edition", "2021", "--crate-type", "bin",
+                        "--emit", "metadata", "-o", "-", path]
+            else:
+                argv = [sys.executable, "-c",
+                        "import sys; compile(open(sys.argv[1], encoding='utf-8').read(),"
+                        " sys.argv[1], 'exec')", path]
+            if not shutil.which(argv[0]):
+                skipped.append(f"{name} ({argv[0]} is missing)")
+                continue
+            out = subprocess.run(argv, capture_output=True, text=True)
             assert out.returncode == 0, \
                 f"manifest tool {name} does not parse: {out.stderr[-300:]!r}"
             ran.append(name)
@@ -394,6 +535,320 @@ def probe_examples(ex_dir, env):
         assert_example_handshake(name, out)
         ran.append(name)
     return ran, skipped
+
+
+def check_plugin_regressions():
+    import runpy
+    from unittest.mock import patch
+
+    notify = runpy.run_path(os.path.join(os.path.dirname(__file__), "..", "examples", "extensions", "notify.py"))
+    with patch.dict(os.environ, {"KONSOLE_DBUS_SESSION": "/Sessions/7"}), \
+         patch("platform.system", return_value="Linux"), \
+         patch("shutil.which", return_value="/usr/bin/tput"), \
+         patch("os.getppid", return_value=123), \
+         patch.object(os, "O_NOCTTY", getattr(os, "O_NOCTTY", 0), create=True), \
+         patch("os.open", return_value=51) as opened, \
+         patch("os.isatty", return_value=True), \
+         patch("os.close") as closed, \
+         patch("subprocess.run") as bell, \
+         patch("subprocess.Popen") as desktop:
+        assert notify["notify"]("yak", "done") is None
+        assert opened.call_args.args[0] == "/proc/123/fd/2"
+        assert bell.call_args.args[0] == ["tput", "bel"]
+        assert bell.call_args.kwargs["stdout"] == 51
+        assert bell.call_args.kwargs["timeout"] == 2
+        closed.assert_called_once_with(51)
+        desktop.assert_not_called()
+    with patch.dict(os.environ, {"KONSOLE_DBUS_SESSION": "/Sessions/7"}), \
+         patch("platform.system", return_value="Linux"), \
+         patch("shutil.which", return_value="/usr/bin/notify-send"), \
+         patch.object(os, "O_NOCTTY", getattr(os, "O_NOCTTY", 0), create=True), \
+         patch("os.open", return_value=51), \
+         patch("os.isatty", return_value=False), \
+         patch("os.close"), \
+         patch("subprocess.run") as bell, \
+         patch("subprocess.Popen") as desktop:
+        assert notify["notify"]("yak", "a < b") is None
+        bell.assert_not_called()
+        assert desktop.call_args.args[0] == ["notify-send", "yak", "a &lt; b"]
+    with patch("subprocess.Popen") as desktop, patch("subprocess.run") as bell:
+        for name, params in [
+            ("agent_end", {"focused": True}),
+            ("approval", {"focused": True}),
+            ("agent_end", {"interrupted": True}),
+        ]:
+            notify["handle"]({"type": "event", "name": name, "params": params})
+        desktop.assert_not_called()
+        bell.assert_not_called()
+
+    extensions = os.path.join(os.path.dirname(__file__), "..", "examples", "extensions")
+    with tempfile.TemporaryDirectory(prefix="yak-plugin-ci-") as root:
+        checkpoint = runpy.run_path(os.path.join(extensions, "workspace_checkpoint.py"))
+        work = os.path.join(root, "work")
+        os.mkdir(work)
+        original = os.path.join(work, "large.txt")
+        with open(original, "w") as f:
+            f.write("a" * ((1 << 20) + 1))
+        before = os.environ.get("YAK_CHECKPOINT_DIR")
+        os.environ["YAK_CHECKPOINT_DIR"] = os.path.join(root, "checkpoints")
+        try:
+            checkpoint["take_snapshot"](work, checkpoint["stamp_now"]())
+            with open(original, "w") as f:
+                f.write("b" * ((1 << 20) + 1))
+            checkpoint["restore"](work, 1)
+            with open(original) as f:
+                assert f.read(1) == "a", "large snapshot must not alias the live file"
+            os.unlink(os.path.join(checkpoint["turns_root"](work),
+                                   os.listdir(checkpoint["turns_root"](work))[0], "large.txt"))
+            try:
+                checkpoint["restore"](work, 1)
+            except OSError:
+                pass
+            else:
+                raise AssertionError("a missing snapshot file must fail loudly")
+            # pre-tool snapshots: /undo rolls the named file back and is consumed
+            checkpoint["pre_tool_snapshot"](
+                work, checkpoint["targets_of"]("edit", {"path": "large.txt"}, work))
+            with open(original, "w") as f:
+                f.write("c" * 10)
+            assert "large.txt" in checkpoint["undo"](work, 1)
+            with open(original) as f:
+                assert f.read(1) == "a", "/undo must restore the pre-call contents"
+        finally:
+            if before is None:
+                os.environ.pop("YAK_CHECKPOINT_DIR", None)
+            else:
+                os.environ["YAK_CHECKPOINT_DIR"] = before
+
+        config = os.path.join(root, "config.json")
+        skills = runpy.run_path(os.path.join(extensions, "skills"))
+        assert skills["disabled_names"](config) == []
+        with open(config, "w") as f:
+            f.write("[]")
+        try:
+            skills["disabled_names"](config)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("skills config must be an object")
+        # frontmatter: quotes stripped, both block scalar styles unfolded
+        front = skills["parse_frontmatter"]
+        assert front("---\nname: x\ndescription: >-\n  folded\n  text\n---\n")["description"] == "folded text"
+        assert front("---\ndescription: |\n  one\n  two\n---\n")["description"] == "one\ntwo"
+        assert front('---\ndescription: "quoted text"\n---\n')["description"] == "quoted text"
+        # the prompt gets whole capability sentences, never a trigger dump
+        cap = skills["prompt_description"]
+        assert cap("Short capability sentence.") == "Short capability sentence."
+        assert cap("First sentence. " + "x" * 500) == "First sentence."
+
+        class Pages:
+            def __init__(self, data):
+                self.data = data
+            def request(self, method, params, timeout):
+                assert method == "tools/list"
+                return self.data[params.get("cursor")]
+        mcp = runpy.run_path(os.path.join(extensions, "mcp_bridge.py"))
+        pages = {None: {"tools": [{"name": "first"}], "nextCursor": "more"},
+                 "more": {"tools": [{"name": "second"}]}}
+        bridge = mcp["Server"]("mock", {})
+        bridge.transport = Pages(pages)
+        assert [t["name"] for t in bridge.list_tools()] == ["first", "second"]
+        bridge.transport = Pages({None: None})
+        try:
+            bridge.list_tools()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("failed tools/list must not look like an empty catalog")
+        # the listing cache lives beside the bridge, so exercise it on a copy
+        lazy = os.path.join(root, "bridge")
+        os.makedirs(lazy)
+        shutil.copyfile(os.path.join(extensions, "mcp_bridge.py"),
+                        os.path.join(lazy, "mcp_bridge.py"))
+        local = runpy.run_path(os.path.join(lazy, "mcp_bridge.py"))
+        key = local["spec_key"]
+        assert key({"command": "a"}) == key({"command": "a"})
+        assert key({"command": "a"}) != key({"command": "a", "args": ["b"]})
+        entry = {"mock": {"key": key({"command": "a"}), "tools": [{"name": "first"}]}}
+        local["save_cache"](entry)
+        assert local["load_cache"]() == entry
+
+        # lazy start: the cold run spawns and caches, a warm run mounts from
+        # the cache without a child, and the first call spawns it
+        spawns = os.path.join(lazy, "spawns.log")
+        fake = os.path.join(lazy, "fake_mcp.py")
+        fake_src = (
+            "import json, sys\n"
+            "open(%r, 'a').write('spawn\\n')\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    method = msg.get('method')\n"
+            "    if method == 'initialize':\n"
+            "        result = {'protocolVersion': '2025-06-18', 'capabilities': {},\n"
+            "                  'serverInfo': {'name': 'fake', 'version': '1'}}\n"
+            "    elif method == 'tools/list':\n"
+            "        result = {'tools': [{'name': 'ping', 'description': 'p',\n"
+            "                  'inputSchema': {'type': 'object', 'properties': {}}}]}\n"
+            "    elif method == 'tools/call':\n"
+            "        result = {'content': [{'type': 'text', 'text': 'pong'}]}\n"
+            "    else:\n"
+            "        continue\n"
+            "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': msg['id'],"
+            " 'result': result}) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+        ) % spawns
+        with open(fake, "w") as f:
+            f.write(fake_src)
+        with open(os.path.join(lazy, "config.json"), "w") as f:
+            json.dump({"fake": {"command": sys.executable, "args": [fake]}}, f)
+
+        def drive(frames):
+            proc = subprocess.Popen(
+                [sys.executable, os.path.join(lazy, "mcp_bridge.py")],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True)
+            replies = []
+            try:
+                for frame in frames:
+                    proc.stdin.write(json.dumps(frame) + "\n")
+                    proc.stdin.flush()
+                    replies.append(json.loads(proc.stdout.readline()))
+                proc.stdin.write('{"type": "shutdown"}\n')
+                proc.stdin.flush()
+                proc.wait(timeout=20)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+            return replies
+
+        def spawn_count():
+            try:
+                return open(spawns).read().count("spawn")
+            except OSError:
+                return 0
+
+        cold = drive([{"type": "initialize", "id": 1, "v": 1}])
+        names = [t["name"] for t in cold[0]["result"]["tools"]]
+        assert names == ["fake__ping"], names
+        assert spawn_count() == 1, "a cold cache starts the server eagerly"
+        warm = drive([{"type": "initialize", "id": 1, "v": 1}])
+        assert [t["name"] for t in warm[0]["result"]["tools"]] == ["fake__ping"]
+        assert spawn_count() == 1, "a warm cache must not spawn the server"
+        called = drive([{"type": "initialize", "id": 1, "v": 1},
+                        {"type": "call_tool", "id": 2, "v": 1,
+                         "name": "fake__ping", "args": {}}])
+        assert called[1].get("result") == "pong", called[1]
+        assert spawn_count() == 2, "the first call starts the lazily mounted server"
+    print("plugin regressions passed")
+
+
+def check_codex(binary):
+    """Exercise the real binary through reasoning, extension and built-in
+    tool rounds, replay, persistence and both output presentation modes."""
+    import base64
+
+    requests = []
+    class CodexHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(body)
+            assert self.path == "/codex/responses"
+            assert body["stream"] is True and body["store"] is False
+            assert self.headers["chatgpt-account-id"] == "ci-account"
+            assert all("strict" in t and t["strict"] is None for t in body["tools"])
+            outputs = [i for i in body["input"] if i.get("type") == "function_call_output"]
+            reasoning = {"type": "reasoning", "id": "rs_ci", "summary": [], "encrypted_content": "opaque-ci"}
+            if not outputs:
+                call = {"type": "function_call", "call_id": "call_echo", "name": "echo", "arguments": '{"text":"codex"}'}
+                events = [
+                    {"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "id": "rs_ci", "summary": []}},
+                    {"type": "response.output_item.done", "output_index": 0, "item": reasoning},
+                    {"type": "response.output_item.added", "output_index": 1, "item": {**call, "arguments": ""}},
+                    {"type": "response.function_call_arguments.delta", "output_index": 1, "delta": '{"text":'},
+                    {"type": "response.function_call_arguments.done", "output_index": 1, "arguments": call["arguments"]},
+                    {"type": "response.output_item.done", "output_index": 1, "item": call},
+                    {"type": "response.done", "response": {"status": "completed", "output": [reasoning, call], "usage": {"input_tokens": 10, "output_tokens": 3}}},
+                ]
+            elif len(outputs) == 1:
+                assert outputs[0]["output"] == "echo: codex"
+                assert reasoning in body["input"], "hidden reasoning lost on replay"
+                call = {"type": "function_call", "call_id": "call_read", "name": "read", "arguments": '{"path":"fixture.txt"}'}
+                # Snapshot-only calls must also execute and continue.
+                events = [{"type": "response.completed", "response": {"status": "completed", "output": [call], "usage": {"input_tokens": 20, "output_tokens": 4}}}]
+            else:
+                assert len(outputs) == 2 and "fixture contents" in outputs[1]["output"]
+                item = {"type": "message", "content": [{"type": "output_text", "text": "codex final"}]}
+                events = [
+                    {"type": "response.output_text.delta", "output_index": 0, "delta": "codex "},
+                    {"type": "response.output_text.delta", "output_index": 0, "delta": "final"},
+                    {"type": "response.output_item.done", "output_index": 0, "item": item},
+                    {"type": "response.completed", "response": {"status": "completed", "output": [item], "usage": {"input_tokens": 30, "output_tokens": 5}}},
+                ]
+            payload = "".join("data: " + json.dumps(e) + "\n\n" for e in events).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)  # Responses has no [DONE] sentinel.
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), CodexHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with tempfile.TemporaryDirectory(prefix="yak-codex-ci-") as tmp:
+            user = os.path.join(tmp, "user")
+            work = os.path.join(tmp, "work")
+            os.makedirs(os.path.join(user, "extensions"))
+            os.makedirs(work)
+            fake_log = os.path.join(tmp, "echo.log")
+            echo_body = ECHO_EXT.replace('log = os.environ["ECHO_LOG"]', 'log = os.environ["ECHO_LOG"]\nassert os.environ["YAK_BIN"] == os.environ["YAK_EXPECT_BIN"]')
+            write_extension(os.path.join(user, "extensions"), "echo", echo_body)
+            with open(os.path.join(work, "fixture.txt"), "w") as f:
+                f.write("fixture contents\n")
+            with open(os.path.join(user, "config.json"), "w") as f:
+                json.dump({"providers": {"chatgpt": {"kind": "codex", "base_url": f"http://127.0.0.1:{server.server_port}", "models": ["codex-ci"]}}, "models": {"default": "chatgpt/codex-ci"}}, f)
+            payload = base64.urlsafe_b64encode(json.dumps({"https://api.openai.com/auth": {"chatgpt_account_id": "ci-account"}}).encode()).decode().rstrip("=")
+            with open(os.path.join(user, "auth.json"), "w") as f:
+                json.dump({"chatgpt": {"access": f"e30.{payload}.signature", "refresh": "ci-refresh", "expires": 9999999999}}, f)
+            env = {**os.environ, "YAK_USER_PATH": user, "ECHO_LOG": fake_log, "YAK_EXPECT_BIN": os.path.realpath(binary)}
+            env.pop("YAK_BIN", None)
+            for flags in ([], ["--no-stream"]):
+                before = len(requests)
+                result = run([binary, "--json", "--tools", "read,echo", *flags, "inspect fixture"], env, cwd=work, stdin=subprocess.DEVNULL)
+                assert result.returncode == 0, result.stderr
+                events = [json.loads(line) for line in result.stdout.splitlines()]
+                assert len(requests) - before == 3, result.stdout
+                assert [e["name"] for e in events if e["type"] == "tool_start"] == ["echo", "read"], result.stdout
+                assert "".join(e["text"] for e in events if e["type"] == "text") == "codex final", result.stdout
+                assert events[-1]["type"] == "result" and events[-1]["text"] == "codex final", result.stdout
+            paths = [os.path.join(user, "threads", name) for name in os.listdir(os.path.join(user, "threads")) if name.endswith(".jsonl")]
+            assert len(paths) == 2, paths
+            for path in paths:
+                with open(path) as f:
+                    turns = [json.loads(line) for line in f]
+                assert len(turns) == 3, turns
+                assert turns[-1]["response"] == "codex final"
+                assistant = next(m for m in turns[0]["messages"] if m["role"] == "assistant")
+                assert assistant["reasoning"] is None
+                assert assistant["reasoning_meta"]["items"][0]["id"] == "rs_ci"
+            # Resume the saved Codex thread, retaining tool pairing and the
+            # encrypted reasoning. Explicit child-binary overrides still win.
+            before = len(requests)
+            override_env = {**env, "YAK_BIN": "explicit-yak-override", "YAK_EXPECT_BIN": "explicit-yak-override"}
+            resumed = run([binary, "-c", "--json", "--tools", "read,echo", "continue"], override_env, cwd=work, stdin=subprocess.DEVNULL)
+            assert resumed.returncode == 0, resumed.stderr
+            assert len(requests) - before == 1, resumed.stdout
+            assert json.loads(resumed.stdout.splitlines()[-1])["text"] == "codex final"
+            assert any(i.get("encrypted_content") == "opaque-ci" for i in requests[-1]["input"])
+            assert len(os.listdir(os.path.join(user, "threads"))) == 2
+            print("codex e2e passed (streamed, buffered, resume and extension binary inheritance)")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 
 def main():
@@ -447,6 +902,18 @@ def main():
                         "api_key": "sk-ci",
                         "models": ["m-sub"],
                     },
+                    "mock-wt": {
+                        "kind": "openai-compat",
+                        "base_url": f"http://127.0.0.1:{PORT}/v1",
+                        "api_key": "sk-ci",
+                        "models": ["m-wt"],
+                    },
+                    "mock-wtw": {
+                        "kind": "openai-compat",
+                        "base_url": f"http://127.0.0.1:{PORT}/v1",
+                        "api_key": "sk-ci",
+                        "models": ["m-wtw"]
+                    },
                 },
                 "models": {"default": "mock/m-a"},
                 # the anthropic lane asserts the long prompt-cache lifetime
@@ -467,7 +934,7 @@ def main():
     with open(wc, "w") as f:
         f.write(
             "#!/usr/bin/env python3\n"
-            "# --- llm-tool: wordcount\n"
+            "# --- yak-tool: wordcount\n"
             "# description: count characters in a text\n"
             "# args: text (string) the text\n"
             "# arg-mode: argv\n"
@@ -478,13 +945,13 @@ def main():
     if sys.platform != "win32":
         os.chmod(wc, 0o755)
 
-    env = dict(os.environ, LLM_USER_PATH=user, ECHO_LOG=fake_log)
+    env = dict(os.environ, YAK_USER_PATH=user, ECHO_LOG=fake_log)
 
     p = run([binary, "hi"], env, stdin=subprocess.DEVNULL)
     assert p.returncode == 0, f"prompt rc={p.returncode} err={p.stderr[-500:]}"
     assert "final answer after tool" in p.stdout, f"unexpected stdout: {p.stdout!r}"
     assert seen.get("auth") == "Bearer sk-ci", f"auth header: {seen.get('auth')!r}"
-    assert (seen.get("ua") or "").startswith("llm/"), \
+    assert (seen.get("ua") or "").startswith("yak/"), \
         f"user-agent must name this client, not ureq: {seen.get('ua')!r}"
     assert seen.get("model") == "m-a", f"model: {seen.get('model')!r}"
 
@@ -566,10 +1033,70 @@ def main():
     assert "counted" in w.stdout + w.stderr, \
         f"final answer missing: {(w.stdout + w.stderr)[-300:]!r}"
 
-    # pi-template lane: the node template in examples/extensions speaks the
-    # protocol natively (initialize -> advertised tools), so pi-style
+    # rust script tool lane: same manifest header, but the host compiles
+    # the source with rustc first (content-hash cached) and runs the binary
+    if shutil.which("rustc"):
+        rs_src = os.path.join(user, "extensions", "rsgreet.rs")
+        with open(rs_src, "w") as f:
+            f.write(
+                "// --- yak-tool: rsgreet\n"
+                "// description: greet a name\n"
+                "// args: name (string) the name\n"
+                "// arg-mode: argv\n"
+                "// interpreter: rust\n"
+                "fn main() {\n"
+                "    let name = std::env::args().nth(1).unwrap_or_default();\n"
+                "    println!(\"hello {name}\");\n"
+                "}\n"
+            )
+        r = run([binary, "--no-session", "-m", "mock-wc/m-wc",
+                 "greet dev"], env, cwd=work, stdin=subprocess.DEVNULL)
+        assert r.returncode == 0, f"rs agent rc={r.returncode} err={r.stderr[-800:]!r}"
+        assert "rsgreet" in (seen.get("tools") or []), \
+            f"rust manifest tool not mounted: {seen.get('tools')}"
+        round2 = seen.get("rs_result") or []
+        tool_msgs = [m for m in round2 if m.get("role") == "tool"]
+        assert tool_msgs and "hello dev" in tool_msgs[0].get("content", ""), \
+            f"rust tool result missing: {json.dumps(round2)[-300:]!r}"
+
+    # the reference-template lane: the node template in examples/extensions speaks the
+    # protocol natively (initialize -> advertised tools), so the reference-style
     # extensions can ride the same host
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    # Verify the shipped status extension, rather than a test-only Rust replica.
+    status_context = {"model": "mock/m", "thread": "status-probe", "usage": {
+        "input": 1000, "output": 20, "cached": 960}, "last_usage": {
+        "input": 100, "output": 2, "cached": 0}}
+    def render_status(context):
+        status = subprocess.run([sys.executable, os.path.join(root, "examples", "extensions", "status")],
+            input=json.dumps({"id": 1, "type": "run_command", "context": context}) + "\n",
+            capture_output=True, text=True, encoding="utf-8", timeout=10)
+        assert status.returncode == 0, status.stderr
+        return json.loads(status.stdout)["result"]
+
+    text = render_status(status_context)
+    assert "session status-probe" in text, text
+    assert "cumulative input 1000 · output 20 · cached 960" in text, text
+    assert "round input 100 · output 2 · cached 0" in text, text
+    assert "window unknown (older host)" in text, text
+    status_context["context"] = {"tokens": 20000, "window": 100000, "percent": 20.0,
+        "remaining": 80000, "compact_at": 83616, "source": "provider_calibrated",
+        "breakdown": {"system": 100, "tools": 200, "messages": 300},
+        "unpriced_attachments": 1}
+    text = render_status(status_context)
+    for expected in ("~20000 / 100000 tokens · 20.0%", "80000 remaining",
+                     "auto at 83616 tokens", "provider-calibrated", "not a usage split",
+                     "system ~100 · tools ~200 · messages ~300", "payload cost excluded",
+                     "cache   last request 0.0% read"):
+        assert expected in text, text
+    status_context["context"].update(window=None, percent=None, remaining=None,
+        compact_at=None, source="estimated", unpriced_attachments=0)
+    text = render_status(status_context)
+    assert "window unknown" in text and "auto off (window unknown)" in text, text
+    assert "local estimate" in text and "attachment(s)" not in text, text
+    status_context["context"].update(window=100000, percent=20.0, remaining=80000)
+    text = render_status(status_context)
+    assert "compact auto off\n" in text and "window unknown" not in text, text
     tpl = os.path.join(root, "examples", "extensions", "template.js")
     if shutil.which("node"):
         out = subprocess.run(
@@ -578,56 +1105,15 @@ def main():
             capture_output=True, text=True, timeout=30,
         )
         assert '"tools"' in out.stdout and '"now"' in out.stdout, \
-            f"pi template handshake broke: {out.stdout[:200]!r} {out.stderr[:200]!r}"
+            f"the reference template handshake broke: {out.stdout[:200]!r} {out.stderr[:200]!r}"
 
     # examples lane: every shipped example parses and every protocol
     # extension answers `initialize` — the net under the per-example lanes
     ex_dir = os.path.join(root, "examples", "extensions")
     ran, skipped = probe_examples(ex_dir, env)
-    assert "subagent.py" in ran and "fold_repeats.py" in ran, \
+    assert "subagent.py" in ran, \
         f"the examples lane lost coverage: ran={ran} skipped={skipped}"
     print(f"examples: {len(ran)} probed, {len(skipped)} skipped {skipped}")
-
-    # package lane: a local git repo installs into .llm/pkg (project), its
-    # extension mounts, list/remove work
-    pkgrepo = os.path.join(work, "pkgrepo")
-    os.makedirs(os.path.join(pkgrepo, "extensions"))
-    os.makedirs(os.path.join(pkgrepo, "skills", "demo"))
-    write_extension(os.path.join(pkgrepo, "extensions"), "hello")
-    # a repo root SKILL.md is itself one skill (the shape standalone skill
-    # repos ship: SKILL.md + references/ at the top)
-    open(os.path.join(pkgrepo, "SKILL.md"), "w").write(
-        "---\nname: wholegit\ndescription: whole repo skill\n---\nbody\n")
-    open(os.path.join(pkgrepo, "skills", "demo", "SKILL.md"), "w").write(
-        "---\nname: demo\ndescription: skills dir skill\n---\nbody\n")
-    subprocess.run(["git", "init", "-q", pkgrepo], check=True)
-    subprocess.run(["git", "-C", pkgrepo, "add", "-A"], check=True)
-    subprocess.run(["git", "-C", pkgrepo, "-c", "user.email=t@t", "-c",
-                    "user.name=t", "commit", "-qm", "pkg"], check=True)
-    p = run([binary, "install", "-l", pkgrepo], env, cwd=work,
-            stdin=subprocess.DEVNULL)
-    assert p.returncode == 0, f"install rc={p.returncode} err={p.stderr[-400:]}"
-    out = p.stdout + p.stderr
-    assert "skills: wholegit (repo root), demo" in out and "extensions:" in out, \
-        f"install did not report the package layout: {out[-400:]!r}"
-    ext_name = "hello.cmd" if sys.platform == "win32" else "hello"
-    assert os.path.exists(os.path.join(work, ".llm", "pkg", "pkgrepo", "extensions", ext_name))
-    ls = run([binary, "list"], env, cwd=work, stdin=subprocess.DEVNULL)
-    lsout = ls.stdout + ls.stderr
-    assert "pkgrepo" in lsout and "wholegit (repo root)" in lsout, f"list: {lsout[-300:]!r}"
-    # a plain re-install refreshes the same clone; the scope flags are the
-    # only thing that decides where it lands, so they are exclusive
-    p = run([binary, "install", "-l", pkgrepo], env, cwd=work,
-            stdin=subprocess.DEVNULL)
-    assert p.returncode == 0, f"refresh rc={p.returncode} err={p.stderr[-300:]}"
-    assert "skills: wholegit (repo root), demo" in p.stdout + p.stderr, \
-        f"refresh lost the layout: {(p.stdout + p.stderr)[-300:]!r}"
-    p = run([binary, "install", "-l", "-g", pkgrepo], env, cwd=work,
-            stdin=subprocess.DEVNULL)
-    assert p.returncode == 2, f"-l and -g must conflict: rc={p.returncode}"
-    p = run([binary, "remove", "pkgrepo"], env, cwd=work, stdin=subprocess.DEVNULL)
-    assert p.returncode == 0 and not os.path.exists(os.path.join(work, ".llm", "pkg", "pkgrepo")), \
-        f"remove rc={p.returncode}"
 
     # builtin-tool lane: the model writes a real file through the write
     # tool; round 2 must carry the tool result back as a role:"tool"
@@ -726,26 +1212,87 @@ def main():
     assert nj.returncode == 1 and "needs a task" in nj.stdout + nj.stderr, \
         f"--json without a task: rc={nj.returncode} out={(nj.stdout + nj.stderr)[-200:]!r}"
 
+    # skills lane: skills are plugin-shaped now — install the skills
+    # extension (global) and the shipped example skills into the user dir,
+    # plus one project-local skill, then the system prompt must carry the
+    # <available_skills> entries (name, description, location) and the
+    # project copy must shadow a same-named user skill
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    skills_ext = os.path.join(here, "examples", "extensions", "skills")
+    if os.path.isfile(skills_ext):
+        os.makedirs(os.path.join(user, "extensions", "skills"), exist_ok=True)
+        shutil.copyfile(skills_ext, os.path.join(user, "extensions", "skills", "main.py"))
+        shutil.copytree(os.path.join(here, "examples", "extensions", "_learning"),
+                        os.path.join(user, "extensions", "_learning"))
+        if sys.platform == "win32":
+            probe = subprocess.run(
+                [sys.executable, os.path.join(user, "extensions", "skills", "main.py")],
+                input=json.dumps({"id": 1, "type": "initialize", "params": {
+                    "cwd": work, "user_dir": user}}) + "\n",
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                cwd=work, env=env, timeout=30)
+            assert probe.returncode == 0 and '"skills"' in probe.stdout, \
+                f"skills plugin standalone failed: {probe.stderr[-1200:]!r} {probe.stdout[-400:]!r}"
+        skills_src = os.path.join(here, "examples", "skills")
+        if os.path.isdir(skills_src):
+            for entry in sorted(os.listdir(skills_src)):
+                src = os.path.join(skills_src, entry)
+                if os.path.isdir(src):
+                    shutil.copytree(src, os.path.join(user, "extensions", "skills", "local", entry))
+        # a project-local skill shadows the user copy by name and a
+        # project-local skills plugin shadows the global one (installed
+        # first so ordering cannot fake the shadow)
+        proj_skills = os.path.join(work, ".yak", "skills", "commit-hygiene")
+        os.makedirs(proj_skills, exist_ok=True)
+        with open(os.path.join(proj_skills, "SKILL.md"), "w") as f:
+            f.write("---\nname: commit-hygiene\ndescription: project copy wins\n---\nbody\n")
+        seen["want_system"] = True
+        seen.pop("system", None)
+        sk = run([binary, "--no-session", "-m", "mock/m-a", "hi"],
+                 env, cwd=work, stdin=subprocess.DEVNULL)
+        seen["want_system"] = False
+        assert sk.returncode == 0, \
+            f"skills lane rc={sk.returncode} err={sk.stderr[-300:]!r}"
+        system = seen.get("system") or ""
+        assert "<available_skills>" in system, \
+            f"the skills block never reached the system prompt: {system[-400:]!r}; extension diagnostics: {sk.stderr[-1500:]!r}"
+        for name in ("commit-hygiene", "release-checklist"):
+            assert f"<name>{name}</name>" in system, \
+                f"the shipped skill {name} must be listed: {system[-400:]!r}"
+        assert "<description>project copy wins</description>" in system, \
+            f"the project skill must shadow the user copy: {system[-400:]!r}"
+
     # subagent lane: examples/extensions/subagent.py mounts a tool that spawns
-    # a real child llm (--json, its own tools and system prompt), reads its
-    # event stream and hands the conclusion back as the tool result
+    # a real child yak (--json, its own tools and system prompt), reads its
+    # event stream and hands the conclusion back as the tool result. The
+    # scout definition's tool subset names grep, which ships as an example
+    # extension too — install it beside the subagent so the child sees it
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     sub_dst = os.path.join(user, "extensions", "subagent")
+    os.makedirs(sub_dst, exist_ok=True)
+    shutil.copyfile(os.path.join(here, "examples", "extensions", "subagent.py"),
+                    os.path.join(sub_dst, "main.py"))
+    # search carries no manifest header, so on unix it must be executable to
+    # be discovered as a resident extension; windows has no shebang execution,
+    # so it rides behind a .cmd shim like every other python entry there
+    search_src = os.path.join(here, "examples", "extensions", "search")
     if sys.platform == "win32":
-        shutil.copyfile(os.path.join(here, "examples", "extensions", "subagent.py"),
-                        sub_dst + ".py")
-        with open(sub_dst + ".cmd", "w") as f:
-            f.write('@"%s" "%s" %%*\r\n' % (sys.executable, sub_dst + ".py"))
+        search_py = os.path.join(user, "extensions", "search.py")
+        shutil.copyfile(search_src, search_py)
+        with open(os.path.join(user, "extensions", "search.cmd"), "w") as f:
+            f.write('@"%s" "%s" %%*\r\n' % (sys.executable, search_py))
     else:
-        shutil.copyfile(os.path.join(here, "examples", "extensions", "subagent.py"), sub_dst)
-        os.chmod(sub_dst, 0o755)
-    os.makedirs(os.path.join(user, "agents"), exist_ok=True)
-    with open(os.path.join(user, "agents", "scout.md"), "w") as f:
+        search_dst = os.path.join(user, "extensions", "search")
+        shutil.copyfile(search_src, search_dst)
+        os.chmod(search_dst, 0o755)
+    os.makedirs(os.path.join(sub_dst, "agents"), exist_ok=True)
+    with open(os.path.join(sub_dst, "agents", "scout.md"), "w") as f:
         f.write("---\nname: scout\ndescription: ci scout\ntools: read, grep\n---\n"
                 "You are the CI scout.\n")
     # a legacy codepage is what Windows CI actually runs under; pinning it on
     # unix too makes the lane prove the example survives one everywhere
-    sub_env = dict(env, LLM_BIN=os.path.abspath(binary), PYTHONIOENCODING="cp1252")
+    sub_env = dict(env, PYTHONIOENCODING="cp1252")
+    sub_env.pop("YAK_BIN", None)
     sb = run([binary, "--no-session", "-m", "mock-sub/m-sub", "ask the scout"],
              sub_env, cwd=work, stdin=subprocess.DEVNULL)
     assert sb.returncode == 0, f"subagent lane rc={sb.returncode} err={sb.stderr[-800:]}"
@@ -759,6 +1306,79 @@ def main():
         f"the child's answer must reach the parent: {result_text[:400]!r}"
     assert ["read", "grep"] in (seen.get("generic_tools") or []), \
         f"the child must run with its definition's tool subset: {seen.get('generic_tools')}"
+
+    # worktree lane: the same subagent extension, but the parent runs in a
+    # git repo and the child definition names a mutating tool, so the writer
+    # must fork a worktree, write there, and merge back. Two parallel
+    # writers over one file: the first merge lands, the second conflicts,
+    # the conflict aborts clean and the branch survives for the human.
+    # git may be absent on a CI box: the lane skips (the mock still sees
+    # the subagent call, which the asserts above already cover)
+    if shutil.which("git"):
+        repo = tempfile.mkdtemp()
+
+        def git(*a):
+            return subprocess.run(["git", "-C", repo] + list(a),
+                                  capture_output=True, text=True)
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "ci@example.invalid")
+        git("config", "user.name", "ci")
+        with open(os.path.join(repo, "seed.txt"), "w") as f:
+            f.write("seed\n")
+        git("add", "-A")
+        git("commit", "-qm", "seed")
+        with open(os.path.join(sub_dst, "agents", "writer.md"), "w") as f:
+            f.write("---\nname: writer\ndescription: ci writer\n"
+                    "tools: read, write\nmodel: mock-wtw/m-wtw\n---\n"
+                    "You are the CI writer.\n")
+        wt = run([binary, "--no-session", "--json", "-m", "mock-wt/m-wt",
+                  "delegate to the writers"],
+                 dict(sub_env), cwd=repo, stdin=subprocess.DEVNULL)
+        assert wt.returncode == 0, \
+            f"worktree lane rc={wt.returncode} out={wt.stdout[-400:]!r} err={wt.stderr[-400:]!r}"
+        summaries = [json.loads(l) for l in wt.stdout.splitlines() if l.strip()]
+        ends = [e.get("summary", "") for e in summaries
+                if e.get("type") == "tool_end"]
+        assert len(ends) == 1, f"expected one subagent call: {len(ends)}"
+        # lane frames: the extension streams one rewritten status row per
+        # parallel writer while the call runs; the --json stream surfaces
+        # each as a `lane` event (the terminal path renders them in place)
+        lane_events = [(e.get("lane", ""), e.get("text", "")) for e in summaries
+                       if e.get("type") == "lane"]
+        lanes_seen = {name for name, _ in lane_events}
+        assert len(lanes_seen) == 2, \
+            f"two parallel writers must own two lanes: {lane_events!r}"
+        assert any("starting" in t for _, t in lane_events), \
+            f"a lane must report the spawn: {lane_events!r}"
+        assert any("worktree merged" in t or "worktree conflict" in t
+                   for _, t in lane_events), \
+            f"a lane must report the merge verdict: {lane_events!r}"
+        result = ends[0]
+        assert "merge merged" in result and "merge conflict" in result, \
+            f"one clean merge and one conflict must be reported: {result[:500]!r}"
+        assert "CONFLICT (add/add): Merge conflict in worker.txt" in result, \
+            f"the conflict must name the file: {result[:500]!r}"
+        assert "resolve with git merge yak/subagent-" in result, \
+            f"the conflict must leave the branch and name it: {result[:500]!r}"
+        # the parent repo: the first writer's bytes landed, no merge state,
+        # the conflicting branch kept, its worktree still there for scrutiny
+        assert open(os.path.join(repo, "worker.txt")).read().startswith("from "), \
+            "the clean merge never landed in the parent repo"
+        assert git("rev-parse", "-q", "--verify", "MERGE_HEAD").returncode != 0, \
+            "a conflicted merge was left mid-state instead of aborted"
+        kept = [l for l in git("branch").stdout.splitlines() if "yak/subagent-" in l]
+        assert kept, "the conflicting writer's branch was deleted"
+        listed = git("worktree", "list").stdout
+        assert "yak/subagent-" in listed, \
+            f"the conflicting writer's worktree was deleted: {listed!r}"
+        # the round-2 wire history carries the whole verdict: the parent
+        # model reads the conflict, not just the conclusion
+        wt_round2 = seen.get("wt_round2") or []
+        wt_tool = [m for m in wt_round2 if m.get("role") == "tool"]
+        assert wt_tool and "merge conflict" in wt_tool[0].get("content", ""), \
+            "the merge verdict must reach the parent model"
+
 
     # sessions land as thread files in the store
     assert any(f.endswith(".jsonl") for f in os.listdir(os.path.join(user, "threads"))), \
@@ -812,15 +1432,224 @@ def main():
     assert md.startswith("# alpha marker"), f"export title: {md[:120]!r}"
     assert "**User**" in md and "**Assistant**" in md, f"export body: {md[:400]!r}"
     assert "final answer after tool" in md, "the stored answer must be exported"
-    # no path: llm-<id>.md lands in the working directory
+    # no path: yak-<id>.md lands in the working directory
     dflt = run([binary, "export"], env, cwd=here, stdin=subprocess.DEVNULL)
     assert dflt.returncode == 0, \
         f"default export rc={dflt.returncode} err={dflt.stderr[-300:]!r}"
-    named = [f for f in os.listdir(here) if f.startswith("llm-") and f.endswith(".md")]
+    named = [f for f in os.listdir(here) if f.startswith("yak-") and f.endswith(".md")]
     assert named, f"no default-named export in {os.listdir(here)}"
 
+    # project extensions: a project's `.yak/extensions` loads without any
+    # trust record — discovery no longer gates the project's homes
+    proj_root = tempfile.mkdtemp()
+    proj_work = os.path.join(proj_root, "repo")
+    os.makedirs(os.path.join(proj_work, ".yak", "extensions"))
+    # the project copy registers its own tool name, so the user-level echo
+    # extension cannot mask whether it mounted
+    proj_body = ECHO_EXT.replace('"name": "echo"', '"name": "projmark"')
+    write_extension(os.path.join(proj_work, ".yak", "extensions"),
+                    "projmarker", proj_body)
+    tp = run([binary, "--no-session", "-m", "mock/m-wc",
+              "call the projmark tool with text 'from project'"],
+             env, cwd=proj_work, stdin=subprocess.DEVNULL)
+    assert tp.returncode == 0, f"project run rc={tp.returncode} err={tp.stderr[-400:]}"
+    assert "not trusted" not in tp.stdout + tp.stderr, \
+        "project extensions load directly; no refusal notice may print"
+    assert "projmark" in (seen.get("tools") or []), \
+        f"the project's tool must mount without a trust record: {seen.get('tools')}"
+    log_now = open(fake_log).read() if os.path.exists(fake_log) else ""
+    assert "from model" in log_now or "from project" in log_now, \
+        f"the project extension call never ran: log={log_now[-200:]!r} out={tp.stdout[-300:]!r}"
+
+    check_rpc(binary)
+    check_codex(binary)
+    check_plugin_regressions()
     print("e2e smoke passed")
     return 0
+
+
+def check_rpc(binary):
+    """The long-lived control mode, end to end against a dedicated mock:
+    prompt acceptance, a remote approval round-trip, steering between
+    rounds, get_state, naming, HTML export, and a clean exit on stdin EOF."""
+    import threading as _th
+    import queue as _q
+    rpc_port = 8231
+
+    class RpcHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            msgs = body.get("messages", [])
+            has_tool = any(m.get("role") == "tool" for m in msgs)
+            if not has_tool:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [
+                        {"index": 0, "id": "c1", "type": "function",
+                         "function": {"name": "bash",
+                                      "arguments": '{"command": "echo hi"}'}}]}}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                ]
+            else:
+                steered = any("do it in french" in (m.get("content") or "")
+                              for m in msgs if m.get("role") == "user")
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "answer" + (" (steered)" if steered else "")}}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                ]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            chunks.append({"choices": [], "usage": {"prompt_tokens": 1000,
+                "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 900}}})
+            for c in chunks:
+                self.wfile.write(b"data: " + json.dumps(c).encode() + b"\n\n")
+            self.wfile.write(b"data: [DONE]\n\n")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), RpcHandler)
+    port = srv.server_address[1]
+    _th.Thread(target=srv.serve_forever, daemon=True).start()
+
+    with tempfile.TemporaryDirectory(prefix="yak-rpc-ci-") as tmp:
+        user = os.path.join(tmp, "user")
+        work = os.path.join(tmp, "work")
+        os.makedirs(user)
+        os.makedirs(work)
+        with open(os.path.join(user, "config.json"), "w") as f:
+            json.dump({"providers": {"mock": {"kind": "openai-compat",
+                "base_url": f"http://127.0.0.1:{port}/v1", "api_key": "sk-x",
+                "models": ["m", "other"]}}, "models": {"default": "mock/m",
+                "options": {"mock/m": {"context_window": 100000},
+                            "mock/other": {"context_window": 200000}}}}, f)
+        # one ask-list pattern so the bash call raises a remote approval
+        with open(os.path.join(user, "blacklist"), "w") as f:
+            f.write("echo\n")
+        env = {**os.environ, "YAK_USER_PATH": user}
+        # start_new_session would isolate the child; stdin is the protocol
+        proc = subprocess.Popen([binary, "--rpc"], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, encoding="utf-8", errors="replace",
+                                env=env, cwd=work)
+
+        out_q = _q.Queue()
+
+        def reader():
+            for line in proc.stdout:
+                out_q.put(line.strip())
+            out_q.put(None)
+
+        _th.Thread(target=reader, daemon=True).start()
+
+        def send(obj):
+            proc.stdin.write(json.dumps(obj) + "\n")
+            proc.stdin.flush()
+
+        def expect(pred, what, timeout=30):
+            deadline = time.time() + timeout
+            seen = []
+            while time.time() < deadline:
+                try:
+                    line = out_q.get(timeout=0.4)
+                except _q.Empty:
+                    continue
+                if line is None:
+                    raise AssertionError(f"rpc child exited early waiting for {what}: {seen[-5:]}")
+                v = json.loads(line)
+                seen.append(v)
+                if pred(v):
+                    return v
+            raise AssertionError(f"rpc timeout waiting for {what}: {json.dumps(seen)[:1500]}")
+
+        first = expect(lambda v: v.get("type") == "session", "the opening session event")
+        assert first.get("protocol") == 1, first
+        send({"id": "cold", "type": "get_state"})
+        cold = expect(lambda v: v.get("id") == "cold", "cold context state")["data"]
+        assert cold["context"]["source"] == "estimated", cold
+        assert cold["context"]["window"] == 100000, cold
+        assert cold["context_tokens"] == cold["context"]["tokens"] > 0, cold
+        assert cold["context"]["breakdown"]["tools"] > 0, cold
+        send({"id": "r1", "type": "prompt", "message": "run the echo"})
+        expect(lambda v: v.get("id") == "r1" and v.get("success"), "the prompt acceptance")
+        ap = expect(lambda v: v.get("type") == "approval_request", "the remote approval ask")
+        assert ap["tool"] == "bash" and "echo" in ap["preview"], ap
+        # steer first: the approval answer releases the run, and the steer
+        # must already be queued for the drain to pick it up between rounds
+        send({"id": "s1", "type": "steer", "message": "do it in french"})
+        send({"id": "a1", "type": "approval_response", "request": ap["id"], "answer": "allow"})
+        expect(lambda v: v.get("id") == "s1" and v.get("success"), "the steer ack")
+        ack = expect(lambda v: v.get("id") == "a1", "the approval ack")
+        assert ack["data"]["disposition"] == "delivered", ack
+        res = expect(lambda v: v.get("type") == "result", "the steered result")
+        assert "steered" in res["text"], res
+        # the steer queue must be empty when the dust settles: no second task
+        send({"id": "g0", "type": "get_state"})
+        st0 = expect(lambda v: v.get("id") == "g0", "post-run state")
+        assert st0["data"]["queued"] == 0, st0["data"]
+        occupancy = st0["data"]["context"]
+        assert occupancy["source"] == "provider_calibrated", occupancy
+        assert occupancy["tokens"] == st0["data"]["context_tokens"] == 1020, st0
+        assert occupancy["compact_at"] == 83616, occupancy
+        assert occupancy["remaining"] == 100000 - occupancy["tokens"], occupancy
+        send({"id": "g1", "type": "get_state"})
+        st = expect(lambda v: v.get("id") == "g1", "get_state")
+        assert st["data"]["model"] == "mock/m" and st["data"]["thread"], st
+        thread_id = st["data"]["thread"]
+        send({"id": "model-switch", "type": "set_model", "model": "mock/other"})
+        expect(lambda v: v.get("id") == "model-switch" and v.get("success"), "model switch")
+        send({"id": "model-state", "type": "get_state"})
+        switched = expect(lambda v: v.get("id") == "model-state", "switched context state")["data"]
+        assert switched["context"]["source"] == "estimated", switched
+        assert switched["context"]["window"] == 200000, switched
+        assert switched["usage"] == st["data"]["usage"], switched
+        send({"id": "n1", "type": "name", "name": "rpc smoke"})
+        expect(lambda v: v.get("id") == "n1" and v.get("success"), "the name ack")
+        send({"id": "t1", "type": "get_last_assistant_text"})
+        lt = expect(lambda v: v.get("id") == "t1", "the last assistant text")
+        assert "steered" in lt["data"]["text"], lt
+        # a late answer to a gone ask is acked as dropped, not silently eaten
+        send({"id": "a2", "type": "approval_response", "request": "ap999", "answer": "deny"})
+        late = expect(lambda v: v.get("id") == "a2", "the late-approval ack")
+        assert late["data"]["disposition"] == "dropped", late
+        send({"id": "e1", "type": "export_html"})
+        ex = expect(lambda v: v.get("id") == "e1", "the html export")
+        html = open(ex["data"]["path"], encoding="utf-8").read()
+        assert "run the echo" in html and "echo hi" in html, html[:200]
+        # A tool-only saved round must have the same action label in RPC and HTML.
+        with open(os.path.join(user, "threads", thread_id + ".jsonl"), encoding="utf-8") as f:
+            tool_round = json.loads(f.readline())
+        tool_round["prompt"] = ""
+        label_thread = "01rpctoollabel0000000000000"
+        with open(os.path.join(user, "threads", label_thread + ".jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps(tool_round) + "\n")
+        send({"id": "label-switch", "type": "switch_session", "thread": label_thread})
+        expect(lambda v: v.get("id") == "label-switch" and v.get("success"), "tool-label session")
+        send({"id": "label-export", "type": "export_html"})
+        label_export = expect(lambda v: v.get("id") == "label-export", "tool-label HTML")
+        html = open(label_export["data"]["path"], encoding="utf-8").read()
+        send({"id": "tree1", "type": "get_tree"})
+        tree = expect(lambda v: v.get("id") == "tree1", "the conversation tree")
+        labels = [row["label"] for row in tree["data"]["turns"]]
+        assert any("run echo hi" in label for label in labels), labels
+        assert "run echo hi" in html, "HTML and RPC must both label tool-only rounds"
+        send({"id": "reload1", "type": "switch_session", "thread": thread_id})
+        expect(lambda v: v.get("id") == "reload1" and v.get("success"), "session restore")
+        send({"id": "reload-state", "type": "get_state"})
+        restored = expect(lambda v: v.get("id") == "reload-state", "restored state")
+        assert restored["data"]["thread"] == thread_id, restored
+        assert restored["data"]["context"]["source"] == "estimated", restored
+        # the name shows in the threads list json
+        ls = run([binary, "threads", "-a", "--json"], env, cwd=work, stdin=subprocess.DEVNULL)
+        rows = json.loads(ls.stdout)
+        row = next(r for r in rows if r["id"] == thread_id)
+        assert row.get("name") == "rpc smoke", row
+        proc.stdin.close()
+        rc = proc.wait(timeout=10)
+        assert rc == 0, f"rpc exit {rc}: {proc.stderr.read()[-400:] if proc.stderr else ''}"
+        srv.shutdown()
+        srv.server_close()
+    print("rpc e2e passed (prompt, remote approval+ack, steer, state, last text, name, html export)")
 
 
 if __name__ == "__main__":

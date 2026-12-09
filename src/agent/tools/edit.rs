@@ -1,13 +1,12 @@
-//! Exact-text editing with pi's recovery behavior (`edit-diff.ts`): edits
+//! Exact-text editing with model-friendly recovery: edits
 //! match against the LF-normalized file, a failed exact match falls back to
 //! fuzzy matching (unicode quotes/dashes/spaces folded to ASCII, fullwidth
 //! forms folded, trailing whitespace stripped), CRLF line endings and a
 //! leading BOM survive the write, and a fuzzy hit rewrites only the lines it
 //! touched — every other line keeps its original bytes. Unmatched, ambiguous
-//! or overlapping edits fail with pi's own error texts so the model can
+//! or overlapping edits fail with error texts a model can
 //! self-correct.
 
-use super::write::write_atomic;
 use super::*;
 
 pub(super) struct EditTool;
@@ -23,10 +22,8 @@ impl Tool for EditTool {
         prepare_edit_args(args)
     }
     fn description(&self) -> &str {
-        "Edit a single file using exact text replacement. Every edits[].oldText must match a \
-         unique, non-overlapping region of the original file. If two changes affect the same \
-         block or nearby lines, merge them into one edit instead of emitting overlapping edits. \
-         Do not include large unchanged regions just to connect distant changes."
+        "Edit a single file using exact text replacement (all edits in one call are matched \
+         against the original file, not applied incrementally)."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -35,11 +32,11 @@ impl Tool for EditTool {
                 "path": {"type": "string", "description": "Path to the file to edit (relative or absolute)"},
                 "edits": {
                     "type": "array",
-                    "description": "One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.",
+                    "description": "One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits, or large unchanged regions just to connect distant changes: merge edits that touch the same block or nearby lines into one edit instead.",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "oldText": {"type": "string", "description": "Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call."},
+                            "oldText": {"type": "string", "description": "Exact text to replace: must match a unique, non-overlapping region of the original file."},
                             "newText": {"type": "string", "description": "Replacement text for this targeted edit."}
                         },
                         "required": ["oldText", "newText"]
@@ -73,7 +70,7 @@ impl Tool for EditTool {
             .collect();
         Some(change_hunks(&plan.match_base, &spans, 2, DIFF_MAX_LINES))
     }
-    fn execute(&self, args: &Value, cwd: &Path, _log: &mut dyn FnMut(&str)) -> ToolOutput {
+    fn execute(&self, args: &Value, cwd: &Path, _log: &mut dyn FnMut(ToolProgress)) -> ToolOutput {
         let path = resolve_path(cwd, args["path"].as_str().unwrap_or(""));
         let raw = match std::fs::read_to_string(&path) {
             Ok(r) => r,
@@ -95,9 +92,9 @@ impl Tool for EditTool {
             return ToolOutput::err(no_change_error(&path, plan.spans.len()));
         }
         // write the file back the way it reads: its own dominant line ending
-        // and its BOM (pi restores both after working in LF space)
+        // and its BOM (both restored after working in LF space)
         let final_text = format!("{}{}", plan.bom, restore_line_endings(&merged, plan.ending));
-        match write_atomic(&path, final_text.as_bytes()) {
+        match crate::core::fsx::write_atomic(&path, final_text.as_bytes(), None) {
             Ok(()) => ToolOutput::ok(format!(
                 "Successfully replaced {} block(s) in {}.",
                 plan.spans.len(),
@@ -147,7 +144,7 @@ fn edit_pairs(args: &Value) -> Option<Vec<(&str, &str)>> {
         .collect()
 }
 
-/// pi's `prepareEditArguments`: models sometimes stringify `edits` or use the
+/// the `prepareEditArguments`: models sometimes stringify `edits` or use the
 /// legacy flat single-edit shape; salvage both before validation instead of
 /// spending a round on a type error.
 fn prepare_edit_args(args: &Value) -> Value {
@@ -205,7 +202,7 @@ pub(super) fn plan_edits<'a>(
     };
     let ending = detect_line_ending(content);
     let normalized = normalize_to_lf(content);
-    // pi normalizes each oldText/newText to LF too: a model quoting a CRLF
+    // each oldText/newText is normalized to LF too: a model quoting a CRLF
     // file back still matches
     let normalized_edits: Vec<(String, String)> = edits
         .iter()
@@ -220,7 +217,7 @@ pub(super) fn plan_edits<'a>(
         .collect::<Result<_, _>>()?;
 
     // first pass: does any edit need the fuzzy fallback? Then ALL matches run
-    // in fuzzy-normalized space (pi's rule) and only touched lines are
+    // in fuzzy-normalized space and only touched lines are
     // written back normalized.
     let fuzzy_base = normalize_for_fuzzy_match(&normalized);
     let used_fuzzy = normalized_edits.iter().any(|(old, _)| {
@@ -236,18 +233,26 @@ pub(super) fn plan_edits<'a>(
     let mut spans: Vec<LocatedEdit> = Vec::with_capacity(normalized_edits.len());
     for (i, (old, new)) in normalized_edits.iter().enumerate() {
         let Some((start, len, _)) = fuzzy_find(&match_base, old, &fuzzy_base) else {
-            return Err(not_found_error(path, i, normalized_edits.len()));
+            let hint = nearest_region_hint(&normalized, old);
+            return Err(not_found_error(
+                path,
+                i,
+                normalized_edits.len(),
+                hint.as_deref(),
+            ));
         };
-        // ambiguity is judged in fuzzy space (pi's countOccurrences): two
+        // ambiguity is judged in fuzzy space : two
         // occurrences differing only in trailing whitespace are already two
         // regions the model cannot tell apart
         let occurrences = count_occurrences(&fuzzy_base, &normalize_for_fuzzy_match(old));
         if occurrences > 1 {
+            let lines = occurrence_lines(&fuzzy_base, &normalize_for_fuzzy_match(old));
             return Err(duplicate_error(
                 path,
                 i,
                 normalized_edits.len(),
                 occurrences,
+                &lines,
             ));
         }
         spans.push(LocatedEdit {
@@ -295,7 +300,7 @@ pub(super) fn apply_edits(plan: &EditPlan<'_>) -> Result<String, String> {
     }
 }
 
-/// pi's `fuzzyFindText`: exact match first, then both sides fuzzy-normalized.
+/// Exact match first, then both sides fuzzy-normalized.
 /// Returns `(start, len, fuzzy)`; `len` is always the matched needle's own
 /// length in the space the caller searches.
 fn fuzzy_find(content: &str, old: &str, fuzzy_content: &str) -> Option<(usize, usize, bool)> {
@@ -307,7 +312,7 @@ fn fuzzy_find(content: &str, old: &str, fuzzy_content: &str) -> Option<(usize, u
     Some((i, fuzzy_old.len(), true))
 }
 
-/// pi's `countOccurrences`: both sides normalized, non-overlapping count.
+/// Both sides normalized, non-overlapping count.
 fn count_occurrences(fuzzy_content: &str, fuzzy_old: &str) -> usize {
     if fuzzy_old.is_empty() {
         // an all-whitespace oldText normalizes to empty; the split-count then
@@ -318,9 +323,150 @@ fn count_occurrences(fuzzy_content: &str, fuzzy_old: &str) -> usize {
     fuzzy_content.split(fuzzy_old).count() - 1
 }
 
-/// Normalize text for fuzzy matching, pi's `normalizeForFuzzyMatch`: strip
+/// 1-based line number of every occurrence of `needle` in `base` — the
+/// "which of the N copies did you mean" anchors a duplicate-match error
+/// names instead of leaving the model to re-derive them.
+fn occurrence_lines(base: &str, needle: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    if needle.is_empty() {
+        return out;
+    }
+    let mut offset = 0usize;
+    while let Some(found) = base[offset..].find(needle) {
+        let at = offset + found;
+        out.push(base[..at].matches('\n').count() + 1);
+        offset = at + needle.len();
+    }
+    out
+}
+
+/// Where the text the edit missed almost is: a line-anchored nearest-region
+/// search. Each needle line finds its best matching file line (Sørensen–Dice
+/// over character bigrams); every file line then accumulates the scores of
+/// the anchors that would fall inside a window starting there, and the
+/// strongest window is reported with its lines so the next oldText can be
+/// corrected in one round instead of re-deriving the region by reading the
+/// file again. Best-effort: `None` on huge files or when no line pair
+/// resembles at all — a confident wrong hint is worse than none.
+fn nearest_region_hint(content: &str, old: &str) -> Option<String> {
+    const MAX_HINT_CHARS: usize = 400_000;
+    const MAX_HINT_LINES: usize = 20_000;
+    const MIN_MEAN_SCORE: f64 = 0.35;
+    if content.len() > MAX_HINT_CHARS || content.matches('\n').count() + 1 > MAX_HINT_LINES {
+        return None;
+    }
+    let mut old_lines: Vec<&str> = old.split('\n').collect();
+    if old_lines.last().is_some_and(|l| l.is_empty()) {
+        old_lines.pop();
+    }
+    old_lines.retain(|l| !l.trim().is_empty());
+    if old_lines.is_empty() {
+        return None;
+    }
+    let mut content_lines: Vec<&str> = content.split('\n').collect();
+    if content_lines.last().is_some_and(|l| l.is_empty()) {
+        // a trailing newline is a terminator, not an eighth line
+        content_lines.pop();
+    }
+    let window = old_lines.len().min(content_lines.len());
+    let old_sets: Vec<Vec<u64>> = old_lines.iter().map(|l| line_bigrams(l)).collect();
+    let content_sets: Vec<Vec<u64>> = content_lines.iter().map(|l| line_bigrams(l)).collect();
+    // anchor[i] = (best content line for old line i, its dice score)
+    let mut anchors: Vec<(usize, f64)> = Vec::with_capacity(old_lines.len());
+    for set in &old_sets {
+        let mut best = (0usize, 0.0f64);
+        for (j, other) in content_sets.iter().enumerate() {
+            let score = dice(set, other);
+            if score > best.1 {
+                best = (j, score);
+            }
+        }
+        anchors.push(best);
+    }
+    // score(w) = the anchors inside window w; via an offset array so the
+    // sweep stays linear
+    let last_start = content_lines.len() - window;
+    let mut scores = vec![0.0f64; last_start + 2];
+    for (line, score) in &anchors {
+        let lo = line.saturating_sub(window - 1).min(last_start);
+        let hi = (*line).min(last_start);
+        scores[lo] += score;
+        scores[hi + 1] -= score;
+    }
+    let mut best = (0usize, f64::MIN);
+    let mut running = 0.0f64;
+    for (w, add) in scores.iter().enumerate().take(last_start + 1) {
+        running += add;
+        if running > best.1 {
+            best = (w, running);
+        }
+    }
+    if best.1 / (old_lines.len() as f64) < MIN_MEAN_SCORE {
+        return None;
+    }
+    let start = best.0;
+    let end = start + window;
+    let shown: Vec<String> = content_lines[start..end]
+        .iter()
+        .take(6)
+        .map(|l| {
+            let clipped: String = l.chars().take(200).collect();
+            clipped
+        })
+        .collect();
+    let more = usize::from(end - start > 6);
+    Some(format!(
+        "The closest matching region is line{} {}–{} of {}:\n{}{}",
+        if window == 1 { "" } else { "s" },
+        start + 1,
+        end,
+        content_lines.len(),
+        shown.join("\n"),
+        if more == 1 { "\n…" } else { "" }
+    ))
+}
+
+/// Sorted character-bigram hashes of a line, for the dice similarity below.
+fn line_bigrams(line: &str) -> Vec<u64> {
+    let mut out: Vec<u64> = line
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c as u64)
+        .collect::<Vec<_>>()
+        .windows(2)
+        .map(|pair| pair[0] * 0x1_0000_0000 + pair[1])
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// Sørensen–Dice over two sorted bigram lists: shared bigrams over mean
+/// length. Single-char lines have no bigrams; an exact equal pair scores 1,
+/// disjoint pairs 0.
+fn dice(a: &[u64], b: &[u64]) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return f64::from(a.len() == b.len());
+    }
+    let mut shared = 0usize;
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                shared += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    (2.0 * shared as f64 / (a.len() + b.len()) as f64).min(1.0)
+}
+
+/// Normalize text for fuzzy matching, strip
 /// trailing whitespace per line, fold smart quotes, dashes and special spaces
-/// to ASCII. Where pi runs full NFKC this folds the compatibility set that
+/// to ASCII. Full NFKC this folds the compatibility set that
 /// matters in source files — the fullwidth ASCII forms (U+FF01–U+FF5E, the
 /// CJK-input-method spelling of `！Ａｂｃ：`), which NFKC maps by a fixed
 /// offset — and leaves rarer compatibility chars (ligatures, circled digits)
@@ -349,7 +495,7 @@ fn normalize_for_fuzzy_match(text: &str) -> String {
         .join("\n")
 }
 
-/// `\r\n`/`\r` → `\n` (pi's `normalizeToLF`).
+/// `\r\n`/`\r` → `\n` .
 fn normalize_to_lf(text: &str) -> String {
     if !text.contains('\r') {
         return text.to_string();
@@ -357,7 +503,7 @@ fn normalize_to_lf(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// pi's `detectLineEnding`: CRLF wins when the first CRLF precedes the first
+/// CRLF wins when the first CRLF precedes the first
 /// bare LF (a CRLF implies an LF, so "LF only" is every other case).
 fn detect_line_ending(content: &str) -> &'static str {
     match (content.find("\r\n"), content.find('\n')) {
@@ -366,7 +512,7 @@ fn detect_line_ending(content: &str) -> &'static str {
     }
 }
 
-/// pi's `restoreLineEndings`: the whole file takes its dominant ending back.
+/// the whole file takes its dominant ending back.
 fn restore_line_endings(text: &str, ending: &str) -> String {
     if ending == "\r\n" {
         text.replace('\n', "\r\n")
@@ -375,7 +521,7 @@ fn restore_line_endings(text: &str, ending: &str) -> String {
     }
 }
 
-/// Lines with their trailing `\n` kept (the last may lack one) — pi's
+/// Lines with their trailing `\n` kept (the last may lack one) — the
 /// `splitLinesWithEndings`.
 fn split_lines_with_endings(content: &str) -> Vec<&str> {
     let mut lines = Vec::new();
@@ -403,7 +549,7 @@ fn line_spans(content: &str) -> Vec<(usize, usize)> {
     spans
 }
 
-/// The line range one replacement actually touches (pi's
+/// The line range one replacement actually touches (the
 /// `getReplacementLineRange`): from the line holding the match start through
 /// the line holding its end.
 fn replacement_line_range(
@@ -425,7 +571,7 @@ fn replacement_line_range(
     Ok((start_line, end_line + 1))
 }
 
-/// pi's `applyReplacementsPreservingUnchangedLines`: replacements were matched
+/// replacements were matched
 /// in fuzzy space, but the file only takes the lines they touch from that
 /// space — every other line is copied back verbatim, so a fuzzy hit cannot
 /// silently re-whitespace the whole file. `original` and `base` (`base` =
@@ -484,8 +630,13 @@ fn preserve_unchanged_lines(
     Ok(out)
 }
 
-fn not_found_error(path: &Path, edit_index: usize, total_edits: usize) -> String {
-    if total_edits == 1 {
+fn not_found_error(
+    path: &Path,
+    edit_index: usize,
+    total_edits: usize,
+    hint: Option<&str>,
+) -> String {
+    let mut out = if total_edits == 1 {
         format!(
             "Could not find the exact text in {}. The old text must match exactly including all \
              whitespace and newlines.",
@@ -497,7 +648,12 @@ fn not_found_error(path: &Path, edit_index: usize, total_edits: usize) -> String
              all whitespace and newlines.",
             path.display()
         )
+    };
+    if let Some(hint) = hint {
+        out.push_str("\n\n");
+        out.push_str(hint);
     }
+    out
 }
 
 fn duplicate_error(
@@ -505,18 +661,33 @@ fn duplicate_error(
     edit_index: usize,
     total_edits: usize,
     occurrences: usize,
+    lines: &[usize],
 ) -> String {
+    let where_at = if lines.is_empty() {
+        String::new()
+    } else {
+        let numbered: Vec<String> = lines.iter().take(12).map(|l| l.to_string()).collect();
+        let more = usize::from(lines.len() > 12);
+        format!(
+            " (at line{} {}{})",
+            if lines.len() == 1 { "" } else { "s" },
+            numbered.join(", "),
+            if more == 1 { "…" } else { "" }
+        )
+    };
     if total_edits == 1 {
         format!(
-            "Found {occurrences} occurrences of the text in {}. The text must be unique. Please \
+            "Found {occurrences} occurrences of the text in {}{}. The text must be unique. Please \
              provide more context to make it unique.",
-            path.display()
+            path.display(),
+            where_at
         )
     } else {
         format!(
-            "Found {occurrences} occurrences of edits[{edit_index}] in {}. Each oldText must be \
+            "Found {occurrences} occurrences of edits[{edit_index}] in {}{}. Each oldText must be \
              unique. Please provide more context to make it unique.",
-            path.display()
+            path.display(),
+            where_at
         )
     }
 }

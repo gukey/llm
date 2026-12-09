@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""repeat-guard — loop hygiene as a resident llm extension (dsh-style guard).
+"""repeat-guard — loop hygiene as a resident yak extension (a loop guard).
 
-Copy to ~/.llm/extensions/repeat-guard.py, chmod +x, /reload. It mounts no
+Copy to ~/.yak/extensions/repeat-guard.py, chmod +x, /reload. It mounts no
 tools and no commands; it subscribes to two events and denies the call that
 keeps a stuck loop alive:
 
@@ -12,7 +12,7 @@ keeps a stuck loop alive:
                the call is denied and the reason (the reminder) reaches the
                model as the tool's error result
 
-The core loop runs unbounded (pi's shape) and ships no repeat guard of its
+The core loop runs unbounded (the reference's shape) and ships no repeat guard of its
 own: a stuck loop is compaction's business, and a model that genuinely needs
 a hard stop gets one here — as an extension, where the threshold and the
 remedy are yours to edit.

@@ -1,11 +1,9 @@
 //! HTTP plumbing: POST with SSE streaming, idle timeout, classified retries.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-use ureq::ResponseExt;
 
 pub fn request_interrupt() {
     crate::platform::interrupt::request();
@@ -44,6 +42,8 @@ pub enum Event {
         id: Option<String>,
         fragment: String,
     },
+    /// Latest cumulative usage for the current request, even if it later fails.
+    Usage(Usage),
     /// stream finished; carries token usage if reported and why the model
     /// stopped
     Done {
@@ -64,8 +64,9 @@ pub struct Usage {
     pub cached: u64,
     /// input tokens written into the provider's prompt cache, when the two
     /// halves are reported separately (Anthropic
-    /// `cache_creation_input_tokens`). Also a subset of `input`; kept apart
-    /// from `cached` because it is what a later event carrying only
+    /// `cache_creation_input_tokens`, OpenRouter-compatible
+    /// `prompt_tokens_details.cache_write_tokens`). Also a subset of `input`;
+    /// kept apart from `cached` because it is what a later event carrying only
     /// `input_tokens` has to fold back in, and because a write is not a read.
     pub cached_write: u64,
 }
@@ -114,7 +115,9 @@ pub enum StopReason {
 pub struct HttpRequest {
     pub url: String,
     pub headers: Vec<(String, String)>,
-    pub body: String,
+    /// Shared, not owned: the attempt worker needs `'static`, and the body
+    /// can be tens of MB — an `Arc` keeps every retry from memcpy-ing it.
+    pub body: std::sync::Arc<String>,
 }
 
 #[derive(Debug)]
@@ -139,8 +142,8 @@ impl HttpError {
 
     /// What went wrong, as far as the status and body say. The class decides
     /// retryability: transport failures and rate limits get another chance,
-    /// auth and bad requests never do (codex-shaped taxonomy, lean on
-    /// purpose — pi-spirited).
+    /// auth and bad requests never do (deliberately lean taxonomy, lean on
+    /// purpose — the reference-spirited).
     fn class(&self) -> Class {
         match self.status {
             0 => {
@@ -204,11 +207,11 @@ impl Class {
 }
 
 /// Bodies across providers that all mean "the prompt does not fit". The list
-/// is pi's (`packages/ai/src/utils/overflow.ts`) — every entry is provider or
+/// keeps every entry is provider or
 /// gateway wording seen in the wild, translated to the substring tests a
-/// regex-free build can run (pi's `\\d` shaping only narrowed matches the
+/// regex-free build can run (the `\d` shaping only narrowed matches the
 /// words already name). Second element: a needle that must also appear, for
-/// the patterns pi anchors on both sides.
+/// the patterns anchored on both sides.
 const OVERFLOW_NEEDLES: &[(&str, Option<&str>)] = &[
     ("prompt is too long", None),                       // Anthropic
     ("request_too_large", None),                        // Anthropic 413
@@ -232,15 +235,15 @@ const OVERFLOW_NEEDLES: &[(&str, Option<&str>)] = &[
     ("prompt too long", None),                          // Ollama
     ("range of input length should be", None),          // DashScope/Qwen
     ("context_length_exceeded", None),                  // generic
-    ("context length exceeded", None), // generic (pi: context[_ ]length[_ ]exceeded)
-    ("exceed context limit", None),    // generic
-    ("too many tokens", None),         // generic (the exclusions keep throttling out)
-    ("token limit exceeded", None),    // generic
+    ("context length exceeded", None),                  // generic
+    ("exceed context limit", None),                     // generic
+    ("too many tokens", None), // generic (the exclusions keep throttling out)
+    ("token limit exceeded", None), // generic
 ];
 
 fn context_too_large(message: &str) -> bool {
     let m = message.to_lowercase();
-    // pi's non-overflow exclusions run first: throttling and rate-limit texts
+    // non-overflow exclusions run first: throttling and rate-limit texts
     // also speak of token counts (Bedrock wraps "too many tokens" in a
     // ThrottlingException), and a throttle must retry, not compact
     if m.contains("rate limit")
@@ -291,7 +294,7 @@ impl std::fmt::Display for HttpError {
 }
 
 /// Per-request retry budget. Connection failures get their own, larger
-/// counter with a longer backoff (codex's split): a dead network is worth
+/// counter with a longer backoff: a dead network is worth
 /// waiting out, a flaky 5xx is not. The connection budget is still bounded
 /// for an attended terminal — six attempts top out around three minutes of
 /// automatic fighting, then the error surfaces and a human decides; every
@@ -311,9 +314,9 @@ impl Retry {
     }
 
     /// Whether to try again after `e`, and how long to wait. `None` gives
-    /// up. Stream drops are in the retryable set because `post_sse` refuses
-    /// to resend once any output was handed out — the guard lives there,
-    /// where "emitted" is known.
+    /// up. Buffered JSON bodies may retry a read failure because nothing has
+    /// been handed out; post_sse instead returns every stream failure to its
+    /// caller before consulting this policy.
     fn next(&mut self, e: &HttpError) -> Option<Duration> {
         let class = e.class();
         if !matches!(
@@ -434,32 +437,12 @@ pub fn short_agent() -> &'static ureq::Agent {
     })
 }
 
-/// A longer-timeout variant for the webfetch tool: pages download slowly and
-/// a 10s ceiling cuts real content off mid-read; probes stay on
-/// `short_agent` so a dead host still fails fast there.
-pub fn fetch_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        mk_agent(
-            Duration::from_secs(5),
-            Duration::from_secs(10),
-            Duration::from_secs(30),
-        )
-    })
-}
-
-/// POST and hand each SSE `data:` line (with its `event:` type) to the
-/// caller's parser. Retryable failures (transport, 429 with its Retry-After,
-/// 5xx) resend with jittered backoff; a stream that already handed output to
-/// the user never resends transparently — replaying it would duplicate the
-/// answer — so mid-stream drops surface as errors instead. `handed` is the
-/// caller-owned record of visible output (text/reasoning/tool deltas): the
-/// first SSE event alone does not count, a drop before any real output can
-/// still be retried safely.
+/// POST and parse SSE frames until the callback returns true or HTTP EOF.
+/// Retry connection/HTTP failures before streaming starts. Stream failures
+/// return immediately: only the caller may replay or continue a response.
 pub fn post_sse(
     req: &HttpRequest,
-    handed: &std::sync::atomic::AtomicBool,
-    mut on_data: impl FnMut(&str, &str),
+    mut on_data: impl FnMut(&str, &str) -> bool,
 ) -> Result<(), HttpError> {
     let a = agent();
     let mut retry = Retry::new();
@@ -468,13 +451,14 @@ pub fn post_sse(
         if interrupted() {
             return Err(HttpError::new(0, "interrupted"));
         }
-        let result = send_sse(a, req, &mut |ev, data| {
-            on_data(ev, data);
-        });
+        let result = send_sse(a, req, &mut on_data);
         match result {
             Ok(()) => return Ok(()),
             Err(e) => {
-                if handed.load(std::sync::atomic::Ordering::Relaxed) && e.class() == Class::Stream {
+                // The agent owns the bounded stream-recovery budget. Retrying
+                // here as well multiplies silent waits and leaks parser state
+                // from one attempt into the next.
+                if e.class() == Class::Stream {
                     return Err(e);
                 }
                 let Some(delay) = next_delay(&mut retry, &e) else {
@@ -492,36 +476,91 @@ pub fn post_sse(
 fn send_sse(
     agent: &'static ureq::Agent,
     req: &HttpRequest,
-    on_data: &mut impl FnMut(&str, &str),
+    on_data: &mut impl FnMut(&str, &str) -> bool,
 ) -> Result<(), HttpError> {
     let response = send_raw_interruptible_flag(agent, req, crate::platform::interrupt::flag())?;
-    let reader = BufReader::new(response.into_body().into_reader());
+    read_sse(
+        response.into_body().into_reader(),
+        on_data,
+        STREAM_IDLE_TIMEOUT,
+    )
+}
+
+enum StreamRead {
+    Bytes(Instant),
+    Line(Result<String, String>),
+}
+
+/// Record transport activity before line buffering: a split SSE line still
+/// counts as a live connection, including a split UTF-8 character.
+struct ActiveReader<R> {
+    inner: R,
+    tx: std::sync::mpsc::Sender<StreamRead>,
+}
+
+impl<R: Read> Read for ActiveReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        if count > 0 {
+            self.tx
+                .send(StreamRead::Bytes(Instant::now()))
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stream reader closed")
+                })?;
+        }
+        Ok(count)
+    }
+}
+
+fn read_sse(
+    reader: impl Read + Send + 'static,
+    on_data: &mut impl FnMut(&str, &str) -> bool,
+    idle_timeout: Duration,
+) -> Result<(), HttpError> {
     // the blocking read lives on its own thread while this loop polls the
     // interrupt flag between 100ms slices — a silent server (long thinking
     // stretches, a hung connection) interrupts at once instead of waiting
     // for the next SSE line, and a stream silent past the idle window is
     // declared dead however long the generation might have been
-    let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Wait for the consumer after each line. Once a terminal frame is
+    // parsed, dropping proceed closes the reader before another blocking
+    // read, even if the peer never closes its HTTP body.
+    let (proceed, next_line) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        let reader = BufReader::new(ActiveReader {
+            inner: reader,
+            tx: tx.clone(),
+        });
         for line in reader.lines() {
-            if tx.send(line.map_err(|e| e.to_string())).is_err() {
+            if tx
+                .send(StreamRead::Line(line.map_err(|e| e.to_string())))
+                .is_err()
+            {
+                break;
+            }
+            if next_line.recv().is_err() {
                 break;
             }
         }
     });
-    let mut event_type = String::new();
+    let mut frame = SseFrame::default();
     let mut last_byte = Instant::now();
     loop {
+        if interrupted() {
+            return Err(HttpError::new(0, "interrupted"));
+        }
         let line = match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(line) => {
-                last_byte = Instant::now();
-                line
+            Ok(StreamRead::Bytes(received)) => {
+                last_byte = received;
+                continue;
             }
+            Ok(StreamRead::Line(line)) => line,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if interrupted() {
                     return Err(HttpError::new(0, "interrupted"));
                 }
-                if last_byte.elapsed() >= STREAM_IDLE_TIMEOUT {
+                if last_byte.elapsed() >= idle_timeout {
                     return Err(HttpError::new(
                         0,
                         format!(
@@ -532,25 +571,57 @@ fn send_sse(
                 }
                 continue;
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                frame.flush(&mut |ev, data| {
+                    on_data(ev, data);
+                });
+                return Ok(());
+            }
         };
         if interrupted() {
             return Err(HttpError::new(0, "interrupted"));
         }
         let line = line.map_err(|e| HttpError::new(0, format!("stream: {e}")))?;
-        if line.is_empty() {
-            event_type.clear();
-            continue;
+        let mut finished = false;
+        frame.line(&line, &mut |ev, data| {
+            finished = on_data(ev, data);
+        });
+        if finished {
+            return Ok(());
         }
-        let (field, value) = match line.split_once(':') {
-            Some((f, v)) => (f.trim(), v.trim_start()),
-            None => continue,
-        };
+        let _ = proceed.send(());
+    }
+}
+
+/// SSE fields belong to one event until a blank line. Keep data whitespace
+/// intact except for the single optional space after the colon.
+#[derive(Default)]
+struct SseFrame {
+    event: String,
+    data: Vec<String>,
+}
+
+impl SseFrame {
+    fn line(&mut self, line: &str, on_data: &mut impl FnMut(&str, &str)) {
+        if line.is_empty() {
+            self.flush(on_data);
+            return;
+        }
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
         match field {
-            "event" => event_type = value.to_string(),
-            "data" => on_data(&event_type, value),
+            "event" => self.event = value.to_string(),
+            "data" => self.data.push(value.to_string()),
             _ => {}
         }
+    }
+
+    fn flush(&mut self, on_data: &mut impl FnMut(&str, &str)) {
+        if !self.data.is_empty() {
+            on_data(&self.event, &self.data.join("\n"));
+        }
+        self.event.clear();
+        self.data.clear();
     }
 }
 
@@ -565,10 +636,11 @@ pub fn post_json(req: &HttpRequest) -> Result<String, HttpError> {
         // the whole attempt (send + body read) runs on the worker: a body
         // read stalled by a dead peer would otherwise hang to the global
         // ceiling with the interrupt flag unreachable, same as the dial
+        // (identical every retry: built once, shared via the body `Arc`)
         let owned = HttpRequest {
             url: req.url.clone(),
             headers: req.headers.clone(),
-            body: req.body.clone(),
+            body: std::sync::Arc::clone(&req.body),
         };
         let result = attempt_interruptible(crate::platform::interrupt::flag(), move || {
             send_raw(a, &owned).and_then(|r| {
@@ -600,7 +672,7 @@ pub fn post_json(req: &HttpRequest) -> Result<String, HttpError> {
 pub fn identity_headers() -> Vec<(String, String)> {
     vec![(
         "user-agent".to_string(),
-        format!("llm/{}", env!("CARGO_PKG_VERSION")),
+        format!("yak/{}", env!("CARGO_PKG_VERSION")),
     )]
 }
 
@@ -652,7 +724,7 @@ fn send_raw_interruptible_flag(
     let owned = HttpRequest {
         url: req.url.clone(),
         headers: req.headers.clone(),
-        body: req.body.clone(),
+        body: std::sync::Arc::clone(&req.body),
     };
     attempt_interruptible(flag, move || send_raw(agent, &owned))
 }
@@ -665,7 +737,7 @@ fn send_raw(
     for (k, v) in req.headers.iter().chain(identity_headers().iter()) {
         request = request.header(k, v);
     }
-    let response = request.send(&req.body).map_err(map_error)?;
+    let response = request.send(req.body.as_str()).map_err(map_error)?;
     let status = response.status().as_u16();
     if status >= 400 {
         // keep what bug reports need: the body, the server's retry hint and
@@ -806,78 +878,115 @@ fn get_blocking(
     Ok((buf, content_type))
 }
 
-/// A fetched web page, decoded to text: the final URL (after redirects),
-/// the bare mime type, and the UTF-8 body.
-pub struct FetchedPage {
-    pub url: String,
-    pub content_type: String,
-    pub body: String,
-}
-
-/// Download ceiling for the webfetch tool: the tool result itself is cut to
-/// the shared line/byte/token limits before it reaches the model, and HTML
-/// stripping only shrinks, so 2MB of raw body is generous — a size-limited
-/// read keeps memory bounded while the body streams in.
-const FETCH_DOWNLOAD_MAX_BYTES: usize = 2 * 1024 * 1024;
-
-/// GET with the short-timeout agent for the agent's webfetch tool: follows
-/// redirects, carries the final URL and mime type, and decodes to UTF-8 —
-/// a binary body (image/pdf/audio/…) errors naming its content type instead
-/// of producing garbage text. Fails fast instead of hanging a task.
-pub fn fetch_page(url: &str) -> Result<FetchedPage, String> {
-    // same interruptible shape as get_with, short-agent flavored: the 10s
-    // global timeout bounds a dead fetch, the worker poll bounds a ctrl-c
-    let owned = url.to_string();
-    attempt_interruptible(crate::platform::interrupt::flag(), move || {
-        fetch_page_blocking(fetch_agent(), &owned)
-    })
-    .map_err(|e| e.to_string())
-}
-
-/// The blocking body of `fetch_page`, running on its worker thread.
-fn fetch_page_blocking(agent: &'static ureq::Agent, url: &str) -> Result<FetchedPage, HttpError> {
-    let mut request = agent.get(url);
-    for (k, v) in identity_headers() {
-        request = request.header(k, v);
-    }
-    let resp = request
-        .call()
-        .map_err(|e| HttpError::new(0, format!("Failed to fetch {url}: {e}")))?;
-    let status = resp.status().as_u16();
-    if status >= 400 {
-        return Err(HttpError::new(
-            0,
-            format!("Failed to fetch {url}: HTTP {status}"),
-        ));
-    }
-    let final_url = resp.get_uri().to_string();
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .map(|c| c.split(';').next().unwrap_or(c).trim().to_string())
-        .unwrap_or_default();
-    let buf = read_capped(
-        resp.into_body().into_reader(),
-        FETCH_DOWNLOAD_MAX_BYTES,
-        url,
-    )?;
-    let body = String::from_utf8(buf).map_err(|_| {
-        HttpError::new(
-            0,
-            format!("Failed to read {url}: non-UTF-8 body (content-type: {content_type})"),
-        )
-    })?;
-    Ok(FetchedPage {
-        url: final_url,
-        content_type,
-        body,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_frame_releases_the_body_reader() {
+        struct HeldBody {
+            data: std::io::Cursor<Vec<u8>>,
+            release: std::sync::mpsc::Receiver<()>,
+            dropped: std::sync::mpsc::Sender<()>,
+        }
+        impl Read for HeldBody {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.data.read(buf)?;
+                if count == 0 {
+                    let _ = self.release.recv_timeout(Duration::from_secs(3));
+                }
+                Ok(count)
+            }
+        }
+        impl Drop for HeldBody {
+            fn drop(&mut self) {
+                let _ = self.dropped.send(());
+            }
+        }
+        let (release, wait) = std::sync::mpsc::channel();
+        let (dropped, observe) = std::sync::mpsc::channel();
+        let reader = HeldBody {
+            data: std::io::Cursor::new(b"data: [DONE]\n\n".to_vec()),
+            release: wait,
+            dropped,
+        };
+        assert!(
+            read_sse(
+                reader,
+                &mut |_, data| data == "[DONE]",
+                Duration::from_secs(2)
+            )
+            .is_ok()
+        );
+        let closed = observe.recv_timeout(Duration::from_secs(1)).is_ok();
+        let _ = release.send(());
+        assert!(closed, "the worker kept reading an already completed body");
+    }
+
+    #[test]
+    fn partial_sse_lines_keep_the_stream_alive() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            // A single line takes over a second, but bytes (including a
+            // split UTF-8 character) keep arriving inside the idle window.
+            for byte in "data: 你好\n\n".as_bytes() {
+                conn.write_all(&[*byte]).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let reader = std::net::TcpStream::connect(addr).unwrap();
+        let mut events = Vec::new();
+        let result = read_sse(
+            reader,
+            &mut |_, data| {
+                events.push(data.to_owned());
+                true
+            },
+            Duration::from_millis(500),
+        );
+        server.join().unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(events, vec!["你好"]);
+    }
+
+    #[test]
+    fn a_silent_stream_still_times_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let reader = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let error = read_sse(reader, &mut |_, _| false, Duration::from_millis(100)).unwrap_err();
+        assert!(error.to_string().starts_with("stream idle "));
+    }
+
+    #[test]
+    fn sse_fields_preserve_spaces_and_reset_between_events() {
+        let mut frame = SseFrame::default();
+        let mut events = Vec::new();
+        let mut emit = |event: &str, data: &str| events.push((event.to_string(), data.to_string()));
+        for line in [
+            "event: custom",
+            ": ping",
+            "data:  spaced",
+            "data",
+            "",
+            "event: ignored",
+            "",
+            "data: next",
+            "",
+        ] {
+            frame.line(line, &mut emit);
+        }
+        assert_eq!(
+            events,
+            vec![
+                ("custom".into(), " spaced\n".into()),
+                ("".into(), "next".into())
+            ]
+        );
+    }
 
     /// The one place a new `Usage` field has to be taught to the session
     /// totals: three call sites used to add the same three fields by hand.
@@ -931,7 +1040,7 @@ mod tests {
         let h = identity_headers();
         assert_eq!(h.len(), 1);
         assert_eq!(h[0].0, "user-agent");
-        assert!(h[0].1.starts_with("llm/"));
+        assert!(h[0].1.starts_with("yak/"));
     }
 
     #[test]
@@ -988,7 +1097,7 @@ mod tests {
 
     #[test]
     fn context_overflow_matches_provider_wordings_and_skips_throttling() {
-        // pi's overflow.ts corpus, one entry per provider family
+        // the corpus, one entry per provider family
         for body in [
             "This endpoint's maximum context length is 64000 tokens. However, you requested about 100000 tokens",
             "Requested token count exceeds the model's maximum context length of 131072 tokens",
@@ -1026,12 +1135,55 @@ mod tests {
         let req = HttpRequest {
             url: "http://127.0.0.1:9/v1/chat/completions".into(),
             headers: vec![],
-            body: "{}".into(),
+            body: std::sync::Arc::new("{}".to_string()),
         };
         let e = send_raw_interruptible_flag(agent(), &req, &flag).unwrap_err();
         assert_eq!(e.class(), Class::Interrupted);
         let g = get_with_flag(agent(), "http://127.0.0.1:9/x", &flag).unwrap_err();
         assert!(g.contains("interrupted"), "{g}");
+    }
+
+    #[test]
+    fn sse_transport_does_not_retry_a_broken_body() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            crate::core::testutil::read_request(&mut connection);
+            connection.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\nConnection: close\r\n\r\n").unwrap();
+            drop(connection);
+            listener.set_nonblocking(true).unwrap();
+            let mut hits = 1;
+            while matches!(wait.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                match listener.accept() {
+                    Ok((mut connection, _)) => {
+                        crate::core::testutil::read_request(&mut connection);
+                        connection.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\ndata: [DONE]\n\n").unwrap();
+                        hits += 1;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            }
+            hits
+        });
+        let request = HttpRequest {
+            url: format!("http://{address}/stream"),
+            headers: vec![],
+            body: std::sync::Arc::new("{}".to_string()),
+        };
+        let result = post_sse(&request, |_, data| data == "[DONE]");
+        release.send(()).unwrap();
+        assert_eq!(
+            server.join().unwrap(),
+            1,
+            "stream recovery must have only one owner"
+        );
+        assert!(result.unwrap_err().to_string().starts_with("stream: "));
     }
 
     #[test]

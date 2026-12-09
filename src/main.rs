@@ -1,4 +1,4 @@
-//! llm — a minimal terminal coding harness in Rust (pi-shaped).
+//! yak — a plugin-based harness for LLMs in Rust.
 
 mod agent;
 mod b64;
@@ -10,22 +10,28 @@ mod providers;
 mod read;
 mod term;
 mod theme;
-mod yaml;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const ABOUT: &str = "\
-Access Large Language Models from the command-line
+A plugin-based harness for LLMs in Rust
 
 Usage:
-  llm [flags] [PROMPT]
+  yak [flags] [PROMPT]
 
-Bare `llm` opens an interactive agent session; `llm \"task\"` runs the
-agent once with tools.
+Bare `yak` opens an interactive session; `yak \"task\"` runs one
+agentic task with tools.
 
 Available commands:
-  export     Export a conversation as markdown (also: /export)
-  install    Install a git package (also: remove, list)
+  export      Export a conversation as markdown (also: /export)
+  threads     List recent conversations (--all, --json, -n N)
+  -l, --list  That same list without the subcommand
+
+Notable flags:
+  --rpc          Long-lived JSONL control mode (commands in, events out)
+  --json         One task as a JSON event stream
+  -r, --resume   Browse past sessions and continue one
+  -S, --session  Continue the session with the given ID
 
 Flags:
   -h, --help      Show this message and exit
@@ -35,7 +41,7 @@ Flags:
 fn main() {
     crate::platform::init_console();
     // SIGPIPE stays ignored (the std default): a broken pipe or socket — a
-    // dead extension child, a provider that hung up, `llm logs | head` —
+    // dead extension child, a provider that hung up, `yak logs | head` —
     // surfaces as a write error instead of killing the process silently.
     // The one user-visible case, output into a closed shell pipe, panics
     // inside print!/eprint!; the hook below exits quietly on it, which is
@@ -56,7 +62,7 @@ fn main() {
 fn dispatch(argv: &[String]) -> i32 {
     match argv.first().map(String::as_str) {
         Some("--version" | "-v") => {
-            println!("llm, version {VERSION}");
+            println!("yak, version {VERSION}");
             0
         }
         Some("--help" | "-h" | "help") => {
@@ -64,11 +70,22 @@ fn dispatch(argv: &[String]) -> i32 {
             0
         }
         Some("export") => commands::export::run(argv),
-        Some("install") | Some("remove") | Some("uninstall") | Some("list") => {
-            commands::pkg::run(argv)
+        Some("threads") => commands::threads::run(argv),
+        // `-l`/`--list` is `threads`: the one list, reachable without a
+        // subcommand. Its own flags still parse, so `-l --json` and `-l -a`
+        // read as the `threads` command they are
+        Some("-l" | "--list") => {
+            let mut rest = vec!["threads".to_string()];
+            rest.extend(argv.iter().skip(1).cloned());
+            commands::threads::run(&rest)
         }
-        // anything else (flags or plain text) is the agent: bare `llm` on a
-        // terminal is the interactive REPL, text and pipes are one-shot tasks
+        // the long-lived control mode: routes before the agent's own flag
+        // table so its stdin belongs to the protocol, never to a piped
+        // prompt
+        _ if argv.iter().any(|a| a == "--rpc") => commands::rpc::run(argv),
+        // everything else (a flag, a plain word or text) is the agent: bare
+        // `yak` on a terminal is the interactive REPL, text and pipes are
+        // one-shot tasks
         _ => commands::agent::run(argv),
     }
 }

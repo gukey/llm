@@ -3,28 +3,337 @@ use super::*;
 /// Discovered extension entries, split by form: resident executables
 /// (spawned once, speaking the protocol) and manifest script tools (one
 /// comment header on any script in any language; the host runs the
-/// protocol around each call). Project wins by stem name across both.
+/// protocol around each call). Project wins by file stem or directory name
+/// across both.
+#[derive(Debug)]
 pub struct Discovered {
-    pub resident: Vec<PathBuf>,
+    pub resident: Vec<ResidentFile>,
     pub script_tools: Vec<crate::agent::ext::ExecToolSpec>,
+}
+
+/// One resident candidate: its file plus the optional sidecar manifest
+/// (`<stem>.yak.json`, or `main.yak.json` for directory entries) that
+/// declares version and an environment whitelist.
+#[derive(Debug)]
+pub struct ResidentFile {
+    /// File stem for single-file entries; full directory name otherwise.
+    pub name: String,
+    /// Directory `main.py` entries run through Python without an exec bit.
+    pub python: bool,
+    pub path: PathBuf,
+    /// the sidecar to fingerprint for `/reload`: the entry's own
+    /// `<stem>.yak.json` for single files, the directory's `main.yak.json`
+    /// for a directory entry — including one an `entry` declaration
+    /// selected, whose sidecar never follows the selected file's stem
+    pub sidecar: Option<PathBuf>,
+    pub manifest: Option<ExtManifest>,
+}
+
+/// The optional sidecar manifest beside an extension file: `<stem>.yak.json`
+/// in the same directory. Everything in it is opt-in — a file without one
+/// runs exactly as before, inheriting the full environment.
+#[derive(Clone, Debug, Default)]
+pub struct ExtManifest {
+    /// informational; `/status` and the banner show it as `stem@version`
+    pub version: Option<String>,
+    /// glob patterns (`*` wildcard) naming the environment variables the
+    /// extension may see; when present, the child gets a small baseline
+    /// (PATH, HOME, TMPDIR, LANG, TERM) plus the matches, and nothing else.
+    /// Absent = inherit the full environment, the historical behavior.
+    pub env: Option<Vec<String>>,
+    /// explicit launch: the program plus fixed arguments; the host appends
+    /// the entry file path (and the tool argument in argv mode) itself, no
+    /// shell parses anything. Present = this command launches the
+    /// extension, overriding the default Python launcher, a script header's
+    /// declared interpreter and automatic Rust compilation. Each token
+    /// expands `${ENV_VAR}` at parse time.
+    pub command: Option<Vec<String>>,
+    /// directory-only: the entry file the `main.yak.json` selects, relative
+    /// to the extension directory (nonempty, no `..`). Absent = the default
+    /// `main.py` / executable `main` / `main.exe` resolution.
+    pub entry: Option<String>,
+}
+
+impl ExtManifest {
+    /// Parse a sidecar. Unknown keys are ignored (forward compatibility);
+    /// wrong-typed known keys fail loudly — a manifest is a security
+    /// declaration, and guessing one into a weaker shape is wrong.
+    pub(super) fn parse(text: &str, path: &Path) -> Result<ExtManifest, String> {
+        let value: Value = serde_json::from_str(text)
+            .map_err(|e| format!("invalid manifest {}: {e}", path.display()))?;
+        let mut out = ExtManifest::default();
+        if let Some(v) = value.get("version") {
+            out.version = Some(
+                v.as_str()
+                    .ok_or_else(|| {
+                        format!("manifest {}: \"version\" must be a string", path.display())
+                    })?
+                    .to_string(),
+            );
+        }
+        if let Some(v) = value.get("env") {
+            let list = v.as_array().ok_or_else(|| {
+                format!(
+                    "manifest {}: \"env\" must be a list of variable-name patterns",
+                    path.display()
+                )
+            })?;
+            let mut patterns = Vec::new();
+            for item in list {
+                patterns.push(
+                    item.as_str()
+                        .ok_or_else(|| {
+                            format!(
+                                "manifest {}: \"env\" entries must be strings",
+                                path.display()
+                            )
+                        })?
+                        .to_string(),
+                );
+            }
+            out.env = Some(patterns);
+        }
+        if let Some(v) = value.get("command") {
+            let list = v.as_array().ok_or_else(|| {
+                format!(
+                    "manifest {}: \"command\" must be a list of strings",
+                    path.display()
+                )
+            })?;
+            if list.is_empty() {
+                return Err(format!(
+                    "manifest {}: \"command\" must not be empty",
+                    path.display()
+                ));
+            }
+            let mut tokens = Vec::with_capacity(list.len());
+            for item in list {
+                tokens.push(
+                    item.as_str()
+                        .ok_or_else(|| {
+                            format!(
+                                "manifest {}: \"command\" entries must be strings",
+                                path.display()
+                            )
+                        })?
+                        .to_string(),
+                );
+            }
+            // program first, expanded: an empty literal or a token that only
+            // held an unset variable is a launch that can never work
+            tokens[0] = crate::core::config::expand_env(&tokens[0]);
+            if tokens[0].trim().is_empty() {
+                return Err(format!(
+                    "manifest {}: \"command\" program must not be empty",
+                    path.display()
+                ));
+            }
+            for token in tokens[1..].iter_mut() {
+                *token = crate::core::config::expand_env(token);
+            }
+            out.command = Some(tokens);
+        }
+        if let Some(v) = value.get("entry") {
+            let s = v.as_str().ok_or_else(|| {
+                format!("manifest {}: \"entry\" must be a string", path.display())
+            })?;
+            if s.is_empty() {
+                return Err(format!(
+                    "manifest {}: \"entry\" must not be empty",
+                    path.display()
+                ));
+            }
+            // lexical validation only: extensions already run with full
+            // permissions, the shape just keeps the selection inside the
+            // extension's own directory
+            let relative = Path::new(s);
+            if relative.is_absolute() {
+                return Err(format!(
+                    "manifest {}: \"entry\" must be relative to the extension directory",
+                    path.display()
+                ));
+            }
+            for component in relative.components() {
+                match component {
+                    std::path::Component::ParentDir => {
+                        return Err(format!(
+                            "manifest {}: \"entry\" must not contain \"..\" components",
+                            path.display()
+                        ));
+                    }
+                    std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                        return Err(format!(
+                            "manifest {}: \"entry\" must be relative to the extension directory",
+                            path.display()
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            out.entry = Some(s.to_string());
+        }
+        Ok(out)
+    }
+}
+
+/// The sidecar manifest path for an extension file: `<stem>.yak.json`
+/// beside it. None when the stem is not representable (never in practice).
+pub(super) fn sidecar_path(path: &Path) -> Option<PathBuf> {
+    let stem = path.file_stem()?.to_str()?;
+    Some(path.with_file_name(format!("{stem}.yak.json")))
+}
+
+/// Read and parse a manifest at an explicit path. `Ok(None)` when absent;
+/// a malformed manifest fails loudly: it declares a security boundary, and
+/// half-applying one is worse than refusing the plugin.
+pub(super) fn read_manifest(path: &Path) -> Result<Option<ExtManifest>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read manifest {}: {e}", path.display())),
+    };
+    ExtManifest::parse(&text, path).map(Some)
+}
+
+/// Read and parse the sidecar manifest, if one sits beside the file.
+pub(super) fn sidecar_manifest(path: &Path) -> Result<Option<ExtManifest>, String> {
+    let Some(sidecar) = sidecar_path(path) else {
+        return Ok(None);
+    };
+    read_manifest(&sidecar)
+}
+
+/// A file's identity for incremental reload: (mtime secs, byte length) of
+/// the source plus (byte length, content hash) of its sidecar (zeros when
+/// absent). Equal fingerprints mean `/reload` keeps the running resident
+/// instead of respawning it. The sidecar is identified by content, not
+/// mtime: a same-length `command` edit within one timestamp tick must
+/// still reload, so the hash decides. The sidecar is explicit: a directory
+/// entry an `entry` declaration selected keeps the directory's
+/// `main.yak.json`, not a sidecar derived from the selected file's stem.
+pub(super) fn file_fingerprint_with(path: &Path, sidecar: Option<&Path>) -> (u64, u64, u64, u64) {
+    fn stat(p: &Path) -> (u64, u64) {
+        match std::fs::metadata(p) {
+            Ok(m) => (
+                m.modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+                m.len(),
+            ),
+            Err(_) => (0, 0),
+        }
+    }
+    // the sidecar is a small JSON file, so hashing it per reload is cheap;
+    // the source stays on stat alone (it can be arbitrarily large and its
+    // edits move its mtime)
+    fn content_hash(p: &Path) -> u64 {
+        match std::fs::read(p) {
+            Ok(bytes) => u64::from_le_bytes(
+                crate::core::sha256::digest(&bytes)[..8]
+                    .try_into()
+                    .expect("sha256 digest is 32 bytes"),
+            ),
+            Err(_) => 0,
+        }
+    }
+    let source = stat(path);
+    let sidecar = match sidecar {
+        Some(p) => match std::fs::metadata(p) {
+            Ok(m) => (m.len(), content_hash(p)),
+            Err(_) => (0, 0),
+        },
+        None => (0, 0),
+    };
+    (source.0, source.1, sidecar.0, sidecar.1)
+}
+
+/// Environment variables every extension sees even under a whitelist: a
+/// child that cannot find `PATH` or learn the terminal shape is broken,
+/// not contained.
+const ENV_BASELINE: &[&str] = &["PATH", "HOME", "TMPDIR", "LANG", "TERM"];
+
+/// `true` when `name` matches `pattern` (`*` matches any run of characters).
+pub(super) fn env_pattern_matches(pattern: &str, name: &str) -> bool {
+    fn inner(p: &[u8], s: &[u8]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => inner(&p[1..], s) || (!s.is_empty() && inner(p, &s[1..])),
+            (Some(&c), Some(&d)) if c == d => inner(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    inner(pattern.as_bytes(), name.as_bytes())
+}
+
+/// Apply the manifest's environment declaration to a child process. `None`
+/// (no declaration) inherits everything; `Some(patterns)` narrows the child
+/// to the baseline plus the variables the patterns name.
+pub(super) fn apply_env_filter(command: &mut std::process::Command, env: Option<&[String]>) {
+    let Some(patterns) = env else {
+        return;
+    };
+    command.env_clear();
+    for key in ENV_BASELINE {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    for (key, value) in std::env::vars_os() {
+        let Some(key) = key.to_str() else { continue };
+        if patterns.iter().any(|p| env_pattern_matches(p, key)) {
+            command.env(key, value);
+        }
+    }
+}
+
+/// The launch an explicit sidecar `command` builds: the declared program
+/// and its fixed arguments, with the entry file path appended — absolute
+/// (a relative discovered path resolves against the agent's working
+/// directory), so the argument survives whatever the launched program does
+/// with its cwd. The script argv argument, when there is one, is appended
+/// after this by the caller. No shell: every token reaches the child as
+/// argv; a bare program name resolves through the inherited `PATH`, a
+/// relative program path through the agent's working directory.
+pub(super) fn explicit_launch(command: &[String], entry: &Path) -> Result<Command, String> {
+    let (program, fixed) = command.split_first().expect("validated nonempty");
+    let entry = if entry.is_absolute() {
+        entry.to_path_buf()
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|e| format!("cannot resolve the working directory: {e}"))?;
+        cwd.join(entry)
+    };
+    let mut launch = Command::new(program);
+    launch.args(fixed);
+    launch.arg(entry);
+    Ok(launch)
 }
 
 /// Scan the home directories for extension files. `extensions.disabled`
 /// matches a file's stem and a script tool's declared name alike: a
 /// package file whose stem says nothing about its tools (or two scripts
-/// declaring the same name) can be disabled by either spelling.
-pub fn discover(cwd: &Path) -> Discovered {
+/// declaring the same name) can be disabled by either spelling. The
+/// config-derived inputs (`disabled` names, the fallback tool timeout)
+/// read once here, not once per candidate script.
+pub fn discover(cwd: &Path) -> Result<Discovered, String> {
     discover_in(
-        &discover_dirs(cwd),
+        &discover_dirs(cwd)?,
         &crate::core::config::disabled_extensions(),
+        crate::core::config::extension_tool_timeout().as_secs(),
     )
 }
 
 /// The scan itself over explicit homes, so a test points it at a scratch
-/// directory instead of the real `~/.llm` (the same seam `http.rs` gives
+/// directory instead of the real `~/.yak` (the same seam `http.rs` gives
 /// its interrupt flag); `cwd` only picks the homes, it plays no part in
 /// matching.
-pub(super) fn discover_in(dirs: &[PathBuf], disabled: &[String]) -> Discovered {
+pub(super) fn discover_in(
+    dirs: &[PathBuf],
+    disabled: &[String],
+    default_timeout: u64,
+) -> Result<Discovered, String> {
     let is_disabled = |name: &str| disabled.iter().any(|d| d == name);
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Discovered {
@@ -32,36 +341,176 @@ pub(super) fn discover_in(dirs: &[PathBuf], disabled: &[String]) -> Discovered {
         script_tools: Vec::new(),
     };
     for dir in dirs {
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            continue;
+        let rd = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "cannot read extension directory {}: {e}",
+                    dir.display()
+                ));
+            }
         };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
+        let mut entries = rd
+            .map(|entry| {
+                entry
+                    .map(|e| e.path())
+                    .map_err(|e| format!("cannot read entry in {}: {e}", dir.display()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|path| (!path.is_dir(), path.clone()));
+        for mut path in entries {
+            let directory = path.is_dir();
+            let name = if directory {
+                path.file_name()
+            } else {
+                path.file_stem()
+            }
+            .and_then(|s| s.to_str())
+            .map(str::to_string);
+            let Some(name) = name else { continue };
+            if is_disabled(&name) || seen.contains(&name) {
                 continue;
             }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if is_disabled(stem) || !seen.insert(stem.to_string()) {
+            // the sidecar manifests themselves are not extensions: they
+            // declare one, and must not claim the stem or shadow anything
+            if !directory
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".yak.json"))
+            {
                 continue;
             }
-            // a `--- llm-tool:` manifest header makes any script a tool —
+            let mut python = false;
+            // the entry's own sidecar: `<stem>.yak.json` beside a single
+            // file, `main.yak.json` for a directory entry — including one an
+            // `entry` declaration selected
+            let manifest: Option<ExtManifest>;
+            let sidecar: Option<PathBuf>;
+            let mut configured: Option<ExecToolSpec> = None;
+            if directory {
+                let dir_sidecar = path.join("main.yak.json");
+                let declared = read_manifest(&dir_sidecar)?;
+                match declared.as_ref().and_then(|m| m.entry.as_deref()) {
+                    Some(entry) => {
+                        let entry_path = path.join(entry);
+                        if entry_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.ends_with(".yak.json"))
+                        {
+                            return Err(format!(
+                                "extension {}: \"entry\" must not select the sidecar manifest {}",
+                                name,
+                                dir_sidecar.display()
+                            ));
+                        }
+                        if !entry_path.is_file() {
+                            return Err(format!(
+                                "extension {}: declared entry {entry:?} is missing or not a file",
+                                name
+                            ));
+                        }
+                        let commanded =
+                            declared.as_ref().and_then(|m| m.command.as_ref()).is_some();
+                        // an explicitly selected `main.py` keeps the default
+                        // Python launcher when no command overrides it
+                        python = !commanded && entry_path == path.join("main.py");
+                        let spec = exec_tool_manifest(&entry_path, default_timeout)?;
+                        if spec.is_none() && !commanded && !python && !is_executable(&entry_path) {
+                            return Err(format!(
+                                "extension {}: declared entry {entry:?} has no launch: no sidecar command, no tool manifest and not executable",
+                                name
+                            ));
+                        }
+                        configured = spec;
+                        path = entry_path;
+                    }
+                    None => {
+                        let source = path.join("main.py");
+                        let executable = path.join("main");
+                        if source.is_file() {
+                            path = source;
+                            python = true;
+                        } else if executable.is_file() && is_executable(&executable) {
+                            path = executable;
+                        } else {
+                            #[cfg(windows)]
+                            {
+                                let executable = path.join("main.exe");
+                                if !executable.is_file() {
+                                    continue;
+                                }
+                                path = executable;
+                            }
+                            #[cfg(not(windows))]
+                            continue;
+                        }
+                    }
+                }
+                manifest = declared;
+                sidecar = Some(dir_sidecar);
+            } else if !path.is_file() {
+                continue;
+            } else {
+                // read before the inert check: the command decides whether a
+                // non-executable file is still an extension, and `entry` is
+                // rejected outright — the key is directory-only
+                let declared = sidecar_manifest(&path)?;
+                if declared.as_ref().is_some_and(|m| m.entry.is_some()) {
+                    let sidecar = sidecar_path(&path).expect("stem representable");
+                    return Err(format!(
+                        "manifest {}: \"entry\" is only valid for a directory extension",
+                        sidecar.display()
+                    ));
+                }
+                manifest = declared;
+                sidecar = sidecar_path(&path);
+            }
+            // a `--- yak-tool:` manifest header makes any script a tool —
             // no exec bit needed (the host runs it through the declared
             // interpreter), which also makes the form work on Windows
-            if let Some(spec) = exec_tool_manifest(&path) {
+            let spec = match configured {
+                Some(spec) => Some(spec),
+                None => exec_tool_manifest(&path, default_timeout)?,
+            };
+            if spec.is_none()
+                && !python
+                && !is_executable(&path)
+                && manifest.as_ref().and_then(|m| m.command.as_ref()).is_none()
+            {
+                // not an extension, so it must not claim the stem and
+                // shadow a real one in a lower-priority home
+                continue;
+            }
+            seen.insert(name.clone());
+            if let Some(mut spec) = spec {
+                if python && spec.interpreter.is_none() {
+                    spec.interpreter =
+                        Some(if cfg!(windows) { "python" } else { "python3" }.into());
+                }
+                if spec.manifest.is_none() {
+                    spec.manifest = manifest;
+                }
                 if !is_disabled(&spec.name) {
                     out.script_tools.push(spec);
                 }
-            } else if is_executable(&path) {
-                out.resident.push(path);
+            } else {
+                out.resident.push(ResidentFile {
+                    name,
+                    python,
+                    path,
+                    sidecar,
+                    manifest,
+                });
             }
         }
     }
-    out
+    Ok(out)
 }
 
-/// A `--- llm-tool:` manifest parsed from a script's leading comment block.
+/// A `--- yak-tool:` manifest parsed from a script's leading comment block.
 #[derive(Clone, Debug)]
 pub struct ExecToolSpec {
     pub path: PathBuf,
@@ -77,15 +526,19 @@ pub struct ExecToolSpec {
     pub timeout: u64,
     /// declared trust tier (`# tier: write`); defaults to exec
     pub tier: Tier,
+    /// the sidecar manifest (`<stem>.yak.json`), when one sits beside the
+    /// script: version display, the environment whitelist, and the explicit
+    /// `command` — which overrides `interpreter` and Rust compilation
+    pub manifest: Option<ExtManifest>,
 }
 
 /// Parse the manifest header off a script. A manifest starts at a comment
-/// line carrying `--- llm-tool: <name>` (`#` or `//` prefix) and extends
+/// line carrying `--- yak-tool: <name>` (`#` or `//` prefix) and extends
 /// over the following comment lines; the first non-comment line ends it.
 /// Fields: `description:`, `args: name (type) desc` (repeatable),
 /// `arg-mode: argv`, `interpreter: <prog>`, `timeout: <secs>`,
 /// `tier: read|write|exec`.
-pub fn parse_tool_manifest(text: &str, path: &Path) -> Option<ExecToolSpec> {
+pub fn parse_tool_manifest(text: &str, path: &Path, default_timeout: u64) -> Option<ExecToolSpec> {
     let mut name: Option<String> = None;
     let mut description = String::new();
     let mut properties = serde_json::Map::new();
@@ -110,7 +563,7 @@ pub fn parse_tool_manifest(text: &str, path: &Path) -> Option<ExecToolSpec> {
         if !in_header {
             // lines before the marker (shebang, license header) are skipped,
             // not fatal — only a non-comment line ends the scan
-            let Some(rest) = comment.strip_prefix("--- llm-tool:") else {
+            let Some(rest) = comment.strip_prefix("--- yak-tool:") else {
                 continue;
             };
             name = Some(rest.trim().to_string());
@@ -135,6 +588,9 @@ pub fn parse_tool_manifest(text: &str, path: &Path) -> Option<ExecToolSpec> {
             tier = Tier::parse(rest).unwrap_or(Tier::Exec);
         }
     }
+    if arg_mode_argv && properties.len() != 1 {
+        return None;
+    }
     Some(ExecToolSpec {
         path: path.to_path_buf(),
         name: name?,
@@ -146,8 +602,9 @@ pub fn parse_tool_manifest(text: &str, path: &Path) -> Option<ExecToolSpec> {
         }),
         arg_mode_argv,
         interpreter,
-        timeout: timeout.unwrap_or_else(|| crate::core::config::extension_tool_timeout().as_secs()),
+        timeout: timeout.unwrap_or(default_timeout),
         tier,
+        manifest: None, // the sidecar is attached by the discovery scan
     })
 }
 
@@ -187,13 +644,26 @@ pub(super) fn parse_arg_field(
 }
 
 /// Read a file's head and parse its manifest, if it carries one.
-pub(super) fn exec_tool_manifest(path: &Path) -> Option<ExecToolSpec> {
+pub(super) fn exec_tool_manifest(
+    path: &Path,
+    default_timeout: u64,
+) -> Result<Option<ExecToolSpec>, String> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| format!("cannot read extension {}: {e}", path.display()))?;
     let mut head = vec![0u8; 4096];
-    let n = f.read(&mut head).unwrap_or(0);
+    let n = f
+        .read(&mut head)
+        .map_err(|e| format!("cannot read extension {}: {e}", path.display()))?;
     let text = String::from_utf8_lossy(&head[..n]);
-    parse_tool_manifest(&text, path).filter(|s| !s.name.is_empty())
+    let spec = parse_tool_manifest(&text, path, default_timeout).filter(|s| !s.name.is_empty());
+    if spec.is_none() && text.contains("--- yak-tool:") {
+        return Err(format!(
+            "invalid tool manifest in {} (argv mode requires exactly one declared argument)",
+            path.display()
+        ));
+    }
+    Ok(spec)
 }
 
 #[cfg(unix)]
@@ -211,7 +681,3 @@ pub(super) fn is_executable(path: &Path) -> bool {
         Some("exe") | Some("bat") | Some("cmd") | Some("ps1")
     )
 }
-
-// ============================================================================
-// one extension process
-// ============================================================================

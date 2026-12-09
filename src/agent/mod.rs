@@ -1,23 +1,25 @@
 //! Agent primitives: the built-in tools, approval, and the agent loop
-//! driving `llm agent`. The conversation model it speaks (`Msg`, `ToolDef`,
+//! driving `yak agent`. The conversation model it speaks (`Msg`, `ToolDef`,
 //! `ToolCall`) lives in `providers` — see `providers/mod.rs`.
 
 pub mod approval;
 pub mod blacklist;
 pub mod compact;
+pub mod context;
 pub mod ext;
+pub mod names;
 pub mod repl;
 pub mod session;
 pub mod settings;
-pub mod skills;
 pub mod system_prompt;
 pub mod tools;
 
+use crate::agent::ext::Extensions;
 use crate::core::http::{StopReason, Usage};
 use crate::providers::{Msg, PromptInput, ToolCall, ToolCallAccumulator, ToolDef};
 use serde_json::json;
 
-/// Progress events surfaced by the loop; `llm agent` renders these as text
+/// Progress events surfaced by the loop; `yak agent` renders these as text
 /// or JSONL (with --json) depending on the entry point.
 pub enum AgentUpdate {
     Delta(String),
@@ -31,29 +33,33 @@ pub enum AgentUpdate {
     },
     /// a live output line from the running tool (bash stdout)
     ToolLog(String),
+    /// a named one-line status row an extension rewrites as its work moves
+    /// (parallel subagents each own one); rendered in place, never persisted
+    Lane {
+        lane: String,
+        text: String,
+    },
     /// the model is streaming a tool call's arguments in; the spinner shows
     /// a plain "running" status while it arrives
     ToolReceiving,
     ToolEnd {
         summary: String,
         is_error: bool,
+        /// measured wall-clock duration of the execution (the `durationMs`):
+        /// rendered as a dim `Took 1.2s` line and carried on the `--json`
+        /// `tool_end` event
+        duration: std::time::Duration,
     },
     TurnEnd {
         usage: Option<Usage>,
     },
+    /// history prefix is about to be replaced by a compaction summary: the
+    /// summarize call that follows is model work the task waits out, so the
+    /// wait surfaces instead of reading as a hung terminal
+    Compacting,
     /// history prefix was replaced by a compaction summary
     Compacted {
         removed: usize,
-    },
-    /// one agent round is complete: everything it added to the history is in
-    /// place (the pending prompt, the assistant message, the tool results).
-    /// The session persists the slice here — at each round boundary, not at
-    /// task end — so a crash loses only the round in flight. Internal:
-    /// the terminal UI renders nothing for it and the `--json` stream does
-    /// not emit it.
-    RoundEnd {
-        messages: Vec<Msg>,
-        usage: Option<Usage>,
     },
     /// compaction was due and could not be applied: the session keeps growing
     /// over the window, and that must not happen silently
@@ -74,6 +80,7 @@ pub enum AgentUpdate {
 }
 
 /// What the UI answered to an approval request.
+#[derive(Debug, PartialEq)]
 pub enum ApprovalResponse {
     Allow,
     /// allow this tool for the rest of the session
@@ -134,6 +141,8 @@ pub struct AgentOutcome {
     /// final assistant text ("" if the run ended mid-tools)
     pub final_text: String,
     pub usage: Option<Usage>,
+    /// The last valid provider sample and the history prefix it covers.
+    pub context_marker: Option<(usize, Usage)>,
     /// the user interrupted the run (ctrl-c); partial history is kept
     pub interrupted: bool,
 }
@@ -148,26 +157,11 @@ pub struct AgentFailure {
     pub history: Vec<Msg>,
     pub final_text: String,
     /// where the failed round's own messages start: every earlier round was
-    /// already persisted at its [`AgentUpdate::RoundEnd`], so this is the
+    /// already persisted at its `on_round_end` callback, so this is the
     /// only slice a failure still has to write
     pub round_start: usize,
-}
-
-/// Fold steering lines into the pending user message: multiple queued lines
-/// join into one message, and an existing pending message keeps its text
-/// first. Exposed for testing.
-pub(crate) fn merge_steering(pending: Option<Msg>, queued: Vec<String>) -> Option<Msg> {
-    if queued.is_empty() {
-        return pending;
-    }
-    let joined = queued.join("\n\n");
-    Some(match pending {
-        Some(Msg::User { text, attachments }) => Msg::User {
-            text: format!("{text}\n\n{joined}"),
-            attachments,
-        },
-        _ => Msg::user(joined),
-    })
+    /// Usage already reported for the failed round, if any.
+    pub usage: Option<Usage>,
 }
 
 /// One run's inputs: the model, the tool set, the prompt and the seed
@@ -182,14 +176,23 @@ pub struct RunRequest<'a> {
     pub opts: &'a AgentOptions<'a>,
 }
 
-/// The three callbacks the loop reports through: chrome updates, approval
-/// questions, and the steer poll (run at every tool-round boundary, where
-/// lines the user typed mid-run are delivered as a user message before the
-/// next model call).
+/// The two callbacks the loop reports through: chrome updates and approval
+/// questions.
 pub struct RunCallbacks<'a> {
     pub on_update: &'a mut dyn FnMut(AgentUpdate),
+    /// a round boundary: the history slice this round added and the round's
+    /// usage. The session persists here (at each round boundary, not at task
+    /// end, so a crash loses only the round in flight). The borrow avoids
+    /// the whole-history deep copy the old `RoundEnd` event carried every
+    /// round. Internal: nothing renders for it and the `--json` stream does
+    /// not emit it.
+    pub on_round_end: &'a mut dyn FnMut(&[Msg], Option<Usage>),
     pub on_approval: &'a mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
-    pub steer: &'a mut dyn FnMut() -> Vec<String>,
+    /// a message that arrives while the run is between rounds: polled after
+    /// each assistant turn's tool calls and before the next model request,
+    /// where it becomes the next `pending` prompt (steering). The one-shot
+    /// surfaces pass a closure that always answers None.
+    pub steer: &'a mut dyn FnMut() -> Option<(String, Vec<crate::providers::Attachment>)>,
 }
 
 /// The cache anchor a run starts its first round from: the caller's, when it
@@ -221,21 +224,25 @@ pub fn run_agent(
     } = req;
     let RunCallbacks {
         on_update,
+        on_round_end,
         on_approval,
         steer,
     } = cb;
-    let tool_defs: Vec<ToolDef> = tools
-        .iter()
-        .map(|t| ToolDef {
-            name: t.name().to_string(),
-            description: t.description().to_string(),
-            parameters: t.parameters(),
-        })
-        .collect();
+    let mut tool_defs: Vec<ToolDef> = Vec::with_capacity(tools.len());
+    tool_defs.extend(
+        tools
+            .iter()
+            .map(|t| ToolDef {
+                name: t.name().to_string(),
+                description: t.description().to_string(),
+                parameters: t.parameters(),
+            })
+            .collect::<Vec<_>>(),
+    );
 
     let mut history: Vec<Msg> = seed;
     // where the round in flight starts: everything from here on is the round
-    // the next `RoundEnd` reports. Assigned fresh after the loop-top
+    // the next `on_round_end` reports. Assigned fresh after the loop-top
     // compaction check (a rebuild shifts every index); the recovery and
     // overflow paths keep their pushes inside the round they belong to.
     let mut round_start;
@@ -253,15 +260,9 @@ pub fn run_agent(
     // bounded, so a provider that refuses everything ends the run
     const MAX_OVERFLOW_COMPACTIONS: usize = 2;
     let mut overflow_compactions = 0usize;
-    // The auto-compaction trigger: `window - reserve` when the model's window
-    // is known (pi's rule), else the configured fallback. It never changes
-    // across the run. 0 switches it off; a provider that refuses a prompt
-    // still forces one.
-    let mut compact_trigger = opts
-        .compact
-        .as_ref()
-        .map(|c| compact::effective_trigger(c.trigger_tokens, model.context_window))
-        .unwrap_or(0);
+    // set when a replacement compaction (an extension's `compact` reply) ends
+    // the task: the loop reports the final round and breaks without a round
+    let mut skip_round = false;
     // a caller continuing a conversation (a resumed thread, the next task of a
     // REPL session) names the seed here, so the first request of the task
     // carries a second breakpoint on a prefix the provider still holds;
@@ -273,33 +274,54 @@ pub fn run_agent(
     let mut cache_stable: Option<usize> = usable_anchor(opts.cache_anchor, history.len());
     let mut final_text = String::new();
     let mut interrupted = false;
-    // mid-stream drops recovered so far; the cap keeps a link that drops
-    // every few KB from looping forever (each recovery re-enters the model
-    // call with a fresh transport-level retry budget)
+    // Stream failures before any output may retry unchanged. Bound these
+    // separately from transport retries so an empty stream cannot loop.
     let mut recoveries = 0;
     const MAX_STREAM_RECOVERIES: usize = 5;
 
     opts.hooks.fire(
         "agent_start",
-        &json!({"cwd": opts.cwd.display().to_string(), "task": prompt}),
+        &json!({
+            "cwd": opts.cwd.display().to_string(),
+            "task": prompt,
+            "model": model.qualified_id(),
+        }),
     );
+    // the hard cap on model rounds: enough for any real task, small enough
+    // that a model stuck repeating itself cannot burn tokens forever
+    const MAX_ROUNDS: usize = 500;
     let mut turn = 0;
     loop {
         turn += 1;
-
-        // steering: queued mid-run input lands before the next model call
-        pending = merge_steering(pending.take(), steer());
+        if turn > MAX_ROUNDS {
+            // every completed round was already persisted at its round boundary;
+            // the empty slice from here persists nothing on top
+            let round_start = history.len();
+            return Err(AgentFailure {
+                message: format!(
+                    "run stopped at the {MAX_ROUNDS}-round limit without finishing; the model \
+                     appears to be looping. Every completed round is saved — resume the \
+                     thread with a sharper instruction, or split the task"
+                ),
+                history,
+                final_text,
+                round_start,
+                usage: None,
+            });
+        }
         opts.hooks.fire("turn_start", &json!({"turn": turn}));
         if let Some(Msg::User { text, attachments }) = pending.as_ref() {
-            opts.hooks.fire(
-                "input",
-                &json!({
-                    "text": text,
-                    "attachments": attachments.iter().map(|a| json!({
-                        "path": a.path, "url": a.url, "mime_type": a.mime_type,
-                    })).collect::<Vec<_>>(),
-                }),
-            );
+            let mut input_payload = json!({
+                "text": text,
+                "attachments": attachments.iter().map(|a| json!({
+                    "path": a.path, "url": a.url, "mime_type": a.mime_type,
+                })).collect::<Vec<_>>(),
+                "cwd": opts.cwd.display().to_string(),
+            });
+            if crate::term::focus_known() {
+                input_payload["focused"] = json!(crate::term::focused());
+            }
+            opts.hooks.fire("input", &input_payload);
         }
 
         let (pending_prompt, pending_attachments): (&str, &[crate::providers::Attachment]) =
@@ -312,22 +334,32 @@ pub fn run_agent(
         // check below; under real pressure the stale prefix is
         // rewritten here too (see `price_and_rewrite`).
         // Every image in the request is billed every round, so only the newest
-        // image turns keep their pixels — including anything a tool result or
-        // a steering message added mid-run.
+        // image turns keep their pixels — including anything a tool result
+        // added mid-run.
         crate::agent::session::budget_images(&mut history);
-        // the compaction this round runs under: the window-anchored trigger
-        // (or the configured fallback), unchanged across the run
-        let cfg_now = opts.compact.as_ref().map(|c| compact::CompactConfig {
-            trigger_tokens: compact_trigger,
-            ..c.clone()
-        });
-        price_and_rewrite(&mut history, usage_marker, cfg_now.as_ref(), on_update);
-        // pi's pre-request compaction check (agent-session.ts:542): a session
+        // the trigger is window-anchored, never a running count: it cannot
+        // change across the run, so it is resolved fresh at each use from the
+        // config and the model's window, with no cache to keep honest
+        let cfg_now = opts.compact.clone();
+        price_and_rewrite(
+            &mut history,
+            usage_marker,
+            cfg_now.as_ref(),
+            model.context_window,
+            on_update,
+        );
+        // the pre-request compaction check: a session
         // that was interrupted — or resumed — over its window is compacted
         // before this request goes out, so ctrl-c cannot skip the gate the way
         // a check that only runs after a completed turn can.
         {
             let mut sink = StallSink::new(&mut compact_stalled, on_update);
+            let mut ch = CompactHooks {
+                hooks: opts.hooks,
+                skip_round: &mut skip_round,
+                reason: "trigger",
+                focus: None,
+            };
             let after = maybe_compact(
                 model,
                 &mut history,
@@ -335,13 +367,25 @@ pub fn run_agent(
                 cfg_now.as_ref(),
                 cache_stable,
                 &mut sink,
+                &mut ch,
             );
             usage_marker = after.usage_marker;
             cache_stable = after.cache_stable;
-            compact_trigger = after.trigger;
+        }
+        // a replacement compaction already ended the task: the summary is the
+        // last word, no model call follows it. The rebuilt history — the
+        // summary plus the kept tail — is the turn's own content, so it all
+        // persists: a resume folds the replay at the summary, and the history
+        // the session carries into the next task stays whole.
+        if skip_round {
+            if let Some(Msg::Summary { text }) = history.first() {
+                final_text = text.clone();
+            }
+            on_round_end(&history, None);
+            break;
         }
         // the round boundary: a compaction above may have rebuilt the
-        // history, so the slice the next `RoundEnd` reports starts here
+        // history, so the slice the next `on_round_end` reports starts here
         round_start = history.len();
         // the system prompt stays byte-identical every round: it is the head
         // of the request, and providers cache by input prefix (DeepSeek
@@ -362,6 +406,11 @@ pub fn run_agent(
 
         let mut round = stream_round(model, &input, opts.stream, on_update);
         if let Some(e) = round.error.take() {
+            // Count the failed attempt once using only reported values.
+            if round.usage.is_some() {
+                last_usage = round.usage;
+                on_update(AgentUpdate::TurnEnd { usage: round.usage });
+            }
             if crate::core::http::interrupted() {
                 interrupted = true;
                 // keep the interrupted round's own messages: the pending
@@ -372,19 +421,11 @@ pub fn run_agent(
                 if has_pending {
                     history.push(pending.take().expect("checked above"));
                 }
-                if !round.text.is_empty() {
+                if round.has_output() {
                     final_text = round.text.clone();
-                    history.push(Msg::Assistant {
-                        text: round.text,
-                        tool_calls: vec![],
-                        reasoning: None,
-                        reasoning_meta: None,
-                    });
+                    round.keep_partial(&mut history, opts.reasoning.clone());
                 }
-                on_update(AgentUpdate::RoundEnd {
-                    messages: history[round_start..].to_vec(),
-                    usage: None,
-                });
+                on_round_end(&history[round_start..], round.usage);
                 break;
             }
             // The provider refusing a prompt that does not fit its window is
@@ -392,12 +433,18 @@ pub fn run_agent(
             // history now, whatever the trigger says, and retry the round.
             // Bounded: a provider that refuses everything ends the run
             // instead of looping.
-            if round.text.is_empty()
+            if !round.has_output()
                 && overflow_compactions < MAX_OVERFLOW_COMPACTIONS
                 && crate::core::http::context_overflow(&e)
                 && let Some(cfg) = cfg_now.as_ref()
             {
                 let mut sink = StallSink::new(&mut compact_stalled, on_update);
+                let mut ch = CompactHooks {
+                    hooks: opts.hooks,
+                    skip_round: &mut skip_round,
+                    reason: "overflow",
+                    focus: None,
+                };
                 if force_compact(
                     model,
                     &mut history,
@@ -405,63 +452,46 @@ pub fn run_agent(
                     &mut usage_marker,
                     &mut cache_stable,
                     &mut sink,
+                    &mut ch,
                 ) {
                     overflow_compactions += 1;
                     continue;
                 }
             }
-            // a drop after output was handed out is never replayed — the
-            // answer on screen would duplicate — but the run need not die
-            // either: the partial text becomes a real assistant message and
-            // the model continues from it (assistant-last is a prefill for
-            // both wire shapes). Bounded: a link that drops every few KB
-            // would otherwise recover forever, each attempt with a fresh
-            // retry budget. The pending user message lands first so the
-            // order stays what happened: prompt, partial answer.
-            if !round.text.is_empty() {
+            let recoverable_stream = crate::providers::is_truncation(&e)
+                || e.starts_with("stream: ")
+                || e.starts_with("stream idle ");
+            // Output already received belongs to this failed round. Save it
+            // and surface the error; do not invent another user request.
+            if round.has_output() {
                 if has_pending {
                     history.push(pending.take().expect("checked above"));
                 }
-                history.push(Msg::Assistant {
-                    text: round.text.clone(),
-                    tool_calls: vec![],
-                    reasoning: None,
-                    reasoning_meta: None,
-                });
-                recoveries += 1;
-                if recoveries <= MAX_STREAM_RECOVERIES {
-                    on_update(AgentUpdate::StreamRecovered {
-                        chars: round.text.chars().count(),
-                        error: e,
-                    });
-                    // the partial answer is a real round record: the retry
-                    // continues from it, but the transcript keeps what the
-                    // model actually said first
-                    on_update(AgentUpdate::RoundEnd {
-                        messages: history[round_start..].to_vec(),
-                        usage: None,
-                    });
-                    continue;
-                }
-            } else if round.text.is_empty()
-                && round.reasoning.is_none()
-                && round.tool_calls.is_empty()
-                && recoveries < MAX_STREAM_RECOVERIES
-            {
+                final_text = round.text.clone();
+                round.keep_partial(&mut history, opts.reasoning.clone());
+            } else if recoveries < MAX_STREAM_RECOVERIES && recoverable_stream {
                 // nothing was handed out — not one delta of text, reasoning
                 // or a tool call — so replaying the request cannot duplicate
                 // anything on screen. This is the shape of a gateway cutting
                 // a long-lived SSE connection before the first byte of its
                 // answer.
                 recoveries += 1;
+                if let Some(message) = pending.take() {
+                    history.push(message);
+                }
+                on_round_end(&history[round_start..], round.usage);
                 on_update(AgentUpdate::StreamRecovered { chars: 0, error: e });
                 continue;
+            }
+            if let Some(message) = pending.take() {
+                history.push(message);
             }
             return Err(AgentFailure {
                 message: e,
                 history,
                 final_text: final_text.clone(),
                 round_start,
+                usage: round.usage,
             });
         }
 
@@ -477,14 +507,14 @@ pub fn run_agent(
             tool_calls: tool_calls.clone(),
             reasoning: round.reasoning,
             reasoning_meta: round.reasoning_meta,
+            effort: opts.reasoning.clone(),
         });
         final_text = text;
         last_usage = usage;
-        // the assistant just pushed is the only message the report does not
-        // name as input: mark everything up to and including it as covered
-        // by u.input + u.output (the tail estimate prices it again at
-        // chars/4, matching the compaction gate's conservative math)
-        usage_marker = usage.map(|u| (history.len().saturating_sub(1), u));
+        // u.input covers the request's prompt and u.output the assistant just
+        // pushed, so the report covers the whole history: everything the next
+        // round appends is the only part left to price at chars/4
+        usage_marker = usage.map(|u| (history.len(), u));
         // the round is complete: this request's whole conversation is what
         // the next one will extend, so it is the next request's cache anchor
         cache_stable = Some(history.len());
@@ -499,9 +529,9 @@ pub fn run_agent(
 
         // A gateway can overflow silently — no 400, just a usage report past
         // the window, or a length stop that consumed the whole window and
-        // produced nothing (pi's overflow.ts cases 2 and 3). The window must
-        // be known to see it; then it is the same forced-compact-and-retry as
-        // an outright refusal, bounded the same way.
+        // produced nothing. The window must be known to see it; then it is
+        // the same forced-compact-and-retry as an outright refusal, bounded
+        // the same way.
         if let (Some(u), Some(w)) = (usage, model.context_window)
             && overflow_compactions < MAX_OVERFLOW_COMPACTIONS
             && let Some(cfg) = cfg_now.as_ref()
@@ -512,11 +542,14 @@ pub fn run_agent(
                 // the round's own record is on disk before the rewrite: the
                 // transcript keeps what actually happened, compaction only
                 // reshapes the in-memory context
-                on_update(AgentUpdate::RoundEnd {
-                    messages: history[round_start..].to_vec(),
-                    usage,
-                });
+                on_round_end(&history[round_start..], usage);
                 let mut sink = StallSink::new(&mut compact_stalled, on_update);
+                let mut ch = CompactHooks {
+                    hooks: opts.hooks,
+                    skip_round: &mut skip_round,
+                    reason: "overflow",
+                    focus: None,
+                };
                 if force_compact(
                     model,
                     &mut history,
@@ -524,6 +557,7 @@ pub fn run_agent(
                     &mut usage_marker,
                     &mut cache_stable,
                     &mut sink,
+                    &mut ch,
                 ) {
                     overflow_compactions += 1;
                     continue;
@@ -533,7 +567,7 @@ pub fn run_agent(
 
         if stop == StopReason::Length {
             // truncated output: don't act on possibly-mangled calls, let the
-            // model re-issue them. pi fails the whole batch: streamed
+            // model re-issue them. the whole batch fails: streamed
             // arguments are finalized with a salvage parser, so any call in
             // the message may carry silently incomplete arguments.
             for call in &tool_calls {
@@ -550,17 +584,26 @@ pub fn run_agent(
                     attachments: Vec::new(),
                 });
             }
-            on_update(AgentUpdate::RoundEnd {
-                messages: history[round_start..].to_vec(),
-                usage,
-            });
+            on_round_end(&history[round_start..], usage);
+            if tool_calls.is_empty() {
+                // The completed round was already persisted and its usage
+                // counted above. Do not append it again on the failure path.
+                let round_start = history.len();
+                return Err(AgentFailure {
+                    message: "model hit the output token limit; the response is saved. \
+                              Adjust the model's output limit or thinking settings, \
+                              or continue the task explicitly"
+                        .into(),
+                    history,
+                    final_text,
+                    round_start,
+                    usage: None,
+                });
+            }
             continue;
         }
         if stop != StopReason::ToolUse || tool_calls.is_empty() {
-            on_update(AgentUpdate::RoundEnd {
-                messages: history[round_start..].to_vec(),
-                usage,
-            });
+            on_round_end(&history[round_start..], usage);
             break;
         }
         // Read-only calls from one assistant message have no ordering
@@ -577,23 +620,33 @@ pub fn run_agent(
             },
             &mut history,
         );
-        on_update(AgentUpdate::RoundEnd {
-            messages: history[round_start..].to_vec(),
-            usage,
-        });
+        on_round_end(&history[round_start..], usage);
         if interrupted {
             break;
         }
+        // a steering message that arrived while the tools ran: it becomes
+        // the next round's prompt, delivered after this turn's tool calls
+        // and before the next model request — the one injection point where
+        // the conversation is at a coherent boundary
+        if let Some((text, attachments)) = steer() {
+            pending = Some(Msg::user_with(text, attachments));
+        }
     }
 
-    opts.hooks.fire(
-        "agent_end",
-        &json!({"final_text": final_text, "interrupted": interrupted}),
-    );
+    let mut end_payload = json!({
+        "cwd": opts.cwd.display().to_string(),
+        "final_text": final_text,
+        "interrupted": interrupted,
+    });
+    if crate::term::focus_known() {
+        end_payload["focused"] = json!(crate::term::focused());
+    }
+    opts.hooks.fire("agent_end", &end_payload);
     Ok(AgentOutcome {
         history,
         final_text,
         usage: last_usage,
+        context_marker: usage_marker,
         interrupted,
     })
 }
@@ -609,6 +662,39 @@ struct Round {
     usage: Option<Usage>,
     stop: StopReason,
     error: Option<String>,
+}
+
+impl Round {
+    fn has_output(&self) -> bool {
+        !self.text.is_empty()
+            || self.reasoning.is_some()
+            || self.reasoning_meta.is_some()
+            || !self.tool_calls.is_empty()
+    }
+
+    /// Keep received state together, including native signed tool parts.
+    /// Calls from an unfinished response are recorded but never executed.
+    fn keep_partial(&self, history: &mut Vec<Msg>, effort: Option<String>) {
+        history.push(Msg::Assistant {
+            text: self.text.clone(),
+            tool_calls: self.tool_calls.clone(),
+            reasoning: self.reasoning.clone(),
+            reasoning_meta: self.reasoning_meta.clone(),
+            effort,
+        });
+        for call in &self.tool_calls {
+            history.push(Msg::ToolResult {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                content: "Tool call was not executed: the response was interrupted before \
+                          completion, so its arguments may be incomplete. Re-issue the tool \
+                          call with complete arguments if still needed."
+                    .into(),
+                error: Some(crate::providers::ToolError::Interrupted),
+                attachments: Vec::new(),
+            });
+        }
+    }
 }
 
 /// Run one model round, reporting the stream as chrome updates.
@@ -650,6 +736,7 @@ fn stream_round(
                     on_update(AgentUpdate::ToolReceiving);
                 }
             }
+            crate::core::http::Event::Usage(u) => usage = Some(u),
             crate::core::http::Event::Done { usage: u, stop: s } => {
                 usage = u;
                 stop = s;
@@ -681,11 +768,14 @@ fn price_and_rewrite(
     history: &mut [Msg],
     usage_marker: Option<(usize, Usage)>,
     cfg: Option<&compact::CompactConfig>,
+    window: Option<u64>,
     on_update: &mut dyn FnMut(AgentUpdate),
 ) -> Option<u64> {
     let mut used_tokens = cfg.map(|_| compact::estimate_tokens(history, usage_marker));
     let rewrite = match (cfg, used_tokens) {
-        (Some(c), Some(used)) => compact::rewrite_prefix(used, c.trigger_tokens),
+        (Some(c), Some(used)) => {
+            compact::rewrite_prefix(used, compact::effective_trigger(c.trigger_tokens, window))
+        }
         (None, _) | (Some(_), None) => true,
     };
     if rewrite {
@@ -709,14 +799,12 @@ struct AfterTurn {
     usage_marker: Option<(usize, Usage)>,
     /// stable cache prefix, or None once the rebuild rewrote below the summary
     cache_stable: Option<usize>,
-    /// the window-anchored trigger for this run (unchanged by a compaction)
-    trigger: u64,
 }
 
 /// Compact when the estimate says the window is under pressure: prune
 /// oversized tool results first (no model call, and it may relieve enough to
 /// skip summarizing at all), then summarize at a turn boundary. Runs before a
-/// request goes out (pi's pre-request check), so an interrupted or resumed
+/// request goes out (the pre-request check), so an interrupted or resumed
 /// session cannot skip it. A compaction that cannot run reports why through
 /// the sink instead of leaving the session quietly over its window.
 fn maybe_compact(
@@ -726,21 +814,22 @@ fn maybe_compact(
     cfg: Option<&compact::CompactConfig>,
     cache_stable: Option<usize>,
     sink: &mut StallSink<'_>,
+    ch: &mut CompactHooks<'_>,
 ) -> AfterTurn {
     let mut after = AfterTurn {
         usage_marker,
         cache_stable,
-        trigger: cfg.map_or(0, |c| c.trigger_tokens),
     };
     let Some(cfg) = cfg else {
         return after;
     };
+    let trigger = compact::effective_trigger(cfg.trigger_tokens, model.context_window);
     // The usage report covered everything except the assistant we just pushed.
     // A round whose counts never arrived is priced from the text instead (the
     // same chars/4 math `prune_seed_to_fit` runs), because a gateway that omits
     // usage must not silently switch the window gate off.
     let mut estimate = compact::estimate_tokens(history, usage_marker);
-    if compact::should_compact(estimate, cfg.trigger_tokens) {
+    if compact::should_compact(estimate, trigger) {
         // pressure confirmed: prune oversized tool results first — it costs no
         // model call and may relieve enough to skip summarization entirely.
         // The usage marker covers the un-pruned prefix, so re-estimating over
@@ -754,10 +843,21 @@ fn maybe_compact(
             });
         }
     }
-    if compact::should_compact(estimate, cfg.trigger_tokens) {
-        // the trigger is window-anchored, not a running count: it stays where
-        // it is after a compaction (pi's rule)
-        match compact_now(model, history, cfg, &mut after, &mut *sink.on_update) {
+    if compact::should_compact(estimate, trigger) {
+        // the summarize call below replays the whole dropped prefix to the
+        // model and is the task's own work (not a provider prefill the next
+        // round waits out): say so before it starts, or a long fold reads
+        // as a hung terminal
+        (sink.on_update)(AgentUpdate::Compacting);
+        match compact_now(
+            model,
+            history,
+            cfg,
+            trigger,
+            &mut after,
+            &mut *sink.on_update,
+            ch,
+        ) {
             Ok(()) => {}
             // The history is untouched either way: the run continues, but a
             // session that keeps growing past the trigger has to say why
@@ -784,11 +884,31 @@ impl StallSink<'_> {
     }
 
     fn stalled(&mut self, reason: String) {
+        // an interrupt killed the summarizer stream: the user stopped the
+        // task, not compaction failing — the next round retries on its own,
+        // so this is not a stall and must not spend the once-per-run notice
+        // (nor print anything next to the task's own "interrupted" line)
+        if crate::core::http::interrupted() {
+            return;
+        }
         if !*self.warned {
             *self.warned = true;
             (self.on_update)(AgentUpdate::CompactStalled { reason });
         }
     }
+}
+
+/// The per-run compaction handles threaded to the compact paths: the
+/// extension host (for the `compact` event), the flag a replacement
+/// compaction sets to end the task, and the origin the `compact` event
+/// reports — `reason` names why the fold runs ("trigger", "overflow",
+/// "manual"), `focus` carries `/compact`'s instructions into the summarizer
+/// and the event.
+struct CompactHooks<'a> {
+    hooks: &'a Extensions,
+    skip_round: &'a mut bool,
+    reason: &'a str,
+    focus: Option<&'a str>,
 }
 
 /// Replace the prefix below the cut with a summary of it. `Err` names why the
@@ -799,17 +919,69 @@ fn compact_now(
     model: &crate::providers::ResolvedModel,
     history: &mut Vec<Msg>,
     cfg: &compact::CompactConfig,
+    trigger: u64,
     after: &mut AfterTurn,
     on_update: &mut dyn FnMut(AgentUpdate),
+    ch: &mut CompactHooks<'_>,
 ) -> Result<(), String> {
-    let Some(cut) = compact::find_cut(history, cfg.effective_keep_recent(cfg.trigger_tokens))
-    else {
+    // an extension that answers the `compact` event with a
+    // `{"decision":"compact","summary":..}` reply replaces the built-in
+    // summarizer entirely; the whole path is fail-open, so a dead or silent
+    // extension falls back to the model call below. The replaced cut uses the
+    // configured keep-recent as-is: `effective_keep_recent`'s cap only
+    // protects the built-in budget math, not a policy an extension chose.
+    let hooks = ch.hooks;
+    let mut preserved = Vec::new();
+    if hooks.subscribes("compact") {
+        let keep = cfg.keep_recent_tokens;
+        if let Some(cut) = compact::find_cut(history, keep) {
+            let dropped_tool_results: Vec<_> = history[..cut]
+                .iter()
+                .filter_map(|message| match message {
+                    Msg::ToolResult {
+                        call_id,
+                        name,
+                        content,
+                        ..
+                    } => Some(json!({
+                        "call_id": call_id,
+                        "tool": name,
+                        "content": content,
+                    })),
+                    _ => None,
+                })
+                .collect();
+            let mut params = json!({
+                "reason": ch.reason,
+                "trigger_tokens": trigger,
+                "keep_recent_tokens": keep,
+                "dropped_tool_results": dropped_tool_results,
+            });
+            if let Some(instructions) = ch.focus {
+                params["instructions"] = json!(instructions);
+            }
+            let (replacement, additions) = hooks.compact_reply(&params);
+            preserved = additions;
+            if let Some((summary, ext_keep)) = replacement {
+                let cut = ext_keep
+                    .and_then(|k| compact::find_cut(history, u64::from(k)))
+                    .unwrap_or(cut);
+                let summary = compact::append_preserved(summary, &preserved);
+                apply_replacement(history, cut, summary, after, on_update, ch.skip_round);
+                return Ok(());
+            }
+        }
+        // no cut or no replacement: fall through to the built-in path, which
+        // re-derives the cut and reports its own stall reason
+    }
+    let Some(cut) = compact::find_cut(history, cfg.effective_keep_recent(trigger)) else {
         return Err("no turn boundary can be dropped without orphaning a tool result".to_string());
     };
-    let summary = compact::summarize(model, &history[..cut])?;
+    let summary = compact::summarize(model, &history[..cut], ch.focus)?;
     if summary.trim().is_empty() {
         return Err("the summarizer returned nothing".to_string());
     }
+    let summary = compact::append_preserved(summary, &preserved);
     let tail = history.split_off(cut);
     history.clear();
     history.push(Msg::Summary { text: summary });
@@ -821,6 +993,61 @@ fn compact_now(
     after.usage_marker = None;
     after.cache_stable = None;
     Ok(())
+}
+
+/// The one history rewrite all compaction paths share: everything below the
+/// cut becomes the summary message, the old prefix is gone. `skip_round` is
+/// set only by an extension replacement — the summary there is a verdict, not
+/// a recap, so the loop ends without another model round (the built-in
+/// summary always continues: its whole job is to keep the task going).
+fn apply_replacement(
+    history: &mut Vec<Msg>,
+    cut: usize,
+    summary: String,
+    after: &mut AfterTurn,
+    on_update: &mut dyn FnMut(AgentUpdate),
+    skip_round: &mut bool,
+) {
+    let tail = history.split_off(cut);
+    history.clear();
+    history.push(Msg::Summary { text: summary });
+    history.extend(tail);
+    *skip_round = true;
+    on_update(AgentUpdate::Compacted { removed: cut });
+    after.usage_marker = None;
+    after.cache_stable = None;
+}
+
+/// Manual compaction (`/compact [instructions]`): the same cut-and-summarize
+/// path the automatic trigger runs, on the user's word instead of the
+/// window's. `focus` rides into the summarizer prompt and into the extension
+/// `compact` event (as `instructions`), so a replacement compaction sees it
+/// too. Returns how many messages the fold removed.
+pub fn compact_manual(
+    model: &crate::providers::ResolvedModel,
+    history: &mut Vec<Msg>,
+    cfg: &compact::CompactConfig,
+    focus: Option<&str>,
+    opts: &AgentOptions<'_>,
+    on_update: &mut dyn FnMut(AgentUpdate),
+) -> Result<usize, String> {
+    let trigger = compact::effective_trigger(cfg.trigger_tokens, model.context_window);
+    let mut skip_round = false;
+    let mut ch = CompactHooks {
+        hooks: opts.hooks,
+        skip_round: &mut skip_round,
+        reason: "manual",
+        focus,
+    };
+    let mut after = AfterTurn {
+        usage_marker: None,
+        cache_stable: None,
+    };
+    let before = history.len();
+    compact_now(model, history, cfg, trigger, &mut after, on_update, &mut ch)?;
+    // a replacement ends the task in the run loop; here it is just the
+    // verdict the user asked for — the count is what changed either way
+    Ok(before - history.len() + 1)
 }
 
 /// Force a compaction regardless of the trigger: a provider refused the prompt
@@ -835,13 +1062,22 @@ fn force_compact(
     usage_marker: &mut Option<(usize, Usage)>,
     cache_stable: &mut Option<usize>,
     sink: &mut StallSink<'_>,
+    ch: &mut CompactHooks<'_>,
 ) -> bool {
     let mut after = AfterTurn {
         usage_marker: *usage_marker,
         cache_stable: *cache_stable,
-        trigger: cfg.trigger_tokens,
     };
-    match compact_now(model, history, cfg, &mut after, &mut *sink.on_update) {
+    (*sink.on_update)(AgentUpdate::Compacting);
+    match compact_now(
+        model,
+        history,
+        cfg,
+        compact::effective_trigger(cfg.trigger_tokens, model.context_window),
+        &mut after,
+        &mut *sink.on_update,
+        ch,
+    ) {
         Ok(()) => {
             *usage_marker = after.usage_marker;
             *cache_stable = after.cache_stable;
@@ -882,7 +1118,7 @@ fn run_tool_calls(
         on_update,
     } = sinks;
     let mut interrupted = false;
-    // pi and codex run a batch of read-only calls together; anything that
+    // a batch of read-only calls runs together; anything that
     // mutates or executes stays serial
     let readonly_batch = tool_calls.len() > 1
         && !crate::core::http::interrupted()
@@ -906,6 +1142,9 @@ fn run_tool_calls(
             let cleared = prepare_call(&mut call, &mut ctx);
             prepared.push((call, cleared));
         }
+        // the batch's wall-clock span: every call in it ran concurrently, so
+        // this is both the batch total and each call's observed duration
+        let started = std::time::Instant::now();
         let outs: Vec<(tools::ToolOutput, Vec<String>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = prepared
                 .iter()
@@ -917,8 +1156,11 @@ fn run_tool_calls(
                             // read-only tools do not stream: buffer any lines and
                             // replay them in order below
                             let mut logs: Vec<String> = Vec::new();
-                            let out = tool
-                                .execute_call(call, cwd, &mut |l: &str| logs.push(l.to_string()));
+                            let out = tool.execute_call(call, cwd, &mut |l| {
+                                if let tools::ToolProgress::Line(line) = l {
+                                    logs.push(line)
+                                }
+                            });
                             (out, logs)
                         }))
                     }
@@ -935,6 +1177,7 @@ fn run_tool_calls(
                 })
                 .collect()
         });
+        let batch_took = started.elapsed();
         for ((call, cleared), (out, logs)) in prepared.into_iter().zip(outs) {
             for line in &logs {
                 on_update(AgentUpdate::ToolLog(crate::core::text::strip_ansi(line)));
@@ -951,7 +1194,7 @@ fn run_tool_calls(
                 on_update,
                 opts.hooks,
             );
-            finish_call(&call, out, &mut ctx, history);
+            finish_call(&call, out, &mut ctx, history, batch_took);
         }
     } else {
         for mut call in tool_calls {
@@ -966,6 +1209,9 @@ fn run_tool_calls(
                 });
                 continue;
             }
+            // the measured span of this call's execution; a denial measures
+            // zero (nothing ran)
+            let mut took = None;
             let mut ctx = call_ctx(
                 tools,
                 &opts.cwd,
@@ -977,10 +1223,18 @@ fn run_tool_calls(
             let out = match prepare_call(&mut call, &mut ctx) {
                 Err(denied) => denied.into(),
                 Ok(cleared) => {
-                    let mut log = |line: &str| {
-                        on_update(AgentUpdate::ToolLog(crate::core::text::strip_ansi(line)))
+                    let mut log = |p: tools::ToolProgress| match p {
+                        tools::ToolProgress::Line(line) => {
+                            on_update(AgentUpdate::ToolLog(crate::core::text::strip_ansi(&line)))
+                        }
+                        tools::ToolProgress::Lane { lane, text } => {
+                            on_update(AgentUpdate::Lane { lane, text })
+                        }
                     };
-                    cleared.tool.execute_call(&call, &opts.cwd, &mut log)
+                    let started = std::time::Instant::now();
+                    let out = cleared.tool.execute_call(&call, &opts.cwd, &mut log);
+                    took = Some(started.elapsed());
+                    out
                 }
             };
             let mut ctx = call_ctx(
@@ -991,7 +1245,13 @@ fn run_tool_calls(
                 on_update,
                 opts.hooks,
             );
-            finish_call(&call, out, &mut ctx, history);
+            finish_call(
+                &call,
+                out,
+                &mut ctx,
+                history,
+                took.take().unwrap_or_default(),
+            );
         }
     }
     interrupted
@@ -1000,7 +1260,7 @@ fn run_tool_calls(
 /// Terminal preview of a tool result: the first ten non-empty lines, each
 /// truncated, with a count of the lines that did not fit.
 fn summarize(content: &str) -> String {
-    /// lines shown in the user-facing tool-result preview (matches pi's
+    /// lines shown in the user-facing tool-result preview (the
     /// collapsed default); the model still receives the full output
     const SHOWN: usize = 10;
     let mut lines: Vec<String> = Vec::new();
@@ -1083,6 +1343,7 @@ fn gate_call<'a>(
     cwd: &std::path::Path,
     approval: &mut approval::ApprovalConfig,
     on_approval: &mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
+    hooks: &crate::agent::ext::Extensions,
     extension_allowed: bool,
 ) -> Result<ClearedCall<'a>, CallRefusal> {
     let denial = |message: String| CallRefusal {
@@ -1127,6 +1388,23 @@ fn gate_call<'a>(
     // a blacklist ask prompts even when an extension said allow:
     // gating every run of the pattern is the file's whole point
     if ask && (!extension_allowed || matched_pattern.is_some()) {
+        // the ask is about to surface to the user: name it for extensions
+        // (the desktop-notification enabler — see examples/extensions/notify.py)
+        // a focus report has arrived at some point: the terminal speaks
+        // the mode, so the flag is real. Otherwise the field is omitted —
+        // a gate must not read a guess.
+        if hooks.subscribes("approval") {
+            let mut payload = json!({
+                "cwd": cwd.display().to_string(),
+                "tool": tool.name(),
+                "preview": preview,
+                "pattern": matched_pattern,
+            });
+            if crate::term::focus_known() {
+                payload["focused"] = json!(crate::term::focused());
+            }
+            hooks.fire("approval", &payload);
+        }
         let answer = on_approval(ApprovalRequest {
             tool: tool.name(),
             preview: &preview,
@@ -1217,13 +1495,21 @@ fn prepare_call<'a>(
     if let Some(rewritten) = rewritten {
         call.arguments = rewritten;
     }
-    // the tool may salvage the shape it was sent (pi's prepareArguments,
-    // which runs ahead of validation): the edit tool parses a stringified
-    // `edits` array and the legacy flat single-edit shape
+    // the tool may salvage the shape it was sent, which runs ahead of
+    // validation: the edit tool parses a stringified `edits` array and the
+    // legacy flat single-edit shape
     if let Some(tool) = tools.iter().find(|t| t.name() == call.name) {
         call.arguments = tool.prepare_arguments(&call.arguments);
     }
-    let cleared = gate_call(call, tools, cwd, approval, on_approval, extension_allowed)?;
+    let cleared = gate_call(
+        call,
+        tools,
+        cwd,
+        approval,
+        on_approval,
+        hooks,
+        extension_allowed,
+    )?;
     on_update(AgentUpdate::ToolStart {
         name: call.name.clone(),
         preview: cleared.preview.clone(),
@@ -1240,6 +1526,7 @@ fn finish_call(
     out: tools::ToolOutput,
     ctx: &mut CallCtx<'_, '_>,
     history: &mut Vec<Msg>,
+    duration: std::time::Duration,
 ) {
     let hooks = ctx.hooks;
     let on_update = &mut *ctx.on_update;
@@ -1251,6 +1538,7 @@ fn finish_call(
     on_update(AgentUpdate::ToolEnd {
         summary: summarize(&out.content),
         is_error: out.is_error(),
+        duration,
     });
     history.push(Msg::ToolResult {
         call_id: call.id.clone(),

@@ -1,6 +1,6 @@
 //! Context compaction: estimate tokens (last usage + chars/4 tail), cut at a
 //! turn boundary keeping a recent window, and summarize the dropped prefix
-//! with one tool-free LLM call (pi's single-strategy approach).
+//! with one tool-free LLM call (one strategy, no menu).
 
 use crate::core::http::{Event, Usage};
 use crate::providers::Msg;
@@ -8,20 +8,22 @@ use crate::providers::PromptInput;
 
 #[derive(Clone)]
 pub struct CompactConfig {
-    /// The auto-compaction trigger in tokens (`agent.compact_at_tokens`), used
-    /// only when the model's context window is unknown: a known window anchors
-    /// the trigger at `window - reserve` (pi's rule) and this value is ignored.
-    /// `0` switches automatic compaction off; a provider that refuses a prompt
-    /// still forces one, so a session that ran into a wall is not left there.
-    pub trigger_tokens: u64,
-    /// The tail compaction keeps (pi's default is 20k).
+    /// The auto-compaction trigger in tokens (`agent.compact_at_tokens`).
+    /// `None` leaves it unconfigured — a known window then anchors the
+    /// trigger at `window - reserve`, an unknown one turns auto-compaction
+    /// off. `Some(0)` switches it off explicitly; `Some(n)` can only tighten
+    /// below `window - reserve` (the compaction module).
+    /// A provider that refuses a prompt still forces one, so a session that
+    /// ran into a wall is not left there.
+    pub trigger_tokens: Option<u64>,
+    /// The tail compaction keeps (20k by default).
     pub keep_recent_tokens: u64,
 }
 
 impl Default for CompactConfig {
     fn default() -> CompactConfig {
         CompactConfig {
-            trigger_tokens: 64_000,
+            trigger_tokens: None,
             keep_recent_tokens: 20_000,
         }
     }
@@ -50,6 +52,11 @@ impl CompactConfig {
 /// per char (a space-free Chinese sentence would otherwise be undercounted
 /// 3-4x, making `/status` and compaction trigger too late).
 pub(crate) fn text_tokens(text: &str) -> u64 {
+    // pure-ASCII text is the common case (and the bulk of most histories):
+    // every ASCII char is narrow, so skip the per-char width lookup
+    if text.is_ascii() {
+        return (text.len() as u64).div_ceil(4);
+    }
     let mut ascii = 0u64;
     let mut wide = 0u64;
     for ch in text.chars() {
@@ -67,7 +74,10 @@ fn msg_tokens(msg: &Msg) -> u64 {
     let text: &str = match msg {
         Msg::User { text, .. } | Msg::Summary { text } => text,
         Msg::Assistant {
-            text, tool_calls, ..
+            text,
+            tool_calls,
+            reasoning,
+            ..
         } => {
             let calls: u64 = tool_calls
                 .iter()
@@ -75,7 +85,12 @@ fn msg_tokens(msg: &Msg) -> u64 {
                     text_tokens(&c.name) + text_tokens(&c.arguments.to_string()) + 8 // tool-call overhead
                 })
                 .sum();
-            return text_tokens(text) + calls + 16;
+            // a replayed thinking trace rides the wire (and the context
+            // window) like any other content; pricing it keeps the
+            // compaction trigger from lagging the real prompt size on
+            // hosts that require the trace back
+            let trace = reasoning.as_deref().map(text_tokens).unwrap_or(0);
+            return text_tokens(text) + calls + trace + 16;
         }
         Msg::ToolResult { content, .. } => content,
     };
@@ -105,15 +120,30 @@ pub fn should_compact(estimate: u64, trigger: u64) -> bool {
 }
 
 /// The room every auto-compaction leaves below the model's real window for the
-/// next answer and the summarizer call itself — pi's reserve
-/// (compaction.ts:134).
+/// next answer and the summarizer call itself — the reserve
+/// (the compaction module).
 pub const RESERVE_TOKENS: u64 = 16_384;
 
-/// The auto-compaction trigger: `window - reserve` when the model's window is
-/// known (pi's rule, compaction.ts:237), else the configured fallback. There
-/// is no ladder — the trigger is anchored to the window, not a running count.
-pub fn effective_trigger(configured: u64, window: Option<u64>) -> u64 {
-    window.map_or(configured, |w| w.saturating_sub(RESERVE_TOKENS))
+/// The auto-compaction trigger. Unconfigured (`None`) with a known window
+/// means `window - reserve` — auto-compaction is on by default, anchored to
+/// the window, never to a running count. Unconfigured with an unknown window
+/// (or one that cannot fit the reserve) turns it off: no invented fallback
+/// threshold. An explicit `Some(0)` also turns it off. A configured value can
+/// only tighten: it is capped at `window - reserve` when the window is known,
+/// and ignored (off) when it is not — a number larger than the window is not
+/// a trigger the run could ever usefully cross.
+pub fn effective_trigger(configured: Option<u64>, window: Option<u64>) -> u64 {
+    let ceiling = window.map(|w| w.saturating_sub(RESERVE_TOKENS));
+    match (configured, ceiling) {
+        // off is off, whatever the window says
+        (Some(0), _) => 0,
+        // no window to anchor to: this side never invents a threshold
+        (_, None) | (None, Some(0)) => 0,
+        // unconfigured with a window that has room: on by default
+        (None, Some(c)) => c,
+        // a configured value can only tighten below the ceiling
+        (Some(n), Some(c)) => n.min(c),
+    }
 }
 
 /// Should this round rewrite the conversation prefix (trim old attachments,
@@ -209,9 +239,14 @@ const UPDATE_TEMPLATE: &str = "The messages above are NEW conversation messages 
                               Use this EXACT format:\n\
                               \n";
 
-/// Serialize a message prefix for the summarizer, truncating each entry.
+/// Keep the summarizer's own request bounded: per-message truncation alone
+/// still lets a long prefix overflow the context window.
+const MAX_SUMMARY_INPUT_CHARS: usize = 48 * 1024;
+
+/// Serialize a message prefix for the summarizer, truncating each entry and
+/// then applying a total budget while preserving the first and newest entries.
 fn serialize_prefix(prefix: &[Msg]) -> String {
-    let mut out = String::new();
+    let mut entries = Vec::with_capacity(prefix.len());
     for msg in prefix {
         let mut entry = match msg {
             Msg::User { text, .. } => format!("user: {text}"),
@@ -240,18 +275,57 @@ fn serialize_prefix(prefix: &[Msg]) -> String {
             }
         };
         crate::core::text::truncate_ellipsis(&mut entry, 2000);
-        out.push_str(&entry);
-        out.push_str("\n\n");
+        entries.push(entry);
     }
+    let total: usize = entries.iter().map(|entry| entry.len() + 2).sum();
+    if total <= MAX_SUMMARY_INPUT_CHARS {
+        return entries.join("\n\n") + if entries.is_empty() { "" } else { "\n\n" };
+    }
+    let mut out = String::new();
+    if let Some(first) = entries.first() {
+        out.push_str(first);
+        out.push_str("\n\n[older messages omitted from summarizer input]\n\n");
+    }
+    let mut tail = String::new();
+    for entry in entries.iter().skip(1).rev() {
+        let addition = if tail.is_empty() {
+            entry.len()
+        } else {
+            entry.len() + 2
+        };
+        if out.len() + tail.len() + addition > MAX_SUMMARY_INPUT_CHARS {
+            break;
+        }
+        if !tail.is_empty() {
+            tail.insert_str(0, "\n\n");
+        }
+        tail.insert_str(0, entry);
+    }
+    out.push_str(&tail);
+    out.push_str("\n\n");
     out
 }
 
+/// Append extension-owned context that must survive the summary. The core
+/// deliberately treats each item as opaque text and does not know which tool
+/// or extension produced it.
+pub(crate) fn append_preserved(mut summary: String, items: &[String]) -> String {
+    for item in items {
+        if !item.trim().is_empty() {
+            summary.push_str("\n\n");
+            summary.push_str(item);
+        }
+    }
+    summary
+}
+
 /// Run the summarization call: streaming, no tools. A prefix that already
-/// starts with a summary is an incremental update (pi's
+/// starts with a summary is an incremental update (the
 /// `UPDATE_SUMMARIZATION_PROMPT`), not a from-scratch re-summary.
 pub fn summarize(
     model: &crate::providers::ResolvedModel,
     prefix: &[Msg],
+    focus: Option<&str>,
 ) -> Result<String, String> {
     let (template, conversation) = match prefix.first() {
         Some(Msg::Summary { text }) => (
@@ -269,7 +343,15 @@ pub fn summarize(
             ),
         ),
     };
-    let prompt = format!("{template}\n{SECTIONS}\n\n{conversation}");
+    // a manual compaction can carry user instructions for what the summary
+    // must keep; they extend the template before the section list so the
+    // summarizer reads them as emphasis, not as part of the conversation
+    let prompt = match focus {
+        Some(focus) if !focus.trim().is_empty() => {
+            format!("{template}\n\nAdditional focus: {focus}\n{SECTIONS}\n\n{conversation}")
+        }
+        _ => format!("{template}\n{SECTIONS}\n\n{conversation}"),
+    };
     let input = PromptInput {
         max_request_bytes: crate::core::http::MAX_REQUEST_BYTES,
         system: Some(SUMMARIZER_SYSTEM),
@@ -295,6 +377,9 @@ pub fn summarize(
 /// images/documents. Multimodal blocks are the most expensive context
 /// there is and the worst-cached; old screenshots rarely matter to the
 /// current work, so everything older than the last few becomes a note.
+/// The parallel per-request cap on billing is
+/// `session::IMAGE_TURNS_KEPT` (per user turn, pixels only) — a separate
+/// budget; the two stay in step only by deliberate change.
 pub const KEEP_ATTACHMENT_MESSAGES: usize = 2;
 
 /// Replace attachments older than the last [`KEEP_ATTACHMENT_MESSAGES`]
@@ -356,11 +441,11 @@ pub fn trim_old_attachments(history: &mut [Msg]) {
     }
 }
 
-/// Pruning sizes (dsh's compaction-tool-result-pruner defaults, in chars
+/// Pruning sizes (the compaction-tool-result-pruner defaults, in chars
 /// not bytes): a tool result over the threshold becomes its head, a marker
 /// naming what was cut, and its tail. Head + tail stay under the threshold,
 /// so a pruned result never re-qualifies and a second pass is a no-op. The
-/// cut middle is dropped — pi's compaction is lossy, and the untouched
+/// cut middle is dropped — compaction is lossy, and the untouched
 /// original still lives in the thread file and the session log.
 pub const PRUNE_THRESHOLD_CHARS: usize = 8192;
 pub const PRUNE_HEAD_CHARS: usize = 4096;
@@ -471,10 +556,10 @@ mod tests {
     #[test]
     fn rewrite_gate_fires_before_compaction() {
         let cfg = CompactConfig {
-            trigger_tokens: 100_000,
+            trigger_tokens: Some(100_000),
             keep_recent_tokens: 0,
         };
-        let trigger = cfg.trigger_tokens;
+        let trigger = cfg.trigger_tokens.unwrap_or(0);
         assert!(
             !rewrite_prefix(49_999, trigger),
             "just under half: no rewrite"
@@ -519,6 +604,7 @@ mod tests {
                 tool_calls: vec![call("1")],
                 reasoning: None,
                 reasoning_meta: None,
+                effort: None,
             },
             Msg::tool_result("1", "bash", "a\nb\nc"),
             user(&"y".repeat(400)),
@@ -537,6 +623,7 @@ mod tests {
                 tool_calls: vec![call("1")],
                 reasoning: None,
                 reasoning_meta: None,
+                effort: None,
             },
             Msg::tool_result("1", "bash", "r".repeat(4000)),
             Msg::Assistant {
@@ -544,6 +631,7 @@ mod tests {
                 tool_calls: vec![call("2")],
                 reasoning: None,
                 reasoning_meta: None,
+                effort: None,
             },
             Msg::tool_result("2", "bash", "r".repeat(4000)),
         ];
@@ -562,6 +650,29 @@ mod tests {
         // an assistant is a boundary, so cutting to it is valid
         let history = vec![user("hi"), Msg::assistant("ho")];
         assert_eq!(find_cut(&history, 1), Some(1));
+    }
+
+    #[test]
+    fn estimate_prices_a_replayed_thinking_trace() {
+        let plain = user("hi");
+        let trace = Msg::Assistant {
+            text: "hi".into(),
+            tool_calls: vec![],
+            reasoning: Some("thinking the answer through at length".into()),
+            reasoning_meta: None,
+            effort: None,
+        };
+        // the trace rides the wire on replay hosts, so it must ride the
+        // estimate too, or compaction lags the real prompt size
+        assert!(msg_tokens(&trace) > msg_tokens(&plain));
+        let without = Msg::Assistant {
+            text: "hi".into(),
+            tool_calls: vec![],
+            reasoning: None,
+            reasoning_meta: None,
+            effort: None,
+        };
+        assert!(msg_tokens(&trace) > msg_tokens(&without));
     }
 
     #[test]
@@ -587,20 +698,23 @@ mod tests {
 
     #[test]
     fn keep_recent_never_outgrows_the_trigger_it_guards() {
-        // the default trigger honors the full configured tail (pi's 20k)
+        // the default trigger honors the full configured tail (the 20k)
         let big = CompactConfig::default();
-        assert_eq!(big.effective_keep_recent(big.trigger_tokens), 20_000);
+        assert_eq!(
+            big.effective_keep_recent(big.trigger_tokens.unwrap_or(0)),
+            20_000
+        );
         // a small trigger clamps it to half, so a cut always exists once
         // compaction is due (before the clamp, find_cut returned None forever
         // and the run died on a provider context error)
         let small = CompactConfig {
-            trigger_tokens: 12_000,
+            trigger_tokens: Some(12_000),
             keep_recent_tokens: 32_000,
         };
         assert_eq!(small.effective_keep_recent(12_000), 6_000);
         // a small configured value is left alone
         let tiny = CompactConfig {
-            trigger_tokens: 16_000,
+            trigger_tokens: Some(16_000),
             keep_recent_tokens: 1_000,
         };
         assert_eq!(tiny.effective_keep_recent(16_000), 1_000);
@@ -622,18 +736,32 @@ mod tests {
         assert!(!should_compact(u64::MAX, 0));
     }
 
-    /// A known window anchors the trigger at `window - reserve` (pi's rule);
-    /// the configured value is only the fallback for an unknown window.
+    /// A known window anchors the trigger at `window - reserve`; an unknown
+    /// one leaves nothing to anchor to, so auto-compaction is off unless the
+    /// config says otherwise. A configured value can only tighten.
     #[test]
     fn a_known_window_anchors_the_trigger() {
-        // no window: the configured fallback stands
-        assert_eq!(effective_trigger(64_000, None), 64_000);
-        // a known window wins outright
+        // unconfigured + known window: on by default, anchored to the window
         let w = Some(200_000u64);
-        assert_eq!(effective_trigger(64_000, w), 200_000 - RESERVE_TOKENS);
-        assert_eq!(effective_trigger(20_000, w), 200_000 - RESERVE_TOKENS);
-        // a small window saturates at 0 rather than underflowing
-        assert_eq!(effective_trigger(64_000, Some(8_000)), 0);
+        assert_eq!(effective_trigger(None, w), 200_000 - RESERVE_TOKENS);
+        // unconfigured + unknown window: never auto-compact — no invented
+        // fallback threshold
+        assert_eq!(effective_trigger(None, None), 0);
+        // explicit off stays off even with a known window
+        assert_eq!(effective_trigger(Some(0), w), 0);
+        assert_eq!(effective_trigger(Some(0), None), 0);
+        // a configured value can only tighten below `window - reserve`
+        assert_eq!(effective_trigger(Some(150_000), w), 150_000);
+        assert_eq!(effective_trigger(Some(20_000), w), 20_000);
+        assert_eq!(
+            effective_trigger(Some(250_000), w),
+            200_000 - RESERVE_TOKENS
+        );
+        // configured + unknown window: nothing anchors the number to, off
+        assert_eq!(effective_trigger(Some(64_000), None), 0);
+        // a window that cannot fit the reserve has no room to compact into
+        assert_eq!(effective_trigger(None, Some(8_000)), 0);
+        assert_eq!(effective_trigger(Some(4_000), Some(8_000)), 0);
     }
 
     #[test]
@@ -702,6 +830,14 @@ mod tests {
         assert!(s.contains("tool result bash (error):"));
         assert!(s.contains('…'));
         assert!(s.len() < 6000);
+    }
+
+    #[test]
+    fn serialization_has_a_total_budget_for_long_prefixes() {
+        let prefix: Vec<_> = (0..40).map(|_| user(&"x".repeat(2000))).collect();
+        let s = serialize_prefix(&prefix);
+        assert!(s.len() <= MAX_SUMMARY_INPUT_CHARS + 2000);
+        assert!(s.contains("older messages omitted"));
     }
 
     #[test]
@@ -802,5 +938,15 @@ mod tests {
             "char-count bounded: {}",
             content.chars().count()
         );
+    }
+
+    #[test]
+    fn preserved_context_is_appended_without_tool_knowledge() {
+        let summary = append_preserved(
+            "summary".to_string(),
+            &["[active task list]\n[>] edit the file".to_string()],
+        );
+        assert_eq!(summary, "summary\n\n[active task list]\n[>] edit the file");
+        assert_eq!(append_preserved("summary".to_string(), &[]), "summary");
     }
 }

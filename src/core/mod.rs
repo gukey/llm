@@ -8,15 +8,17 @@
 
 pub mod args;
 pub mod attachments;
-pub mod commands_md;
+pub mod bmp;
 pub mod config;
 pub mod db;
 pub mod export;
 pub mod fsx;
 pub mod http;
 pub mod paths;
+pub mod pngenc;
 pub mod render_md;
-pub mod templates;
+pub mod sha256;
+pub mod sync;
 #[cfg(test)]
 pub mod testutil;
 pub mod text;

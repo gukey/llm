@@ -1,5 +1,5 @@
 //! The color theme: two palettes behind one gate. The answer text
-//! (markdown streaming + replay) uses pi's dark palette — truecolor
+//! (markdown streaming + replay) uses a dark palette — truecolor
 //! where `COLORTERM` says so, nearest-256 otherwise. The chrome keeps
 //! the tool's original near-monochrome set (gray 90/2, bold, green `$`
 //! preview, cyan `Allow?`, red errors) byte-for-byte. Both are gated the
@@ -10,12 +10,12 @@
 use std::io::IsTerminal;
 use std::sync::LazyLock;
 
-/// pi's dark.json colors, one field per role. Every field is a complete
+/// One palette field per role. Every field is a complete
 /// SGR sequence (the empty string when colors are off) so call sites can
 /// interpolate directly; [`Palette::reset`] closes whatever is open.
 #[derive(Default)]
 pub struct Palette {
-    // markdown (pi theme tokens)
+    // markdown theme tokens
     /// mdHeading: #f0c674
     pub heading: String,
     /// mdLink: #81a2be
@@ -60,8 +60,8 @@ pub struct Palette {
 /// Routine maintenance wears this; a warning that needs attention wears `!`.
 pub const NOTICE: &str = "· ";
 
-/// The answer-text palette: pi's dark.json markdown tokens. `tc` picks
-/// truecolor (`38;2;R;G;B`, pi's exact hex) over the nearest 256-color
+/// The answer-text palette: the markdown token palette. `tc` picks
+/// truecolor (`38;2;R;G;B`) over the nearest 256-color
 /// index (`38;5;N`). Only `render_md` reads the md tokens; the chrome
 /// fields here mirror the legacy chrome palette so a stray use stays
 /// consistent.
@@ -123,7 +123,7 @@ static TRUECOLOR: LazyLock<Palette> = LazyLock::new(|| build(true));
 static ANSI256: LazyLock<Palette> = LazyLock::new(|| build(false));
 static PLAIN: LazyLock<Palette> = LazyLock::new(Palette::default);
 
-/// pi's exact hex palette (truecolor terminals).
+/// the palette (truecolor terminals).
 pub(crate) fn truecolor() -> &'static Palette {
     &TRUECOLOR
 }
@@ -190,29 +190,164 @@ pub struct Cursor {
     pub clear_line: &'static str,
     /// erase the whole screen and home the cursor (`\x1b[2J\x1b[H`)
     pub clear_screen: &'static str,
+    /// erase the character before the cursor: backspace, space, backspace —
+    /// for a hand-rolled echo that edits in place
+    pub erase_char: &'static str,
+    /// are the row-control helpers below live? A piped stderr must not
+    /// print them: the helpers then degrade to printing only (no rewriting)
+    pub rows_live: bool,
+}
+
+impl Cursor {
+    /// Move up `n` rows (`ESC [ n A`), clamped at zero.
+    pub fn up(&self, n: usize) -> String {
+        if !self.rows_live || n == 0 {
+            return String::new();
+        }
+        format!("\x1b[{n}A")
+    }
+
+    /// Erase from the cursor to the end of the screen (`ESC [ J`): the
+    /// tail of a partially rewritten row block.
+    pub fn clear_below(&self) -> &'static str {
+        if self.rows_live { "\x1b[J" } else { "" }
+    }
+
+    /// Hide the cursor (`ESC [ ? 25 l`): a redraw loop that repaints a
+    /// region shows it steady instead of flickering between paints.
+    pub fn hide(&self) -> &'static str {
+        if self.rows_live { "\x1b[?25l" } else { "" }
+    }
+
+    /// Show the cursor again (`ESC [ ? 25 h`): the pair of [`Cursor::hide`],
+    /// for when the redraw loop ends.
+    pub fn show(&self) -> &'static str {
+        if self.rows_live { "\x1b[?25h" } else { "" }
+    }
+
+    /// Move to 1-based column `col` of the current row (`ESC [ n G`).
+    pub fn column(&self, col: usize) -> String {
+        if !self.rows_live {
+            return String::new();
+        }
+        format!("\x1b[{col}G")
+    }
+
+    /// Hold bracketed paste on for the duration of one read (`ESC [ ? 2004
+    /// h`): a multi-line paste then arrives as one guarded chunk. The
+    /// matching [`Cursor::paste_off`] releases it; the pair is scoped by the
+    /// caller (a guard type), never left on.
+    pub fn paste_on(&self) -> &'static str {
+        if self.rows_live { "\x1b[?2004h" } else { "" }
+    }
+
+    /// Release bracketed paste (`ESC [ ? 2004 l`).
+    pub fn paste_off(&self) -> &'static str {
+        if self.rows_live { "\x1b[?2004l" } else { "" }
+    }
+
+    /// Hold focus reporting on for the duration of one read (`ESC [ ?
+    /// 1004 h`): the terminal then reports focus gains and losses as
+    /// `ESC[I`/`ESC[O`, which the raw readers fold into
+    /// `term::set_focused`. Terminals that never heard of the mode ignore
+    /// it. The matching [`Cursor::focus_off`] releases it; the pair is
+    /// scoped by the caller (a guard type), never left on.
+    pub fn focus_on(&self) -> &'static str {
+        if self.rows_live { "\x1b[?1004h" } else { "" }
+    }
+
+    /// Release focus reporting (`ESC [ ? 1004 l`).
+    pub fn focus_off(&self) -> &'static str {
+        if self.rows_live { "\x1b[?1004l" } else { "" }
+    }
+
+    /// Push the kitty keyboard protocol's disambiguate flag (`ESC [ > 1 u`)
+    /// so shift/ctrl+enter arrive as CSI-u keys. Terminals that never heard
+    /// of the protocol ignore the push — it is never queried. The matching
+    /// [`Cursor::kitty_pop`] pops exactly the flags pushed here.
+    pub fn kitty_push(&self) -> &'static str {
+        if self.rows_live { "\x1b[>1u" } else { "" }
+    }
+
+    /// Pop the kitty keyboard flags this cursor pushed (`ESC [ < u`).
+    pub fn kitty_pop(&self) -> &'static str {
+        if self.rows_live { "\x1b[<u" } else { "" }
+    }
 }
 
 static CURSOR: LazyLock<Cursor> = LazyLock::new(|| {
     let dumb = std::env::var("TERM").as_deref() == Ok("dumb");
-    if std::io::stderr().is_terminal() && !dumb {
+    let live = std::io::stderr().is_terminal() && !dumb;
+    if live {
         Cursor {
             clear_line: "\r\x1b[2K",
             clear_screen: "\x1b[2J\x1b[H",
+            erase_char: "\x08 \x08",
+            rows_live: true,
         }
     } else {
         Cursor {
             clear_line: "",
             clear_screen: "",
+            erase_char: "",
+            rows_live: false,
         }
     }
 });
+
+/// The bottom-row handshake: the spinner thread redraws the status row
+/// every tick while chrome output (streamed tool lines, lane repaints)
+/// rewrites rows around it. Both sides take this lock for the span of one
+/// screen write, so a spinner frame can never land inside a half-written
+/// block. Never hold it across a ticker stop — `stop` joins the spinner
+/// thread, which may itself be waiting here.
+pub fn row_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    &LOCK
+}
+
+/// An OSC 8 hyperlink opener: `ESC ] 8 ; params ; URI (BEL|ST)`. The URI is
+/// sanitized first — control characters (including the terminators
+/// themselves) are dropped so a crafted URL cannot close the sequence early
+/// and smuggle terminal chrome.
+pub fn osc8_open(url: &str) -> String {
+    if !hyperlinks_on() {
+        return String::new();
+    }
+    let clean: String = url
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\u{7f}')
+        .collect();
+    if !clean.starts_with("http://") && !clean.starts_with("https://") {
+        return String::new();
+    }
+    format!("\x1b]8;;{clean}\x07")
+}
+
+/// The OSC 8 terminator: an empty URI ends the current hyperlink.
+pub fn osc8_close() -> &'static str {
+    if !hyperlinks_on() {
+        return "";
+    }
+    "\x1b]8;;\x07"
+}
+
+/// Hyperlinks ride only on a terminal that can take them: the same gate as
+/// the cursor chrome (a real stderr, not `TERM=dumb`); `NO_COLOR` turns color
+/// off, not hyperlinks — clicking a link is not color.
+fn hyperlinks_on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        std::io::stderr().is_terminal() && std::env::var("TERM").as_deref() != Ok("dumb")
+    });
+    *ON
+}
 
 /// The cursor-control sequences for stderr chrome (see [`Cursor`]).
 pub fn cursor() -> &'static Cursor {
     &CURSOR
 }
 
-/// The stdout palette (answer streams, `llm -r` transcript).
+/// The stdout palette (answer streams, `yak -r` transcript).
 pub fn out() -> &'static Palette {
     *OUT
 }
@@ -222,23 +357,12 @@ pub fn err() -> &'static Palette {
     *ERR
 }
 
-fn wrap(p: &Palette, code: &str, s: &str) -> String {
-    format!("{code}{s}{}", p.reset)
-}
-
-// Single-style whole-string helpers, the shape most chrome lines use;
-// `e*` styles stderr chrome, `o*` stdout output.
-
-pub fn edim(s: &str) -> String {
-    wrap(err(), &err().dim, s)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn truecolor_and_256_palettes_carry_pi_hues() {
+    fn truecolor_and_256_palettes_carry_the_hues() {
         let tc = truecolor();
         assert_eq!(tc.heading, "\x1b[38;2;240;198;116m");
         assert_eq!(tc.link, "\x1b[38;2;129;162;190m");
@@ -273,12 +397,5 @@ mod tests {
         assert!(p.heading.is_empty());
         assert!(p.bold.is_empty());
         assert!(p.reset.is_empty());
-    }
-
-    #[test]
-    fn helpers_wrap_with_the_palette() {
-        // deterministic under the (plain, piped) test harness
-        let p = plain();
-        assert_eq!(wrap(p, &p.dim, "x"), "x");
     }
 }

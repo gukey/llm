@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""mcp-bridge — Model Context Protocol servers as llm tools (resident extension).
+"""mcp-bridge — Model Context Protocol servers as yak tools (resident extension).
 
 The host speaks its own newline-delimited protocol; MCP servers speak
 JSON-RPC 2.0 over stdio or streamable HTTP. This extension sits between
@@ -9,7 +9,7 @@ list (each exposed as `<server>__<tool>`, the MCP convention), and every
 call_tool is forwarded to the matching server's tools/call with the text
 content pieces joined.
 
-Configuration lives next to this file in `mcp.json` (same directory), a
+Configuration lives next to this file in `config.json` (same directory), a
 flat map of server entries — the usual `{"mcpServers": {...}}` wrapper is
 unwrapped when present:
 
@@ -31,6 +31,14 @@ server that fails to start or to finish its initialize handshake is
 skipped with a dim warning on stderr — the bridge and the remaining
 servers stay up.
 
+Startup is lazy: a server's tool listing is cached in `cache.json`,
+keyed by a hash of its entry, and a warm cache mounts the tools instantly
+without spawning the server — the child starts on its first tools/call
+instead, so a cold host start touches no MCP child. An entry whose hash
+misses (first run, or a changed config) starts right away as before, and
+a lazily started server refreshes its cached listing whenever it has
+drifted from a fresh tools/list.
+
 Honest limits, by design:
   - HTTP means the streamable-HTTP transport: one POST per JSON-RPC
     message, the reply either a JSON body or an SSE stream carrying it,
@@ -39,11 +47,33 @@ Honest limits, by design:
     listen on a separate GET stream is not bridged, nor is the older
     two-endpoint SSE transport. Auth is a static header, so an OAuth-only
     server needs a token obtained out of band (no browser flow here).
-  - MCP resources, prompts and sampling are not translated — tools are the
-    one MCP surface with a clean host-side counterpart.
+  - MCP prompts and sampling are not translated — tools are the one MCP
+    surface with a clean host-side counterpart, resources aside (above).
+  - MCP resources are bridged per server as two more tools, mounted only
+    when the server declares the `resources` capability at its handshake:
+    `<server>__resources` (the paginated `resources/list` plus the
+    `resources/templates/list` uris, so a template is visible before it is
+    read) and `<server>__resource` (one `resources/read`; text is passed
+    through, a blob is rendered as its type and size with the bytes left on
+    the server). Prompts and sampling stay untranslated.
   - Tool schemas pass through as-is (inputSchema → parameters); a server
     shipping a non-object schema is exposed as a no-argument tool rather
     than dropping the server.
+  - `tools` in an entry filters its tools before they mount:
+    `{"only": ["search*"], "except": ["*_admin"]}` (fnmatch against the
+    MCP-side name). A tool the filter dropped errors at call time like any
+    unknown tool; schemas cost tokens every round, so the cut belongs at
+    the mount.
+  - `defer: true` in an entry replaces the server's mounted tools with two:
+    `<server>__search` (ranked name+description match over the cached
+    tools/list) and `<server>__call` (forwards to the named MCP tool), so
+    a server shipping forty tools costs two schemas instead of forty. The
+    call validates against the filtered listing and forwards exactly like
+    a mounted tool; the search runs off the warm cache and starts no
+    child. The tool list still refreshes on drift whenever a call does
+    start the server. A cold deferred server — no cache yet — costs no
+    handshake at mount either: the child starts on its first search or
+    call, which fills the cache.
   - `tool_timeout` is not per tool: the bridge asks for none, so the
     config `extensions.tool_timeout` (120s default) bounds every call.
 
@@ -53,9 +83,12 @@ server may ignore it — the id has left the pending map either way, so a
 late reply is dropped as unknown).
 """
 
+import fnmatch
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -64,9 +97,14 @@ import urllib.request
 
 INIT_TIMEOUT = 10.0     # seconds: a server's initialize handshake
 CALL_TIMEOUT = 30.0     # seconds: one tools/call round
-CONFIG_NAME = "mcp.json"
+CONFIG_NAME = "config.json"
+CACHE_NAME = "cache.json"
+RESOURCE_BYTES = 48000   # one rendered resource read: text cut to this size
 PROTOCOL_VERSION = "2025-06-18"
-DEFAULT_TIMEOUT_HEADER = "MCP-Protocol-Version"
+PROTOCOL_VERSION_HEADER = "MCP-Protocol-Version"
+# CDN firewalls (Cloudflare's own, error 1010) drop the python-urllib
+# default user agent, so every request carries a real one.
+USER_AGENT = "yak-mcp-bridge/1 (https://github.com/imjiaoyuan/yak)"
 
 
 def log(msg):
@@ -99,7 +137,7 @@ class StdioTransport:
         self.pending = {}          # jsonrpc id -> (Event, reply-slot)
         self.plock = threading.Lock()
 
-    # -- lifecycle ----------------------------------------------------------
+    # lifecycle
 
     def open(self):
         cmd = expand_env(str(self.spec["command"]))
@@ -139,7 +177,7 @@ class StdioTransport:
             slot.append(None)
             ready.set()
 
-    # -- jsonrpc plumbing ---------------------------------------------------
+    # jsonrpc plumbing
 
     def _read_loop(self):
         for raw in self.proc.stdout:
@@ -215,7 +253,7 @@ class HttpTransport:
         self.session_id = None
         self.next_id = 0
 
-    # -- lifecycle ----------------------------------------------------------
+    # lifecycle
 
     def open(self):
         self.url = expand_env(str(self.spec["url"]))
@@ -231,19 +269,21 @@ class HttpTransport:
             return
         req = urllib.request.Request(
             self.url, method="DELETE",
-            headers={**self.headers, "Mcp-Session-Id": self.session_id})
+            headers={**self.headers, "Mcp-Session-Id": self.session_id,
+                     "User-Agent": USER_AGENT})
         try:
             urllib.request.urlopen(req, timeout=5).close()
         except (urllib.error.URLError, OSError):
             pass
 
-    # -- jsonrpc plumbing ---------------------------------------------------
+    # jsonrpc plumbing
 
     def _post(self, frame, timeout, expect_reply):
         headers = dict(self.headers)
         headers["Content-Type"] = "application/json"
         headers["Accept"] = "application/json, text/event-stream"
-        headers[DEFAULT_TIMEOUT_HEADER] = PROTOCOL_VERSION
+        headers["User-Agent"] = USER_AGENT
+        headers[PROTOCOL_VERSION_HEADER] = PROTOCOL_VERSION
         if self.session_id:
             headers["Mcp-Session-Id"] = self.session_id
         req = urllib.request.Request(
@@ -327,6 +367,26 @@ class Server:
         self.name = name
         self.spec = spec
         self.transport = None
+        self.slock = threading.Lock()
+        self.listing = None      # fresh tools/list of the latest lazy start
+        self.has_resources = False   # set by the handshake, or by the cache entry
+
+    def ensure(self):
+        """Spawn and handshake a lazily mounted server on its first call.
+        True means requests can go through; a failure is logged here and
+        answered as a call error by the caller."""
+        if self.transport is not None:
+            return True
+        with self.slock:
+            if self.transport is not None:
+                return True
+            try:
+                self.listing = self.start()
+                return True
+            except RuntimeError as e:
+                log(f"server '{self.name}' failed to start: {e}")
+                self.stop()
+                return False
 
     def start(self):
         """Connect, initialize, tools/list. Returns the tool list (may be
@@ -349,13 +409,68 @@ class Server:
         params = {
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {},
-            "clientInfo": {"name": "llm-mcp-bridge", "version": "1"},
+            "clientInfo": {"name": "yak-mcp-bridge", "version": "1"},
         }
         result = self.transport.request("initialize", params, INIT_TIMEOUT)
         if result is None:
             raise RuntimeError("initialize handshake timed out")
+        caps = result.get("capabilities") if isinstance(result, dict) else None
+        self.has_resources = isinstance(caps, dict) and isinstance(caps.get("resources"), dict)
         self.transport.notify("notifications/initialized", {})
-        return self.transport.request("tools/list", {}, INIT_TIMEOUT) or {}
+        return self.list_tools()
+
+    def list_tools(self):
+        """tools/list following the pagination cursor: a server with more
+        tools than fit one page advertises the rest under `nextCursor`, and
+        a page that stops early would silently hide them."""
+        tools, cursor = [], None
+        for _ in range(1000):
+            params = {} if cursor is None else {"cursor": cursor}
+            page = self.transport.request("tools/list", params, INIT_TIMEOUT)
+            if not isinstance(page, dict) or not isinstance(page.get("tools"), list):
+                raise RuntimeError("tools/list returned a malformed page")
+            tools.extend(page["tools"])
+            cursor = page.get("nextCursor")
+            if cursor is not None and (not isinstance(cursor, str) or not cursor):
+                raise RuntimeError("tools/list returned a malformed nextCursor")
+            if not cursor:
+                return tools
+        raise RuntimeError(f"{self.name}: tools/list pagination did not end")
+
+    def list_resources(self):
+        """resources/list and resources/templates/list, each following its
+        pagination cursor. A server that declares no resources capability at
+        the handshake answers neither; the caller is told that instead of
+        receiving an empty list that reads as "nothing here"."""
+        if not getattr(self, "has_resources", False):
+            raise RuntimeError(f"{self.name} declares no resources capability")
+        found, templates = [], []
+        for method, key, into in (("resources/list", "resources", found),
+                                  ("resources/templates/list", "resourceTemplates", templates)):
+            cursor = None
+            for _ in range(1000):
+                params = {} if cursor is None else {"cursor": cursor}
+                page = self.transport.request(method, params, INIT_TIMEOUT)
+                if not isinstance(page, dict) or not isinstance(page.get(key), list):
+                    raise RuntimeError(f"{self.name}: {method} returned a malformed page")
+                into.extend(page[key])
+                cursor = page.get("nextCursor")
+                if cursor is not None and (not isinstance(cursor, str) or not cursor):
+                    raise RuntimeError(f"{self.name}: {method} returned a malformed nextCursor")
+                if not cursor:
+                    break
+            else:
+                raise RuntimeError(f"{self.name}: {method} pagination did not end")
+        return found, templates
+
+    def read_resource(self, uri):
+        """resources/read for one URI; the page shape is validated by the
+        caller that renders it."""
+        if not getattr(self, "has_resources", False):
+            raise RuntimeError(f"{self.name} declares no resources capability")
+        if not isinstance(uri, str) or not uri:
+            raise RuntimeError("resource uri must be a nonempty string")
+        return self.transport.request("resources/read", {"uri": uri}, CALL_TIMEOUT)
 
     def request(self, method, params, timeout):
         if self.transport is None:
@@ -390,7 +505,7 @@ def text_of(result):
 
 
 def load_config():
-    """mcp.json beside this script. Missing file: no servers, no tools —
+    """config.json beside this script. Missing file: no servers, no tools —
     the bridge mounts nothing and stays quiet. An `{"mcpServers": {...}}`
     wrapper (the agent-plugins.org shape MCP repos ship) is unwrapped."""
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), CONFIG_NAME)
@@ -407,24 +522,252 @@ def load_config():
     return inner if isinstance(inner, dict) else cfg
 
 
+def spec_key(spec):
+    """Identity of a server entry: any config change — command, args,
+    env, url, tools filter — produces a new hash and invalidates the
+    cached listing for that server."""
+    blob = json.dumps(spec, sort_keys=True)
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def load_cache():
+    """Cached tool listings beside this script. Missing or unreadable
+    cache costs nothing: every server just starts eagerly once."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), CACHE_NAME)
+    try:
+        with open(path, encoding="utf-8") as f:
+            cache = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return cache if isinstance(cache, dict) else {}
+
+
+def save_cache(cache):
+    """Write-through with an atomic rename, so a killed bridge never
+    leaves a half-written cache behind."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), CACHE_NAME)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cache, f)
+    os.replace(tmp, path)
+
+
+def tool_filter(spec, name):
+    """The per-server include/exclude from its entry, as a predicate.
+    `"tools": {"only": [...], "except": [...]}` — `only` admits the
+    named tools (fnmatch patterns against the MCP-side name), `except`
+    drops them, both at once meaning only-minus-except. A server that
+    ships forty tools costs a schema each round whether or not they are
+    wanted, so the cut happens before the mount, not at call time."""
+    conf = spec.get("tools") or {}
+    only = [p for p in conf.get("only") or [] if isinstance(p, str)]
+    except_ = [p for p in conf.get("except") or [] if isinstance(p, str)]
+
+    def admit(tname):
+        if only and not any(fnmatch.fnmatch(tname, p) for p in only):
+            return False
+        return not any(fnmatch.fnmatch(tname, p) for p in except_)
+
+    return admit if (only or except_) else (lambda _: True)
+
+
+def search_rank(tool, query):
+    """Score one listed tool against the query tokens: name hits outweigh
+    description hits, an exact name match tops everything. Zero means the
+    tool does not match at all."""
+    tokens = [t for t in re.split(r"[^\w-]+", query.lower()) if t]
+    if not tokens:
+        return 1
+    tname = (tool.get("name") or "").lower()
+    tdesc = (tool.get("description") or "").lower()
+    score = 0
+    for t in tokens:
+        if t == tname:
+            score += 8
+        elif t in tname:
+            score += 4
+        elif t in tdesc:
+            score += 1
+    return score
+
+
+def deferred_tools(server):
+    """The two schemas a deferred server mounts instead of its real list."""
+    return [
+        {
+            "name": f"{server}__search",
+            "description": (
+                f"search the {server} MCP server's tools by name or purpose; "
+                "run this first, then call what it lists"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "words to match against tool names and descriptions; empty lists everything",
+                    },
+                    "limit": {
+                        "type": "number",
+                        "description": "max results (default 8, max 25)",
+                    },
+                },
+            },
+            "tier": "exec",
+            "server": server,
+            "deferred": "search",
+        },
+        {
+            "name": f"{server}__call",
+            "description": (
+                f"run one {server} MCP tool by name — pass a name from "
+                f"{server}__search results and its arguments"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "the MCP-side tool name"},
+                    "arguments": {
+                        "type": "object",
+                        "description": "the tool's input schema fields",
+                        "additionalProperties": True,
+                    },
+                },
+                "required": ["name"],
+            },
+            "tier": "exec",
+            "server": server,
+            "deferred": "call",
+        },
+    ]
+
+
+def resource_tools(server):
+    """The two schemas a resource-capable server mounts beside its tools."""
+    return [
+        {
+            "name": f"{server}__resources",
+            "description": (
+                f"list the {server} MCP server's resources and resource templates"
+            ),
+            "parameters": {"type": "object", "properties": {}},
+            "tier": "exec",
+            "server": server,
+            "deferred": "resources",
+        },
+        {
+            "name": f"{server}__resource",
+            "description": (
+                f"read one {server} MCP resource by uri — pass a uri from "
+                f"{server}__resources (a template uri filled in)"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"uri": {"type": "string", "description": "the resource uri"}},
+                "required": ["uri"],
+            },
+            "tier": "exec",
+            "server": server,
+            "deferred": "resource",
+        },
+    ]
+
+
+def render_resource(result):
+    """One resources/read page as text. Each content block is rendered in
+    order: text verbatim, a blob by type and size with its data left behind
+    (base64 bytes in the context help no one). The whole read is cut to
+    RESOURCE_BYTES with the cut marked."""
+    if not isinstance(result, dict) or not isinstance(result.get("contents"), list):
+        return None, "resources/read returned a malformed page"
+    out = []
+    for block in result["contents"]:
+        if not isinstance(block, dict):
+            continue
+        head = f"[uri {block.get('uri', '?')}]"
+        if isinstance(block.get("mimeType"), str):
+            head += f" [type {block['mimeType']}]"
+        if isinstance(block.get("text"), str):
+            out.append(head + "\n" + block["text"])
+        elif isinstance(block.get("blob"), str):
+            out.append(head + f" [blob {len(block['blob'])} base64 chars omitted]")
+        else:
+            out.append(head + " [unreadable content]")
+    text = "\n\n".join(out)
+    if len(text) > RESOURCE_BYTES:
+        text = text[:RESOURCE_BYTES] + "\n[resource truncated to fit the context window]"
+    return text, None
+
+
+
+def command_exists(cmd):
+    """Mount-time precheck for a stdio server. The cached listing used to
+    ride over a vanished binary: a rotted entry burned its tokens every
+    round and only surfaced as a call failure hours later. An absolute
+    path needs the exec bit; a PATH name goes through which."""
+    cmd = expand_env(str(cmd)).strip()
+    if os.sep in cmd or (os.altsep and os.altsep in cmd):
+        return os.path.isfile(cmd) and os.access(cmd, os.X_OK)
+    return shutil.which(cmd) is not None
+
+
 def main():
     cfg = load_config()
+    cache = load_cache()
     servers = {}
     tools = []
+    dirty = False
+    cfg_admits = {}
     for name, spec in cfg.items():
         if not isinstance(spec, dict):
             log(f"server '{name}': entry must be an object, skipped")
             continue
-        srv = Server(name, spec)
-        try:
-            listing = srv.start()
-        except RuntimeError as e:
-            log(f"server '{name}' skipped: {e}")
-            srv.stop()
+        cmd = spec.get("command")
+        if cmd is not None and not command_exists(cmd):
+            log(f"server '{name}' dropped: command not found: {cmd} — "
+                "fix the entry in config.json or reinstall the binary")
+            if cache.pop(name, None) is not None:
+                dirty = True
             continue
-        for t in listing.get("tools") or []:
+        admit = tool_filter(spec, name)
+        cfg_admits[name] = admit
+        srv = Server(name, spec)
+        key = spec_key(spec)
+        entry = cache.get(name)
+        listing = (entry.get("tools")
+                   if isinstance(entry, dict) and entry.get("key") == key
+                   else None)
+        if listing is not None:
+            # a warm cache skips the handshake, so the capability rides the
+            # entry: the mounted tool set is then the same cold or warm
+            srv.has_resources = entry.get("resources") is True
+        if listing is None:
+            if spec.get("defer") is True:
+                # a cold deferred server starts on its first search or call:
+                # mounting costs no handshake and no child, and fills the
+                # cache then
+                servers[name] = srv
+                tools.extend(deferred_tools(name))
+                continue
+            try:
+                listing = srv.start()
+            except RuntimeError as e:
+                log(f"server '{name}' skipped: {e}")
+                srv.stop()
+                continue
+            cache[name] = {"key": key, "tools": listing, "resources": srv.has_resources}
+            dirty = True
+        servers[name] = srv
+        if getattr(srv, "has_resources", False):
+            tools.extend(resource_tools(name))
+        if spec.get("defer") is True:
+            tools.extend(deferred_tools(name))
+            continue
+        for t in listing or []:
             tname = t.get("name")
             if not isinstance(tname, str) or not tname:
+                continue
+            if not admit(tname):
                 continue
             schema = t.get("inputSchema")
             if not (isinstance(schema, dict) and schema.get("type") == "object"):
@@ -441,8 +784,47 @@ def main():
                 "tool": tname,
             })
         servers[name] = srv
+    for stale in [name for name in cache if name not in cfg]:
+        cache.pop(stale, None)
+        dirty = True
+    if dirty:
+        save_cache(cache)
 
     by_tool = {t["name"]: t for t in tools}
+
+    def listed_tools(sname):
+        """A deferred server's filtered listing: the live refresh when the
+        server happens to be up, else the warm cache. Empty when neither
+        has the server at all."""
+        admit = cfg_admits.get(sname, lambda _: True)
+        srv = servers.get(sname)
+        live = srv.listing if srv is not None else None
+        entry = cache.get(sname)
+        cached = entry.get("tools") if isinstance(entry, dict) else None
+        return [t for t in (live or cached or []) if admit(t.get("name"))]
+
+    def is_listed(sname):
+        """Whether the server's tool list is known (cache or live): a cold
+        deferred server is not, and its first search or call lists it."""
+        entry = cache.get(sname)
+        if isinstance(entry, dict) and "tools" in entry:
+            return True
+        srv = servers.get(sname)
+        return srv is not None and srv.listing is not None
+
+    def first_listing(sname):
+        """The handshake a cold deferred mount skipped, on first use: start,
+        tools/list, persist — exactly what a warm entry would have held."""
+        srv = servers.get(sname)
+        if not srv or not srv.ensure():
+            return None
+        listing = srv.listing or []
+        admit = cfg_admits.get(sname, lambda _: True)
+        cache[sname] = {"key": spec_key(srv.spec), "tools": listing,
+                        "resources": srv.has_resources}
+        save_cache(cache)
+        srv.listing = None
+        return [t for t in listing if admit(t.get("name"))]
 
     def reply(obj):
         sys.stdout.write(json.dumps(obj) + "\n")
@@ -484,17 +866,113 @@ def main():
             if not spec:
                 reply({"id": mid, "error": f"unknown tool {msg.get('name')}"})
                 continue
-            srv = servers.get(spec["server"])
-            if not srv:
-                reply({"id": mid, "error": f"server '{spec['server']}' is down"})
+            sname = spec["server"]
+            deferred = spec.get("deferred")
+            if deferred in ("resources", "resource"):
+                srv = servers.get(sname)
+                if not srv or not srv.ensure():
+                    reply({"id": mid, "error": f"mcp server '{sname}' failed to start"})
+                    continue
+                if deferred == "resources":
+                    try:
+                        found, templates = srv.list_resources()
+                    except RuntimeError as e:
+                        reply({"id": mid, "error": str(e)})
+                        continue
+                    lines = [f"{r.get('uri', '?')} — {(r.get('name') or r.get('description') or '').splitlines()[0][:160]}"
+                             for r in found if isinstance(r, dict)]
+                    lines += [f"{t.get('uriTemplate', '?')} — template: {(t.get('name') or t.get('description') or '').splitlines()[0][:160]}"
+                              for t in templates if isinstance(t, dict)]
+                    if not lines:
+                        lines = [f"the {sname} server exposes no resources"]
+                    reply({"id": mid, "result": "\n".join(lines)})
+                    continue
+                uri = (msg.get("args") or {}).get("uri")
+                try:
+                    result = srv.read_resource(uri)
+                except RuntimeError as e:
+                    reply({"id": mid, "error": str(e)})
+                    continue
+                if result is None:
+                    reply({"id": mid, "error": f"mcp server '{sname}' did not answer"})
+                    continue
+                text, err = render_resource(result)
+                if err is not None:
+                    reply({"id": mid, "error": err})
+                else:
+                    reply({"id": mid, "result": text})
                 continue
+            if deferred == "search":
+                args = msg.get("args") or {}
+                query = args.get("query") if isinstance(args.get("query"), str) else ""
+                limit = args.get("limit") if isinstance(args.get("limit"), (int, float)) else 8
+                limit = max(1, min(int(limit), 25))
+                listing = listed_tools(sname)
+                if not listing and not is_listed(sname):
+                    listing = first_listing(sname) or []
+                if query:
+                    ranked = sorted(
+                        (t for t in listing if search_rank(t, query) > 0),
+                        key=lambda t: search_rank(t, query),
+                        reverse=True,
+                    )
+                else:
+                    ranked = listing
+                shown = ranked[:limit]
+                if not shown:
+                    reply({"id": mid, "result": (
+                        f"no {sname} tool matches {query!r} — search a different word, "
+                        "or an empty query lists everything" if query else
+                        f"the {sname} server exposes no tools")})
+                    continue
+                lines = [f"{t.get('name')} — {(t.get('description') or f'{sname} tool {t.get('name')}').splitlines()[0][:160]}"
+                         for t in shown]
+                more = len(ranked) - len(shown)
+                reply({"id": mid, "result": "\n".join(lines) + (
+                    f"\n…+{more} more (raise limit or narrow the query)" if more > 0 else "")})
+                continue
+            if deferred == "call":
+                args = msg.get("args") or {}
+                tname = args.get("name")
+                if not isinstance(tname, str) or not tname:
+                    reply({"id": mid, "error": "call needs the tool's name (from search results)"})
+                    continue
+                prefix = f"{sname}__"
+                if tname.startswith(prefix):
+                    tname = tname[len(prefix):]
+                known = {t.get("name") for t in listed_tools(sname)}
+                if not known and not is_listed(sname):
+                    known = {t.get("name") for t in (first_listing(sname) or [])}
+                if tname not in known:
+                    reply({"id": mid, "error": (
+                        f"unknown {sname} tool {tname!r} — run {prefix}search first; "
+                        "the list drifts with the server")})
+                    continue
+                call_args = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+            else:
+                tname, call_args = spec["tool"], msg.get("args") or {}
+            srv = servers.get(sname)
+            if not srv:
+                reply({"id": mid, "error": f"server '{sname}' is down"})
+                continue
+            if not srv.ensure():
+                reply({"id": mid,
+                       "error": f"mcp server '{sname}' failed to start"})
+                continue
+            if srv.listing is not None:
+                entry = cache.get(srv.name)
+                if isinstance(entry, dict) and entry.get("tools") != srv.listing:
+                    entry["tools"] = srv.listing
+                    save_cache(cache)
+                entry["resources"] = srv.has_resources
+                srv.listing = None
             result = srv.request(
                 "tools/call",
-                {"name": spec["tool"], "arguments": msg.get("args") or {}},
+                {"name": tname, "arguments": call_args},
                 CALL_TIMEOUT)
             if result is None:
                 reply({"id": mid,
-                       "error": f"mcp server '{spec['server']}' did not answer"})
+                       "error": f"mcp server '{sname}' did not answer"})
                 continue
             text, err = text_of(result)
             if err is not None:

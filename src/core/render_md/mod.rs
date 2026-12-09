@@ -1,4 +1,4 @@
-//! Terminal markdown rendering, pi-styled: one style vocabulary over one
+//! Terminal markdown rendering, the reference-styled: one style vocabulary over one
 //! engine. [`StyleStream`] renders live model output
 //! character-immediately without ever redrawing: the "settled prefix" of
 //! each line streams as it arrives, and only the currently open inline
@@ -21,7 +21,7 @@ use unicode_width::UnicodeWidthChar;
 /// next word would straddle the edge anyway.
 const WRAP_EARLY: usize = 3;
 
-/// pi caps a horizontal rule at 80 cells.
+/// A horizontal rule caps at 80 cells.
 const HR_MAX: usize = 80;
 
 /// An open inline marker waits for its closing run while the span it holds
@@ -39,7 +39,6 @@ fn within_hold(tail: &str) -> bool {
     cell_width(tail) <= HOLD_CAP
 }
 
-// ---------------------------------------------------------------------------
 fn is_setext(t: &str) -> bool {
     let Some(c) = t.chars().next() else {
         return false;
@@ -114,9 +113,7 @@ fn list_marker(t: &str) -> Option<(usize, bool)> {
     None
 }
 
-// ---------------------------------------------------------------------------
 // Inline resolver — one decision layer, shared by the row emitters
-// ---------------------------------------------------------------------------
 
 /// The styled spans the resolver produces; each renderer maps a span to
 /// palette codes its own way (`span_codes`).
@@ -131,14 +128,20 @@ enum InlSpan {
     LinkUrl,
 }
 
-/// One unit of resolved inline output: a literal character, or a styled
-/// run the emitter opens, prints and closes itself.
+/// One unit of resolved inline output: a literal character, a styled
+/// run the emitter opens, prints and closes itself, or a link (its own
+/// event so the renderer can wrap it in an OSC 8 hyperlink).
 enum InlEvent<'a> {
     Lit(char),
     Styled(InlSpan, &'a str),
+    /// markdown link: shown `text`, target `href`
+    Link {
+        text: &'a str,
+        href: &'a str,
+    },
 }
 
-/// SGR codes for a span (pi styles: strong = bold, em = italic, no hues).
+/// SGR codes for a span (strong = bold, em = italic, no hues).
 fn span_codes(p: &Palette, span: InlSpan) -> String {
     match span {
         InlSpan::Code => p.code.clone(),
@@ -258,10 +261,7 @@ fn scan_inline_events(
                         let text = &line[i + 1..close];
                         let href = &line[close + 2..close + 2 + end];
                         if !text.is_empty() {
-                            emit(InlEvent::Styled(InlSpan::Link, text));
-                            if text != href {
-                                emit(InlEvent::Styled(InlSpan::LinkUrl, &format!(" ({href})")));
-                            }
+                            emit(InlEvent::Link { text, href });
                             i = close + 2 + end + 1;
                             continue;
                         }
@@ -438,7 +438,7 @@ impl StyleStream {
         true
     }
 
-    // ---- line lifecycle ------------------------------------------------
+    // line lifecycle
 
     fn advance(&mut self, out: &mut String) {
         if matches!(self.st, St::Classify) {
@@ -624,7 +624,7 @@ impl StyleStream {
         self.marker_open = false;
     }
 
-    // ---- fenced code ---------------------------------------------------
+    // fenced code
 
     /// One content char inside a fence: everything streams in the code
     /// color under a two-space indent. A line that so far is only indent and
@@ -688,7 +688,7 @@ impl StyleStream {
         self.end_row(out);
     }
 
-    // ---- classification --------------------------------------------------
+    // classification
 
     fn decide(&self) -> Decision {
         let b = self.line.as_bytes();
@@ -891,7 +891,7 @@ impl StyleStream {
                 self.ctx = codes;
                 self.open = self.ctx.clone();
                 if level >= 3 {
-                    // pi keeps the `### ` prefix visible for deep headings
+                    // the `### ` prefix stays visible for deep headings
                     for _ in 0..level {
                         self.putc('#', out);
                     }
@@ -913,7 +913,7 @@ impl StyleStream {
                 self.st = St::Inline(at);
             }
             Decision::List { indent, at } => {
-                // pi nests four spaces per level; two source spaces nest
+                // four spaces per level; two source spaces nest
                 let level = (1 + indent / 2).min(3);
                 // replay scans the nesting lead and the marker as part of the
                 // item's text under the item's continuation budget, so the
@@ -952,7 +952,7 @@ impl StyleStream {
         }
     }
 
-    // ---- inline resolver (streaming emitter over the shared rules) -----
+    // inline resolver (streaming emitter over the shared rules)
 
     /// Resolve inline markup from `at` while it is settled: the matching
     /// rules live in `scan_inline_events`, shared with the one-shot
@@ -973,6 +973,33 @@ impl StyleStream {
                 }
                 self.span_close(out);
             }
+            InlEvent::Link { text, href } => {
+                // an OSC 8 hyperlink: the opener rides like a span-open (so
+                // it re-opens after a row break, which is invisible and
+                // correct), the link style paints the text, and the shown
+                // URL follows in parens when it differs from the target
+                let open = crate::theme::osc8_open(href);
+                self.span_open(&format!("{}{}", open, span_codes(p, InlSpan::Link)), out);
+                for ch in text.chars() {
+                    self.putc(ch, out);
+                }
+                if text != href {
+                    // close the link span first — the URL rides in its own
+                    // color, the same bytes the two-span form always printed
+                    self.span_close(out);
+                    self.span_open(&span_codes(p, InlSpan::LinkUrl), out);
+                    self.putc(' ', out);
+                    for ch in format!("({href})").chars() {
+                        self.putc(ch, out);
+                    }
+                }
+                // close: end the open span, end the hyperlink, restore ctx
+                self.span_close(out);
+                let close = crate::theme::osc8_close();
+                if !close.is_empty() && !self.at_start {
+                    out.push_str(close);
+                }
+            }
         });
         self.st = St::Inline(i);
         // stopped early = a marker still holds its span
@@ -980,7 +1007,7 @@ impl StyleStream {
         self.line = line;
     }
 
-    // ---- row emitter ----------------------------------------------------
+    // row emitter
 
     /// Write one character: lazy row start (margin + open codes), tab
     /// stops from the absolute column, hard wrap with the continuation
@@ -1037,7 +1064,7 @@ impl StyleStream {
                 return;
             }
             // over the edge, or an opening mark that would leave the row no
-            // room for what it opens (禁则処理): the scanner wraps by this
+            // room for what it opens (kinsoku): the scanner wraps by this
             // same rule, so a wrapped answer replays byte for byte
             if self.cells > 0
                 && (self.cells + w > budget || (moves_down(c) && self.cells + w >= budget))
@@ -1153,9 +1180,7 @@ fn may_be_hr(t: &str) -> bool {
     hr_markers(t).is_some()
 }
 
-// ---------------------------------------------------------------------------
 // shared wrapping / measuring
-// ---------------------------------------------------------------------------
 
 /// The one wrap scanner: writes `text` into `out` hard-wrapped at `width`
 /// terminal cells, preferring a break just after the last space that fit.
@@ -1198,7 +1223,7 @@ fn row_break(out: &mut String, row_prefix: &str, ansi: bool, active: &str) {
 /// ([`StyleStream::putc`]) — a space is taken as the break point only when
 /// it lands within [`WRAP_EARLY`] cells of the edge (a space further in
 /// fills the row instead: live cannot ask for printed bytes back), an
-/// opening mark moves down rather than ending a row (禁则処理), and a row
+/// opening mark moves down rather than ending a row (kinsoku), and a row
 /// never exceeds `width` (a wider row would soft-wrap and lose its margin).
 /// The first visual row starts with `first_prefix`, continuation rows with
 /// `row_prefix`; with `ansi`, an open SGR span is tracked and re-opened
@@ -1220,7 +1245,12 @@ fn wrap_scan(
     let mut i = 0usize;
     while i < bytes.len() {
         if ansi && bytes[i] == 0x1b {
-            let end = text[i..].find('m').map_or(text.len(), |p| i + p + 1);
+            // any escape sequence is invisible (SGR color, OSC 8
+            // hyperlinks): ride whole and cost no cells. The SGR reset
+            // clears the tracked span; anything else stays open, so a row
+            // break re-issues it (an OSC 8 re-open is invisible and
+            // correct — the link survives the wrap).
+            let end = escape_end(bytes, i);
             let seq = &text[i..end];
             if seq == "\x1b[0m" {
                 active.clear();
@@ -1411,41 +1441,17 @@ pub(crate) fn cell_width(s: &str) -> usize {
     w
 }
 
-/// Byte offset just past the escape sequence starting at `i` (`ESC`). Handles
-/// CSI (`ESC [`…final), OSC (`ESC ]`…BEL/ST), and the short two-byte forms, so
-/// a stray sequence can never make us skip real content or count a control
-/// byte as a cell.
+/// Byte offset just past the escape sequence starting at `i` (`ESC`). The
+/// one parser lives in `core::text::escape_len`; this wraps it with the
+/// width-accounting convention that an unterminated tail (no terminator
+/// before the input ends) runs to the end, so a stray sequence can never
+/// make us skip real content or count a control byte as a cell.
 pub(crate) fn escape_end(bytes: &[u8], i: usize) -> usize {
-    let n = bytes.len();
-    match bytes.get(i + 1) {
-        Some(b'[') => {
-            let mut j = i + 2;
-            while j < n {
-                if (0x40..=0x7E).contains(&bytes[j]) {
-                    return j + 1;
-                }
-                j += 1;
-            }
-            n
-        }
-        Some(b']') => {
-            let mut j = i + 2;
-            while j < n {
-                match bytes[j] {
-                    0x07 => return j + 1,
-                    0x1b if bytes.get(j + 1) == Some(&b'\\') => return j + 2,
-                    _ => j += 1,
-                }
-            }
-            n
-        }
-        Some(_) => i + 2,
-        None => n,
-    }
+    crate::core::text::escape_len(bytes, i).unwrap_or(bytes.len())
 }
 
 /// Terminal cell width: delegated to [`unicode-width`] (the same source
-/// `codex` uses), with the one emulator correction for U+FF9E/U+FF9F
+/// used by several terminal agents), with the one emulator correction for U+FF9E/U+FF9F
 /// halfwidth voiced sound marks, which [`unicode-width`] reports as 0 but
 /// real terminals render as 1 cell. Getting this right keeps hard-wrap widths
 /// aligned with the terminal's real column count, so rows don't soft-wrap

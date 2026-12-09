@@ -1,4 +1,4 @@
 /target
-.reference
-.llm/
-.claude/
+.yak/
+__pycache__/
+examples/extensions/mcp_cache.json
