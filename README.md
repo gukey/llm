@@ -16,6 +16,30 @@ The core is only the agent loop, request path, threads, tools and extension prot
 
 One binary, four direct dependencies (`ureq`, `serde`, `serde_json`, `unicode-width`), no async runtime, every other piece handwritten in-tree. Linux, macOS and Windows.
 
+## Maintained edition / ?????
+
+This branch is based on upstream **Yak v0.7.0** and contains two interaction improvements. The fork's [main branch](https://github.com/gukey/llm/tree/main) follows [upstream](https://github.com/imjiaoyuan/yak). This `maintained` branch carries the independently maintained enhanced version.
+
+**Windows x64 download:** [Latest maintained release](https://github.com/gukey/llm/releases/tag/maintained-v0.7.0-1) (includes `yak.exe` and its SHA-256 checksum).
+
+### Mid-task steering / ?????????
+
+While the agent runs, the input composer stays at the bottom of the terminal and output scrolls above it. Type a supplement and press Enter to update the current task. Multiple messages are delivered in order at safe execution boundaries. Running tools can finish, unstarted calls are reconsidered, and a final answer only completes the task after all accepted supplements have been processed. RPC clients can use `steer` with `task_id` and `message_id` for scoped, idempotent delivery.
+
+- Enter ? supplement the active task.
+- `/next <task>` ? explicitly schedule a separate task.
+- Esc or Ctrl+C ? cancel the active task; unprocessed input remains recoverable.
+
+![Live steering in Windows ConPTY using a local mock model](docs/assets/maintained-steering.png)
+
+### Thinking selection / ??????
+
+Type `/th`, press Tab and Enter, choose the provider/model-specific thinking level, then press Enter again. Explicit `/thinking <level>` remains supported. The selectable values use the provider's model metadata when available and provider-specific presets otherwise, so OpenAI and DeepSeek can expose their respective options.
+
+![Thinking selection in Windows ConPTY using a local mock model](docs/assets/maintained-thinking.png)
+
+Both captures are from an actual Windows terminal session against a local mock model. The source retains the synchronous agent loop and existing dependencies. The original upstream project and license are preserved.
+
 ## Install
 
 On Arch Linux, install one of the AUR packages with an AUR helper:
