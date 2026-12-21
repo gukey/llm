@@ -3,14 +3,14 @@
 基于原作者 [imjiaoyuan/yak v0.7.0](https://github.com/imjiaoyuan/yak) 开发。本分支是 `gukey/llm` 的独立维护分支，加入了思考强度快捷选择和任务运行期间实时追加指令的功能。
 
 - [main 分支](https://github.com/gukey/llm/tree/main)：同步原作者代码。
-- [maintained 分支](https://github.com/gukey/llm/tree/maintained)：自维护增强版完整源码。
+- [llm-yak 分支](https://github.com/gukey/llm/tree/llm-yak)：自维护增强版完整源码。
 - [上游 PR #4](https://github.com/imjiaoyuan/yak/pull/4)：向原作者提交的两项交互改进。
 
 ## Windows 下载
 
-**[直接下载 yak.exe（v0.7.0 增强版）](https://github.com/gukey/llm/releases/download/maintained-v0.7.0-1/yak.exe)**
+**[直接下载 yak.exe（v0.7.0 增强版）](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.0-1/yak.exe)**
 
-[版本发布说明和 SHA-256 校验文件](https://github.com/gukey/llm/releases/tag/maintained-v0.7.0-1)。
+[版本发布说明和 SHA-256 校验文件](https://github.com/gukey/llm/releases/tag/llm-yak-v0.7.0-1)。
 
 下载后，在 CMD 或 PowerShell 中运行 `yak.exe` 即可进入交互模式。已有配置、会话及插件可以继续使用，插件仍需遵循上游版本的迁移说明。
 
@@ -54,7 +54,7 @@ RPC 客户端可以通过 `steer` 追加指令，使用 `task_id` 和 `message_i
 从源码编译：
 
 ```powershell
-git clone --branch maintained https://github.com/gukey/llm.git
+git clone --branch llm-yak https://github.com/gukey/llm.git
 cd llm
 cargo build --release --locked
 ```
