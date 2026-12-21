@@ -1,4 +1,67 @@
-# yak
+# Yak 自维护增强版
+
+基于原作者 [imjiaoyuan/yak v0.7.0](https://github.com/imjiaoyuan/yak) 开发。本分支是 `gukey/llm` 的独立维护分支，加入了思考强度快捷选择和任务运行期间实时追加指令的功能。
+
+- [main 分支](https://github.com/gukey/llm/tree/main)：同步原作者代码。
+- [maintained 分支](https://github.com/gukey/llm/tree/maintained)：自维护增强版完整源码。
+- [上游 PR #4](https://github.com/imjiaoyuan/yak/pull/4)：向原作者提交的两项交互改进。
+
+## Windows 下载
+
+**[直接下载 yak.exe（v0.7.0 增强版）](https://github.com/gukey/llm/releases/download/maintained-v0.7.0-1/yak.exe)**
+
+[版本发布说明和 SHA-256 校验文件](https://github.com/gukey/llm/releases/tag/maintained-v0.7.0-1)。
+
+下载后，在 CMD 或 PowerShell 中运行 `yak.exe` 即可进入交互模式。已有配置、会话及插件可以继续使用，插件仍需遵循上游版本的迁移说明。
+
+## 功能一：任务运行期间实时追加指令
+
+在模型推理或工具执行期间，终端底部始终保留可编辑的输入栏，执行内容在输入栏上方滚动。用户随时输入补充要求、纠正方向或修改任务目标，按回车提交。
+
+已接受的补充消息按提交顺序在安全执行节点注入当前任务。正在执行的工具可以正常结束，尚未执行的工具计划会依据最新指令重新评估。模型准备结束时如果还有追加消息，会继续当前任务，直到处理完毕。
+
+| 操作 | 效果 |
+| --- | --- |
+| 普通输入 + Enter | 向当前任务追加指令 |
+| `/next <新任务>` | 等当前任务完成后执行独立新任务 |
+| Esc / Ctrl+C | 中断当前任务，保留待处理输入 |
+
+RPC 客户端可以通过 `steer` 追加指令，使用 `task_id` 和 `message_id` 关联当前任务及去重。显式的 `follow_up` 用于独立后续任务。
+
+![实时追加指令与底部输入栏](docs/assets/maintained-steering.png)
+
+*实际 Windows ConPTY 终端运行截图，使用本地模拟模型。*
+
+## 功能二：思考强度快捷选择
+
+1. 输入 `/th`，按 Tab 自动补全为 `/thinking`。
+2. 按 Enter 打开当前模型的思考强度选择器。
+3. 使用方向键选择所需强度，再按 Enter 确认。
+
+保留原有的 `/thinking <level>` 参数形式，并与 `/model` 共用模型能力选择逻辑。不同厂商和模型使用对应的思考强度选项，优先通过官方模型元数据获取能力信息，其余使用对应的预设配置。例如 DeepSeek 支持 low、high、max 等选项及显式关闭思考，GPT-5.5 则支持 none、low、medium、high、xhigh。
+
+![思考强度选择器](docs/assets/maintained-thinking.png)
+
+*实际 Windows ConPTY 终端运行截图，使用本地模拟模型展示厂商能力选项。*
+
+## 源码与测试
+
+- 基于上游 v0.7.0 源码，保留原有同步 Agent Loop、插件机制和依赖。
+- Rust 单元及集成测试共 684 项通过，9 项忽略。
+- 完整项目 E2E、RPC 追加指令、Windows 终端交互及思考强度选择测试通过。
+- Windows x64 Release 已编译并发布，可通过 SHA-256 校验下载文件。
+
+从源码编译：
+
+```powershell
+git clone --branch maintained https://github.com/gukey/llm.git
+cd llm
+cargo build --release --locked
+```
+
+Windows 编译产物位于 `target\release\yak.exe`。
+
+## 上游 Yak 项目说明
 
 [![release](https://img.shields.io/github/v/release/imjiaoyuan/yak)](https://github.com/imjiaoyuan/yak/releases/latest)
 [![tests](https://img.shields.io/github/actions/workflow/status/imjiaoyuan/yak/ci.yml?label=tests)](https://github.com/imjiaoyuan/yak/actions/workflows/ci.yml)
@@ -15,30 +78,6 @@ A plugin-based harness for LLMs in Rust that lives in your terminal: `yak "fix t
 The core is only the agent loop, request path, threads, tools and extension protocol. Everything else is an independent plugin; uninstalled means absent, not broken.
 
 One binary, four direct dependencies (`ureq`, `serde`, `serde_json`, `unicode-width`), no async runtime, every other piece handwritten in-tree. Linux, macOS and Windows.
-
-## Maintained edition / ?????
-
-This branch is based on upstream **Yak v0.7.0** and contains two interaction improvements. The fork's [main branch](https://github.com/gukey/llm/tree/main) follows [upstream](https://github.com/imjiaoyuan/yak). This `maintained` branch carries the independently maintained enhanced version.
-
-**Windows x64 download:** [Latest maintained release](https://github.com/gukey/llm/releases/tag/maintained-v0.7.0-1) (includes `yak.exe` and its SHA-256 checksum).
-
-### Mid-task steering / ?????????
-
-While the agent runs, the input composer stays at the bottom of the terminal and output scrolls above it. Type a supplement and press Enter to update the current task. Multiple messages are delivered in order at safe execution boundaries. Running tools can finish, unstarted calls are reconsidered, and a final answer only completes the task after all accepted supplements have been processed. RPC clients can use `steer` with `task_id` and `message_id` for scoped, idempotent delivery.
-
-- Enter ? supplement the active task.
-- `/next <task>` ? explicitly schedule a separate task.
-- Esc or Ctrl+C ? cancel the active task; unprocessed input remains recoverable.
-
-![Live steering in Windows ConPTY using a local mock model](docs/assets/maintained-steering.png)
-
-### Thinking selection / ??????
-
-Type `/th`, press Tab and Enter, choose the provider/model-specific thinking level, then press Enter again. Explicit `/thinking <level>` remains supported. The selectable values use the provider's model metadata when available and provider-specific presets otherwise, so OpenAI and DeepSeek can expose their respective options.
-
-![Thinking selection in Windows ConPTY using a local mock model](docs/assets/maintained-thinking.png)
-
-Both captures are from an actual Windows terminal session against a local mock model. The source retains the synchronous agent loop and existing dependencies. The original upstream project and license are preserved.
 
 ## Install
 
