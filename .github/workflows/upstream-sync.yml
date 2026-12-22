@@ -1,0 +1,258 @@
+name: upstream-sync
+on:
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: "指定上游正式版标签（留空自动检测最新正式版）"
+        required: false
+        default: ""
+      dry_run:
+        description: "只检查并输出同步计划，不创建分支或 PR"
+        type: boolean
+        default: false
+      auto_release:
+        description: "全部检查通过后自动合并同步 PR 并发布增强版（默认关闭，首次发布须人工确认）"
+        type: boolean
+        default: false
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      should_sync: ${{ steps.detect.outputs.should_sync }}
+      upstream_tag: ${{ steps.detect.outputs.target_tag }}
+      current_tag: ${{ steps.detect.outputs.current_tag }}
+      upstream_commit: ${{ steps.fetch.outputs.upstream_commit }}
+      sync_branch: ${{ steps.fetch.outputs.sync_branch }}
+      next_tag: ${{ steps.fetch.outputs.next_tag }}
+      next_revision: ${{ steps.fetch.outputs.next_revision }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: llm-yak
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Detect latest upstream stable release
+        id: detect
+        env:
+          TARGET_TAG: ${{ inputs.target_tag }}
+        run: |
+          python - <<'PY'
+          import json, os, re, urllib.request
+          baseline = json.load(open(".github/upstream-baseline.json", encoding="utf-8"))
+          current = baseline["upstream_tag"]
+          target = os.environ.get("TARGET_TAG", "").strip()
+          if not target:
+              req = urllib.request.Request(
+                  "https://api.github.com/repos/imjiaoyuan/yak/releases?per_page=30",
+                  headers={"User-Agent": "yak-upstream-sync"},
+              )
+              releases = json.load(urllib.request.urlopen(req, timeout=30))
+              stable = [r for r in releases if not r.get("draft") and not r.get("prerelease")]
+              if not stable:
+                  raise SystemExit("no stable upstream release found")
+              target = stable[0]["tag_name"]
+          if not re.match(r"^v\d+\.\d+\.\d+$", target):
+              raise SystemExit(f"target tag {target} is not a stable vX.Y.Z release")
+          should = "false" if target == current else "true"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"target_tag={target}\n")
+              out.write(f"current_tag={current}\n")
+              out.write(f"should_sync={should}\n")
+          print(f"current={current} target={target} should_sync={should}")
+          PY
+      - name: Summarize sync decision
+        run: |
+          if [ "${{ steps.detect.outputs.should_sync }}" = "false" ]; then
+            echo "上游已是最新稳定版 ${{ steps.detect.outputs.current_tag }}，无需同步。" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "检测到上游新版本 ${{ steps.detect.outputs.target_tag }}（当前基线 ${{ steps.detect.outputs.current_tag }}）。" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Fetch upstream tags and validate compatibility
+        id: fetch
+        if: steps.detect.outputs.should_sync == 'true'
+        run: |
+          git remote add upstream https://github.com/imjiaoyuan/yak.git 2>/dev/null || git remote set-url upstream https://github.com/imjiaoyuan/yak.git
+          git fetch --force --tags upstream
+          tag="${{ steps.detect.outputs.target_tag }}"
+          if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "::error::上游标签 $tag 不存在"
+            exit 1
+          fi
+          commit="$(git rev-list -n 1 "refs/tags/$tag")"
+          ver="${tag#v}"
+          cargo_ver="$(git show "$tag:Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1)"
+          if [ "$cargo_ver" != "$ver" ]; then
+            echo "::error::上游标签 $tag 的 Cargo.toml 版本为 $cargo_ver，与标签版本不一致，需要人工确认兼容性"
+            exit 1
+          fi
+          echo "upstream_commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "sync_branch=sync/upstream-$tag" >> "$GITHUB_OUTPUT"
+          echo "next_tag=llm-yak-v$ver-1" >> "$GITHUB_OUTPUT"
+          echo "next_revision=1" >> "$GITHUB_OUTPUT"
+          echo "上游提交 $commit，计划分支 sync/upstream-$tag，计划标签 llm-yak-v$ver-1。" >> "$GITHUB_STEP_SUMMARY"
+
+  sync:
+    needs: prepare
+    if: needs.prepare.outputs.should_sync == 'true' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    outputs:
+      pr_number: ${{ steps.pr.outputs.pr_number }}
+      pr_url: ${{ steps.pr.outputs.pr_url }}
+    env:
+      UPSTREAM_TAG: ${{ needs.prepare.outputs.upstream_tag }}
+      UPSTREAM_COMMIT: ${{ needs.prepare.outputs.upstream_commit }}
+      SYNC_BRANCH: ${{ needs.prepare.outputs.sync_branch }}
+      NEXT_TAG: ${{ needs.prepare.outputs.next_tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: llm-yak
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: upstream-sync
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Create sync branch and merge upstream
+        run: |
+          git remote add upstream https://github.com/imjiaoyuan/yak.git 2>/dev/null || git remote set-url upstream https://github.com/imjiaoyuan/yak.git
+          git fetch --force --tags upstream
+          git checkout -B "$SYNC_BRANCH"
+          python .github/tools/maintained_sync.py check-features
+          if ! git merge --no-ff "$UPSTREAM_TAG" -m "同步上游 $UPSTREAM_TAG 至增强版"; then
+            echo "冲突文件："
+            git diff --name-only --diff-filter=U || true
+            echo "::error::合并上游 $UPSTREAM_TAG 时发生冲突，已停止自动同步；稳定版本与已有发行未受影响"
+            exit 1
+          fi
+          python .github/tools/maintained_sync.py check-features
+          cargo_ver="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "v$cargo_ver" != "$UPSTREAM_TAG" ]; then
+            echo "::error::合并后 Cargo.toml 版本 $cargo_ver 与上游标签 $UPSTREAM_TAG 不一致"
+            exit 1
+          fi
+      - name: Update baseline and maintenance record
+        run: |
+          old_commit="$(python -c 'import json;print(json.load(open(".github/upstream-baseline.json"))["upstream_commit"])')"
+          mkdir -p docs/upstream-changelog
+          {
+            echo "# 上游 $UPSTREAM_TAG 变更（自动生成）"
+            echo
+            echo '```'
+            git log --oneline "$old_commit..$UPSTREAM_TAG"
+            echo '```'
+          } > "docs/upstream-changelog/$UPSTREAM_TAG.md"
+          python .github/tools/maintained_sync.py bump \
+            --tag "$UPSTREAM_TAG" \
+            --commit "$UPSTREAM_COMMIT" \
+            --revision "${{ needs.prepare.outputs.next_revision }}" \
+            --date "$(date -u +%F)"
+          python .github/tools/maintained_sync.py check-features
+          git add .github/upstream-baseline.json "docs/维护手册.md" "docs/upstream-changelog/$UPSTREAM_TAG.md"
+          git commit -m "更新上游 $UPSTREAM_TAG 基线与维护记录"
+      - name: Code checks and compatibility tests
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          cargo build
+          python .github/maintained_regression.py target/debug/yak
+          python .github/provider_login_test.py
+          python .github/chatgpt_plugin_test.py
+          python .github/gemini_plugin_test.py
+          python .github/export_test.py
+          python .github/extension_layout_test.py
+      - name: Generate PR notes
+        run: |
+          ver="${UPSTREAM_TAG#v}"
+          python .github/tools/maintained_sync.py notes \
+            --upstream-log "docs/upstream-changelog/$UPSTREAM_TAG.md" \
+            --tag "$NEXT_TAG" \
+            --version "$ver-1" \
+            --out pr-body.md
+      - name: Push sync branch
+        run: |
+          if git ls-remote --exit-code --heads origin "$SYNC_BRANCH" >/dev/null 2>&1; then
+            git push --force-with-lease origin "HEAD:refs/heads/$SYNC_BRANCH"
+          else
+            git push origin "HEAD:refs/heads/$SYNC_BRANCH"
+          fi
+      - name: Create or update draft review PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          title="同步上游 $UPSTREAM_TAG 至增强版（待审核）"
+          existing="$(gh pr list --head "$SYNC_BRANCH" --base llm-yak --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --title "$title" --body-file pr-body.md
+            pr="$existing"
+          else
+            pr="$(gh pr create --base llm-yak --head "$SYNC_BRANCH" --title "$title" --body-file pr-body.md --json number --jq .number)"
+          fi
+          echo "pr_number=$pr" >> "$GITHUB_OUTPUT"
+          echo "pr_url=https://github.com/${{ github.repository }}/pull/$pr" >> "$GITHUB_OUTPUT"
+          echo "已创建待审核同步 PR：https://github.com/${{ github.repository }}/pull/$pr" >> "$GITHUB_STEP_SUMMARY"
+      - name: Auto release after full verification
+        if: inputs.auto_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          pr="${{ steps.pr.outputs.pr_number }}"
+          gh pr merge "$pr" --merge
+          git fetch origin llm-yak
+          git checkout -B llm-yak origin/llm-yak
+          git tag "$NEXT_TAG"
+          git push origin "$NEXT_TAG"
+          gh workflow run fork-release.yml --ref llm-yak -f tag="$NEXT_TAG"
+          echo "已自动合并 PR #$pr 并触发 $NEXT_TAG 发布" >> "$GITHUB_STEP_SUMMARY"
+
+  windows-build:
+    needs: [prepare, sync]
+    if: needs.prepare.outputs.should_sync == 'true' && !inputs.dry_run && needs.sync.result == 'success'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.sync_branch }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: upstream-sync-windows
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build Windows x64 release
+        run: cargo build --release --locked
+      - name: Maintained enhancement regression
+        run: python .github/maintained_regression.py target/release/yak.exe
+      - name: Stage checksummed asset
+        shell: pwsh
+        run: |
+          Copy-Item target\release\yak.exe yak.exe -Force
+          python -c "import hashlib, pathlib; p=pathlib.Path('yak.exe'); h=hashlib.sha256(p.read_bytes()).hexdigest(); pathlib.Path('yak.exe.sha256').write_text(f'{h}  yak.exe\n', encoding='utf-8')"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yak-windows-x64-sync-candidate
+          path: |
+            yak.exe
+            yak.exe.sha256

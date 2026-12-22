@@ -1,0 +1,48 @@
+name: maintained-checks
+on:
+  push:
+    branches: [llm-yak]
+  pull_request:
+    branches: [llm-yak]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  features:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Own feature markers
+        run: python .github/tools/maintained_sync.py check-features
+
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: maintained-checks
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build
+      - name: Maintained enhancement regression
+        run: python .github/maintained_regression.py target/debug/yak
+      - name: Bundled plugin suites
+        run: |
+          python .github/provider_login_test.py
+          python .github/chatgpt_plugin_test.py
+          python .github/gemini_plugin_test.py
+          python .github/export_test.py
+          python .github/extension_layout_test.py
+      - name: End-to-end smoke
+        run: python .github/ci_e2e.py target/debug/yak

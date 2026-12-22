@@ -1,0 +1,158 @@
+name: fork-release
+on:
+  push:
+    tags: ["llm-yak-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的增强版标签，例如 llm-yak-v0.7.0-4"
+        required: true
+permissions:
+  contents: write
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      revision: ${{ steps.resolve.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Resolve and validate tag
+        id: resolve
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            tag="${{ inputs.tag }}"
+          else
+            tag="$GITHUB_REF_NAME"
+          fi
+          if ! printf '%s' "$tag" | grep -Eq '^llm-yak-v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$'; then
+            echo "::error::invalid enhanced release tag: $tag"
+            exit 1
+          fi
+          git checkout "$tag"
+          ver="${tag#llm-yak-v}"
+          rev="${ver##*-}"
+          ver="${ver%-*}"
+          cargo_ver="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "$cargo_ver" != "$ver" ]; then
+            echo "::error::tag base $ver does not match Cargo.toml $cargo_ver"
+            exit 1
+          fi
+          base_tag="$(python -c 'import json;print(json.load(open(".github/upstream-baseline.json"))["upstream_tag"])')"
+          if [ "$base_tag" != "v$ver" ]; then
+            echo "::error::tag base v$ver does not match upstream baseline $base_tag"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "revision=$rev" >> "$GITHUB_OUTPUT"
+      - name: Own feature markers
+        run: python .github/tools/maintained_sync.py check-features
+
+  test:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fork-release-test
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build
+      - name: Maintained enhancement regression
+        run: python .github/maintained_regression.py target/debug/yak
+      - name: Bundled plugin suites
+        run: |
+          python .github/provider_login_test.py
+          python .github/chatgpt_plugin_test.py
+          python .github/gemini_plugin_test.py
+          python .github/export_test.py
+          python .github/extension_layout_test.py
+      - name: End-to-end smoke
+        run: python .github/ci_e2e.py target/debug/yak
+
+  windows-build:
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fork-release-windows
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build Windows x64 release
+        run: cargo build --release --locked
+      - name: Maintained enhancement regression
+        run: python .github/maintained_regression.py target/release/yak.exe
+      - name: Stage release assets
+        shell: pwsh
+        run: |
+          Copy-Item target\release\yak.exe yak.exe -Force
+          python -c "import hashlib, pathlib; p=pathlib.Path('yak.exe'); h=hashlib.sha256(p.read_bytes()).hexdigest(); pathlib.Path('yak.exe.sha256').write_text(f'{h}  yak.exe\n', encoding='utf-8')"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yak-windows-x64
+          path: |
+            yak.exe
+            yak.exe.sha256
+
+  release:
+    needs: [verify, test, windows-build]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: yak-windows-x64
+      - name: Generate release notes
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          REVISION: ${{ needs.verify.outputs.revision }}
+        run: |
+          python .github/tools/maintained_sync.py notes --tag "$TAG" --version "$VERSION-$REVISION" --out RELEASE_NOTES.md
+          cat RELEASE_NOTES.md
+      - name: Publish GitHub release
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          REVISION: ${{ needs.verify.outputs.revision }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" yak.exe yak.exe.sha256 --clobber
+            gh release edit "$TAG" --notes-file RELEASE_NOTES.md
+          else
+            gh release create "$TAG" yak.exe yak.exe.sha256 \
+              --title "llm-yak Yak v$VERSION 自维护增强版 $REVISION" \
+              --notes-file RELEASE_NOTES.md
+          fi
+          gh release view "$TAG" --json url,assets
