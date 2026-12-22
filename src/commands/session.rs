@@ -28,12 +28,12 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
     // housekeeping: the editor's scratch dir (pasted images, ctrl+g buffers)
     // has no other reaper, so every agent start sweeps it
     crate::core::tmp::prune_user_tmp();
-    // This fork embeds the `providers` plugin, so a clean install has
-    // `/login`, `/logout` and the provider presets without a manual copy.
-    // Seed it before discovery; an extraction failure must not hide the
-    // ordinary config/manual-plugin path.
-    if let Err(e) = crate::agent::ext::ensure_bundled_providers() {
-        eprintln!("Warning: could not install the bundled providers plugin: {e}");
+    // This fork embeds the `providers` and `export` plugins, so a clean
+    // install has `/login`, `/logout`, the provider presets and `/export`
+    // without a manual copy. Seed them before discovery; an extraction
+    // failure must not hide the ordinary config/manual-plugin path.
+    if let Err(e) = crate::agent::ext::ensure_bundled_plugins() {
+        eprintln!("Warning: could not install the bundled plugins: {e}");
     }
     // extensions start connecting now, on a background thread: discovery is
     // a few readdirs (synchronous), but the spawn+handshake is slow — the
