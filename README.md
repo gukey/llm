@@ -8,11 +8,19 @@
 
 ## Windows 下载
 
-**[直接下载 yak.exe（v0.7.0 增强版修订 3）](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.0-3/yak.exe)**
+**[直接下载 yak.exe（v0.7.0 增强版修订 4）](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.0-4/yak.exe)**
 
-[版本发布说明和 SHA-256 校验文件](https://github.com/gukey/llm/releases/tag/llm-yak-v0.7.0-3)。
+[版本发布说明和 SHA-256 校验文件](https://github.com/gukey/llm/releases/tag/llm-yak-v0.7.0-4)。
 
 下载后，在 CMD 或 PowerShell 中运行 `yak.exe` 即可进入交互模式。已有配置、会话及插件可以继续使用，插件仍需遵循上游版本的迁移说明。
+
+增强版更新请使用 `install-llm-yak.ps1`（默认只从本仓库的 `llm-yak-v*` 发行获取，不会用原作者官方版本覆盖增强版）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install-llm-yak.ps1
+```
+
+维护、上游同步、冲突处理、回归测试与回滚流程见[中文维护手册](docs/维护手册.md)。
 
 ### 内置 providers 与 export 插件
 
