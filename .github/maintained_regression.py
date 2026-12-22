@@ -111,7 +111,11 @@ def check_seeded_plugins(binary: pathlib.Path, tmp: pathlib.Path) -> None:
             if recorded.get(name) != sha256_file(path):
                 fail(f"bundled marker hash mismatch for {plugin}/{name}")
             source = ROOT / "extensions" / plugin / name
-            if path.read_bytes() != source.read_bytes():
+            # A release built on another platform may embed CRLF while this
+            # checkout uses LF (or the reverse); compare content normalized.
+            if path.read_bytes().replace(b"\r\n", b"\n") != source.read_bytes().replace(
+                b"\r\n", b"\n"
+            ):
                 fail(f"seeded {plugin}/{name} differs from the embedded source")
         if plugin == "providers":
             text = (directory / "main.py").read_text(encoding="utf-8")
