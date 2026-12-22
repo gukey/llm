@@ -8,9 +8,9 @@
 
 ## Windows 下载
 
-**[直接下载 yak.exe（v0.7.0 增强版修订 4）](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.0-4/yak.exe)**
+**[直接下载 yak.exe（v0.7.0 增强版修订 5）](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.0-5/yak.exe)**
 
-[版本发布说明和 SHA-256 校验文件](https://github.com/gukey/llm/releases/tag/llm-yak-v0.7.0-4)。
+[版本发布说明和 SHA-256 校验文件](https://github.com/gukey/llm/releases/tag/llm-yak-v0.7.0-5)。
 
 下载后，在 CMD 或 PowerShell 中运行 `yak.exe` 即可进入交互模式。已有配置、会话及插件可以继续使用，插件仍需遵循上游版本的迁移说明。
 
@@ -30,7 +30,7 @@ powershell -ExecutionPolicy Bypass -File install-llm-yak.ps1
 
 ## 功能一：任务运行期间实时追加指令
 
-在模型推理或工具执行期间，终端底部只保留两行：上一行是极简状态栏 `● Running │ Thinking: Default`，下一行是可编辑输入栏，执行内容在上方滚动。用户随时输入补充要求、纠正方向或修改任务目标，按回车提交。
+采用类似 Codex CLI 的自然连续对话布局：状态栏与可编辑输入栏始终紧跟在最后一条对话/工具内容之后，而不是强行吸附到终端窗口底部。内容尚未填满窗口时，剩余空白留在输入栏下方；随着模型流式输出、工具执行或新内容产生，状态栏和输入栏被内容自然向下推动；当内容达到窗口高度后进入正常滚动模式，状态栏与输入栏自然到达窗口底部。新一轮对话紧接上一轮结束位置开始，终端尺寸变化时重新计算布局；用户主动向上滚动查看历史时，后台流式输出会暂存待用户回到底部后再刷新，不会主动拉回底部。用户随时可在输入栏输入补充要求、纠正方向或修改任务目标，按回车提交，流式输出不会丢失正在编辑的内容。
 
 状态栏根据真实任务生命周期切换，仅圆点与状态名使用对应颜色；思考强度、分隔符等辅助信息为低亮度灰色，不使用闪烁、渐变或彩色背景：
 
@@ -58,7 +58,7 @@ RPC 客户端可以通过 `steer` 追加指令，使用 `task_id` 和 `message_i
 
 ![实时追加指令与底部输入栏](docs/assets/maintained-steering.png)
 
-*从实际 Windows 原生控制台缓冲区捕获。工具继续输出时，底部状态行和输入栏各自保持固定位置。*
+*从实际 Windows 原生控制台缓冲区捕获。状态栏和输入栏紧跟内容之后并随输出自然下移，空白始终留在输入区域下方。*
 
 ## 功能二：思考强度快捷选择
 
@@ -67,6 +67,8 @@ RPC 客户端可以通过 `steer` 追加指令，使用 `task_id` 和 `message_i
 3. 使用方向键选择所需强度，再按 Enter 确认。
 
 运行过程中同样支持上述选择方式，可在同一任务中多次打开选择器。若旧选择器尚未确认，直接输入新的 `/th` 或其他文字会关闭旧选择器并回到输入编辑，Tab 始终将 `/th` 补全为 `/thinking`。当前请求正常完成，新强度从下一次模型请求开始生效；最后一轮才提交的设置会保存到后续任务。待生效强度会显示在状态行中，重复提交同一个强度不会进入任务队列。
+
+每个对话会单独记住自己的思考强度（保存在会话线程与 `threads/thread-prefs.json`）：退出后重新恢复同一对话会自动沿用该对话的等级，不需要每次重新设置，也不会被其他对话或全局默认值覆盖；新建对话仍使用 `config.json` 中的全局默认值。
 
 保留原有的 `/thinking <level>` 参数形式，并与 `/model` 共用模型能力选择逻辑。不同厂商和模型使用对应的思考强度选项，优先通过官方模型元数据获取能力信息，其余使用对应的预设配置。例如 DeepSeek 支持 low、high、max 等选项及显式关闭思考，GPT-5.5 则支持 none、low、medium、high、xhigh。
 
@@ -78,7 +80,8 @@ RPC 客户端可以通过 `steer` 追加指令，使用 `task_id` 和 `message_i
 
 - 基于上游 v0.7.0 源码，保留原有同步 Agent Loop、插件机制和依赖。
 - Rust 单元及集成测试、完整项目 E2E、RPC 追加指令、Windows 原生控制台和 ConPTY 交互、思考强度选择测试通过。短窗口内连续输出 35 行模型内容及 40 行工具日志后，状态行、输入栏和未提交草稿保持正常。
-- 回归覆盖六种状态及配色、无快捷提示的极简底部、重复打开思考强度选择器、旧选择器未关闭时重新补全，以及任务结束后在连续多轮对话中再次补全并生效。
+- 回归覆盖自然连续布局（空白会话、短对话、流式逐行推进、到达底部后的滚动、多行输入、窗口缩放、执行期间缩放与手动上滚）、六种状态及配色、无快捷提示的极简底部、重复打开思考强度选择器、旧选择器未关闭时重新补全，以及任务结束后在连续多轮对话中再次补全并生效。
+- 对话级思考强度持久化覆盖：运行中调整、空闲调整、退出后恢复会话沿用原强度，以及全局默认变化时新对话仍使用全局默认。
 - Windows x64 Release 可执行文件已编译。
 
 从源码编译：
@@ -185,7 +188,7 @@ The first run needs a model. Add a provider block to `~/.yak/config.json` by han
 }
 ```
 
-Then `/model` picks the model, fetches the provider's current model list, switches the session and saves the global default. Type `/th`, Tab, Enter to open the active model’s thinking selector, choose with the arrow keys and confirm with Enter. While a task runs, the bottom input row stays available; Enter submits a supplement to the current task, and `/next <task>` explicitly queues a separate task. The [provider table](docs/usage.md#providers-and-models) lists shipped providers' `kind`, `base_url` and environment variable. Provider plugins add other kinds. Install the repository's `providers` plugin and run `/reload`; it owns the `codex` and `gemini` kinds and adds `/login` and `/logout`, including an interactive provider chooser for the table above and ChatGPT sign-in:
+Then `/model` picks the model, fetches the provider's current model list, switches the session and saves the global default. Type `/th`, Tab, Enter to open the active model’s thinking selector, choose with the arrow keys and confirm with Enter. While a task runs, the status bar and input row follow the end of the conversation inline (blank space stays below the composer until content fills the window, then normal scrolling takes over); Enter submits a supplement to the current task, and `/next <task>` explicitly queues a separate task. Each conversation keeps its own thinking effort and restores it when resumed; new conversations use the configured global default. The [provider table](docs/usage.md#providers-and-models) lists shipped providers' `kind`, `base_url` and environment variable. Provider plugins add other kinds. Install the repository's `providers` plugin and run `/reload`; it owns the `codex` and `gemini` kinds and adds `/login` and `/logout`, including an interactive provider chooser for the table above and ChatGPT sign-in:
 
 ```bash
 mkdir -p ~/.yak/extensions && curl -fsSL https://github.com/imjiaoyuan/yak/archive/refs/heads/main.tar.gz | tar -xz -C ~/.yak/extensions --strip-components=2 "yak-main/extensions/providers"

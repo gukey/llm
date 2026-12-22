@@ -44,5 +44,6 @@ jobs:
           python .github/gemini_plugin_test.py
           python .github/export_test.py
           python .github/extension_layout_test.py
+          python .github/thinking_persistence_test.py target/debug/yak
       - name: End-to-end smoke
         run: python .github/ci_e2e.py target/debug/yak

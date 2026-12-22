@@ -181,6 +181,7 @@ jobs:
           python .github/gemini_plugin_test.py
           python .github/export_test.py
           python .github/extension_layout_test.py
+          python .github/thinking_persistence_test.py target/debug/yak
       - name: Generate PR notes
         run: |
           ver="${UPSTREAM_TAG#v}"
@@ -245,6 +246,11 @@ jobs:
         run: cargo build --release --locked
       - name: Maintained enhancement regression
         run: python .github/maintained_regression.py target/release/yak.exe
+      - name: Windows native layout and conversation tests
+        run: |
+          python .github/ci_windows_live_layout.py target/release/yak.exe
+          python .github/ci_windows_live_terminal.py target/release/yak.exe
+          python .github/ci_windows_thinking_resume.py target/release/yak.exe
       - name: Stage checksummed asset
         shell: pwsh
         run: |

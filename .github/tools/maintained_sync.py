@@ -112,6 +112,47 @@ REQUIRED_FEATURES = [
         "extensions/export/main.py",
         ['"commands": ["export"]'],
     ),
+    (
+        "内联自然连续布局（内容驱动输入区域位置）",
+        "src/term/live.rs",
+        [
+            "fn write_content",
+            "fn draw_locked",
+            "fn erase_sequence",
+            "viewport_scrolled_away",
+            "ensure_cursor_footer_visible",
+        ],
+    ),
+    (
+        "内联布局与空闲输入区域缩放处理",
+        "src/term/lineedit.rs",
+        ["footer_lines", "resize_if_needed", "LiveFooter"],
+    ),
+    (
+        "对话级思考强度持久化",
+        "src/agent/thread_prefs.rs",
+        ["pub fn thinking", "pub fn set_thinking", "thread-prefs.json"],
+    ),
+    (
+        "轮次记录思考强度并可重建",
+        "src/agent/session/persistence.rs",
+        ['"thinking"', "pub thinking", "identity.thinking"],
+    ),
+    (
+        "恢复会话还原该对话思考强度",
+        "src/agent/session/mod.rs",
+        ["thread_prefs::thinking", "persist_thread_thinking", "configured_default_thinking"],
+    ),
+    (
+        "启动时按对话/全局默认解析思考强度",
+        "src/commands/session.rs",
+        ["conv_thinking", "thread_prefs::thinking"],
+    ),
+    (
+        "全局思考默认在无 agent 段时也能读取",
+        "src/agent/settings.rs",
+        ["default_thinking", "models"],
+    ),
 ]
 
 OWN_FEATURES = [
@@ -121,6 +162,8 @@ OWN_FEATURES = [
     "模型思考强度动态调整并持久化到 `config.json`",
     "底部极简状态栏：Ready/Thinking/Running/Waiting/Interrupted/Error 六种语义颜色",
     "终端滚动、渲染、输入栏与 Windows 原生控制台体验优化",
+    "内联自然连续对话布局：状态栏与输入栏紧跟内容末尾，空白留在下方，内容满屏后自然滚动，缩放重算，手动上滚不被后台输出拉回",
+    "对话级思考强度持久化：同一对话恢复时自动沿用（轮次选项 + thread-prefs.json），新对话使用全局默认",
     "二进制内置并默认启用 `providers` 插件（恢复 `/login`、`/logout` 与服务商预设）",
     "二进制内置并默认启用 `export` 插件（恢复 `/export` 会话导出）",
 ]
