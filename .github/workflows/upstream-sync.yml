@@ -249,7 +249,7 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item target\release\yak.exe yak.exe -Force
-          python -c "import hashlib, pathlib; p=pathlib.Path('yak.exe'); h=hashlib.sha256(p.read_bytes()).hexdigest(); pathlib.Path('yak.exe.sha256').write_text(f'{h}  yak.exe\n', encoding='utf-8')"
+          python -c "import hashlib, pathlib; p=pathlib.Path('yak.exe'); h=hashlib.sha256(p.read_bytes()).hexdigest(); pathlib.Path('yak.exe.sha256').write_bytes(f'{h}  yak.exe\n'.encode('utf-8'))"
       - uses: actions/upload-artifact@v4
         with:
           name: yak-windows-x64-sync-candidate
