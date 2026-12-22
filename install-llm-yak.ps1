@@ -5,7 +5,7 @@
 #   powershell -ExecutionPolicy Bypass -File install-llm-yak.ps1
 #
 # Environment overrides:
-#   $env:YAK_VERSION = "llm-yak-v0.7.0-4"  pin an enhanced release tag
+#   $env:YAK_VERSION = "llm-yak-v0.7.0-6"  pin an enhanced release tag
 #   $env:YAK_REPO = "gukey/llm"            override the fork repository
 #   $env:YAK_INSTALL_DIR = "C:\bin"        install directory (default: ~\.local\bin)
 #   $env:YAK_FORCE = "1"                   reinstall even when the tag is unchanged
@@ -69,7 +69,7 @@ try {
     if ($expected.ToLower() -ne $actual) { Write-Error "checksum mismatch — try again" }
 
     $reported = (& "$tmp\yak.exe" --version) -replace '^yak, version (.*)$', '$1'
-    Write-Host "==> installing $Version (upstream base $reported) to $InstallDir"
+    Write-Host "==> installing $Version (reports $reported) to $InstallDir"
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Move-Item -Force "$tmp\yak.exe" "$InstallDir\yak.exe"
     Set-Content -Path $VersionFile -Value $Version -Encoding ASCII

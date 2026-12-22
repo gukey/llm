@@ -841,7 +841,7 @@ fn print_banner(session: &Session) {
         r = p.reset,
         d = p.dim,
         b = p.bold,
-        v = crate::VERSION,
+        v = crate::version::full_version(),
         m = model_label(session),
         t = thinking,
     );

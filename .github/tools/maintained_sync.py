@@ -153,6 +153,16 @@ REQUIRED_FEATURES = [
         "src/agent/settings.rs",
         ["default_thinking", "models"],
     ),
+    (
+        "用户可见版本号包含上游基线+增强修订号",
+        "src/version.rs",
+        ["ENHANCEMENT_REVISION", "fn full_version", "CARGO_PKG_VERSION"],
+    ),
+    (
+        "--version 与启动横幅输出增强版本号",
+        "src/main.rs",
+        ["version::full_version()"],
+    ),
 ]
 
 OWN_FEATURES = [
@@ -164,6 +174,7 @@ OWN_FEATURES = [
     "终端滚动、渲染、输入栏与 Windows 原生控制台体验优化",
     "内联自然连续对话布局：状态栏与输入栏紧跟内容末尾，空白留在下方，内容满屏后自然滚动，缩放重算，手动上滚不被后台输出拉回",
     "对话级思考强度持久化：同一对话恢复时自动沿用（轮次选项 + thread-prefs.json），新对话使用全局默认",
+    "版本号清晰可辨：`yak --version` 与启动横幅输出 `<上游版本>-<增强修订号>`（如 `0.7.0-6`），与发布标签一致",
     "二进制内置并默认启用 `providers` 插件（恢复 `/login`、`/logout` 与服务商预设）",
     "二进制内置并默认启用 `export` 插件（恢复 `/export` 会话导出）",
 ]
@@ -233,6 +244,17 @@ def cmd_bump(args: argparse.Namespace) -> int:
     baseline_path.write_text(
         json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
+    # Keep the fork-owned user-facing version in lockstep with the baseline.
+    version_path = root / "src" / "version.rs"
+    if version_path.is_file():
+        version_src = version_path.read_text(encoding="utf-8")
+        version_src = re.sub(
+            r'pub const ENHANCEMENT_REVISION: &str = "[0-9]+";',
+            f'pub const ENHANCEMENT_REVISION: &str = "{args.revision}";',
+            version_src,
+            count=1,
+        )
+        version_path.write_text(version_src, encoding="utf-8", newline="\n")
 
     doc_path = root / "docs" / "维护手册.md"
     if doc_path.is_file():
@@ -251,7 +273,7 @@ def cmd_bump(args: argparse.Namespace) -> int:
         )
         doc = re.sub(
             r"- 当前增强版修订号：.*",
-            f"- 当前增强版修订号：{data['enhancement_revision']}（标签 `llm-yak-{data['upstream_tag']}-{data['enhancement_revision']}`）",
+            f"- 当前增强版修订号：{data['enhancement_revision']}（程序版本 `{data['upstream_tag'].lstrip('v')}-{data['enhancement_revision']}`，标签 `llm-yak-{data['upstream_tag']}-{data['enhancement_revision']}`）",
             doc,
             count=1,
         )

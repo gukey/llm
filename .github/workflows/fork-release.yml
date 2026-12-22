@@ -49,6 +49,16 @@ jobs:
             echo "::error::tag base v$ver does not match upstream baseline $base_tag"
             exit 1
           fi
+          source_rev="$(sed -n 's/^pub const ENHANCEMENT_REVISION: &str = "\([0-9]*\)";$/\1/p' src/version.rs | head -n 1)"
+          if [ "$source_rev" != "$rev" ]; then
+            echo "::error::tag revision $rev does not match src/version.rs ENHANCEMENT_REVISION $source_rev"
+            exit 1
+          fi
+          base_rev="$(python -c 'import json;print(json.load(open(".github/upstream-baseline.json"))["enhancement_revision"])')"
+          if [ "$base_rev" != "$rev" ]; then
+            echo "::error::tag revision $rev does not match upstream-baseline enhancement_revision $base_rev"
+            exit 1
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "revision=$rev" >> "$GITHUB_OUTPUT"
@@ -111,6 +121,13 @@ jobs:
           python .github/ci_windows_live_layout.py target/release/yak.exe
           python .github/ci_windows_live_terminal.py target/release/yak.exe
           python .github/ci_windows_thinking_resume.py target/release/yak.exe
+      - name: Verify reported enhanced version
+        shell: pwsh
+        run: |
+          $reported = (& target\release\yak.exe --version)
+          $expected = "yak, version ${{ needs.verify.outputs.version }}-${{ needs.verify.outputs.revision }}"
+          if ($reported -ne $expected) { throw "version mismatch: got '$reported', want '$expected'" }
+          Write-Host "reported version: $reported"
       - name: Stage release assets
         shell: pwsh
         run: |

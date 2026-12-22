@@ -167,7 +167,13 @@ jobs:
             --revision "${{ needs.prepare.outputs.next_revision }}" \
             --date "$(date -u +%F)"
           python .github/tools/maintained_sync.py check-features
-          git add .github/upstream-baseline.json "docs/维护手册.md" "docs/upstream-changelog/$UPSTREAM_TAG.md"
+          base_rev="$(python -c 'import json;print(json.load(open(".github/upstream-baseline.json"))["enhancement_revision"])')"
+          source_rev="$(sed -n 's/^pub const ENHANCEMENT_REVISION: &str = "\([0-9]*\)";$/\1/p' src/version.rs | head -n 1)"
+          if [ "$base_rev" != "$source_rev" ]; then
+            echo "::error::baseline revision $base_rev does not match src/version.rs $source_rev"
+            exit 1
+          fi
+          git add .github/upstream-baseline.json src/version.rs "docs/维护手册.md" "docs/upstream-changelog/$UPSTREAM_TAG.md"
           git commit -m "更新上游 $UPSTREAM_TAG 基线与维护记录"
       - name: Code checks and compatibility tests
         run: |
@@ -251,6 +257,15 @@ jobs:
           python .github/ci_windows_live_layout.py target/release/yak.exe
           python .github/ci_windows_live_terminal.py target/release/yak.exe
           python .github/ci_windows_thinking_resume.py target/release/yak.exe
+      - name: Verify reported enhanced version
+        shell: pwsh
+        run: |
+          $base = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"$').Matches[0].Groups[1].Value
+          $rev = "${{ needs.prepare.outputs.next_revision }}"
+          $reported = (& target\release\yak.exe --version)
+          $expected = "yak, version $base-$rev"
+          if ($reported -ne $expected) { throw "version mismatch: got '$reported', want '$expected'" }
+          Write-Host "reported version: $reported"
       - name: Stage checksummed asset
         shell: pwsh
         run: |

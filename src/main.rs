@@ -10,8 +10,7 @@ mod providers;
 mod read;
 mod term;
 mod theme;
-
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+mod version;
 
 const ABOUT: &str = "\
 A plugin-based harness for LLMs in Rust
@@ -61,7 +60,7 @@ fn main() {
 fn dispatch(argv: &[String]) -> i32 {
     match argv.first().map(String::as_str) {
         Some("--version" | "-v") => {
-            println!("yak, version {VERSION}");
+            println!("yak, version {}", version::full_version());
             0
         }
         Some("--help" | "-h" | "help") => {
