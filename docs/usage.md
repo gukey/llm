@@ -296,6 +296,8 @@ The local runtimes (`ollama`, `lm-studio`, `llama.cpp` and `vllm`) need no key; 
 
 The repository ships one self-contained, stdlib-only provider plugin, [`extensions/providers/`](../extensions/providers/main.py). It owns the `codex` and `gemini` kinds and registers `/login` and `/logout`. Install it and run `/reload` or restart:
 
+> In the maintained `gukey/llm` fork build, these five `providers` files are embedded in the executable and seeded into `<user_dir>/extensions/providers` before extension discovery, so they are enabled by default on a clean install with no manual copy. The `extensions/providers/.yak-bundled.json` marker records the SHA-256 of each file written by the binary; a later bundled update replaces only files the user has not changed. A user-maintained `providers` directory is left untouched, a project-local copy still wins, and `extensions.disabled` can still disable it. Python remains required on `PATH`, as for the regular plugin install.
+
 ```bash
 mkdir -p ~/.yak/extensions && curl -fsSL https://github.com/imjiaoyuan/yak/archive/refs/heads/main.tar.gz | tar -xz -C ~/.yak/extensions --strip-components=2 "yak-main/extensions/providers"
 ```

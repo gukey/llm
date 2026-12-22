@@ -1,6 +1,6 @@
 # Yak 自维护增强版
 
-基于原作者 [imjiaoyuan/yak v0.7.0](https://github.com/imjiaoyuan/yak) 开发。本分支是 `gukey/llm` 的独立维护分支，加入了思考强度快捷选择和任务运行期间实时追加指令的功能。
+基于原作者 [imjiaoyuan/yak v0.7.0](https://github.com/imjiaoyuan/yak) 开发。本分支是 `gukey/llm` 的独立维护分支，加入了思考强度快捷选择、任务运行期间实时追加指令，以及二进制内置并默认启用的 `providers` 插件。
 
 - [main 分支](https://github.com/gukey/llm/tree/main)：同步原作者代码。
 - [llm-yak 分支](https://github.com/gukey/llm/tree/llm-yak)：自维护增强版完整源码。
@@ -13,6 +13,12 @@
 [版本发布说明和 SHA-256 校验文件](https://github.com/gukey/llm/releases/tag/llm-yak-v0.7.0-3)。
 
 下载后，在 CMD 或 PowerShell 中运行 `yak.exe` 即可进入交互模式。已有配置、会话及插件可以继续使用，插件仍需遵循上游版本的迁移说明。
+
+### 内置 providers 插件
+
+本分支的二进制自带上游 0.7.0 移出核心的 `extensions/providers` 插件（`/login`、`/logout` 及全部服务商预设），并在首次会话启动前自动释放到 `%USERPROFILE%\.yak\extensions\providers`（设置了 `YAK_USER_PATH` 时为 `$YAK_USER_PATH\extensions\providers`），默认启用，无需再手工复制文件。只装一个 `yak.exe` 即可直接使用 `/login` 配置服务商和默认模型。
+
+释放的内置文件由插件目录下的 `.yak-bundled.json` 记录 SHA-256：后续二进制升级只替换未被用户修改的内置文件；用户自己维护或修改过的 `providers` 文件不会被覆盖。项目级 `.yak/extensions/providers` 仍然优先于用户目录，`config.json` 的 `extensions.disabled` 也仍可显式禁用插件。该功能需要本机 `PATH` 中有 Python（插件只用标准库），与上游 `providers` 插件的要求相同。
 
 ## 功能一：任务运行期间实时追加指令
 

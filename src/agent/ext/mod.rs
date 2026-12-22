@@ -3360,6 +3360,7 @@ impl ExtTool {
     }
 }
 
+mod bundled;
 mod events;
 mod lazy;
 mod manifest;
@@ -3368,6 +3369,7 @@ mod provider;
 mod roots;
 mod script;
 
+pub use bundled::ensure_bundled_providers;
 use manifest::{Discovered, LazyDecl, apply_env_filter, explicit_launch, file_fingerprint_with};
 pub use manifest::{ExecToolSpec, ResidentFile, discover};
 pub use roots::discover_dirs;

@@ -1196,6 +1196,9 @@ fn repl_command(
             // incremental: residents whose files did not change keep running
             // (state, live progress and children survive), only new, changed
             // and removed plugins are spawned and dropped
+            if let Err(e) = crate::agent::ext::ensure_bundled_providers() {
+                eprintln!("Warning: could not install the bundled providers plugin: {e}");
+            }
             match session.extensions.reload(&session.cwd) {
                 Ok(()) => {
                     *settings = crate::agent::settings::load();
