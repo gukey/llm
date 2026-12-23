@@ -20,6 +20,12 @@
 powershell -ExecutionPolicy Bypass -File install-llm-yak.ps1
 ```
 
+## Linux x86_64 下载（Debian 13）
+
+**[下载 Linux tar.gz（Yak v0.7.0-8，glibc 2.17 基线，Debian 13 实测）](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.0-8/yak-v0.7.0-8-linux-x86_64-debian13.tar.gz)** · [SHA-256](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.0-8/yak-v0.7.0-8-linux-x86_64-debian13.tar.gz.sha256)
+
+同一 Release 还提供单独 ELF `yak-linux-x86_64-v0.7.0-8`（5,411,736 字节，SHA-256 `9e74f45e4c409c68b9199ae7f64eca8b6d8c6ba10e6a26d7d39c1a59a246bd00`）。压缩包内保留 `0755` 权限并含 `yak.sha256`、`README.txt`；在 Debian 13.8（trixie，glibc 2.41）容器中对精确二进制实测 `ldd`、`--version`、`--help`、RPC 会话启动与退出通过。详见 [Linux x86_64 说明](docs/Linux-x86_64说明-v0.7.0-8.md)。Windows 正式资产与 `llm-yak-v0.7.0-8` 标签保持不变。
+
 维护、上游同步、冲突处理、回归测试与回滚流程见[中文维护手册](docs/维护手册.md)。
 
 ### 内置 providers 与 export 插件
