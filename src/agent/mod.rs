@@ -2787,7 +2787,15 @@ mod efficiency_tests {
             background: false,
         };
         let hooks = crate::agent::ext::tests::compact_stub_host("folded");
-        let mut history = vec![Msg::user("a".repeat(800)), Msg::user("two")];
+        // The bulky turn is an assistant answer, not the user goal: the
+        // deterministic anchors stay small here, so the rebuilt model
+        // summary plus pending extension context can still fit the 500-token
+        // test trigger (the anchor block itself is covered separately).
+        let mut history = vec![
+            Msg::user("task"),
+            Msg::assistant("a".repeat(800)),
+            Msg::user("two"),
+        ];
         let pending = Msg::user(format!(
             "go\n\n[Extension context: ctx]\n{}",
             "z".repeat(900)
