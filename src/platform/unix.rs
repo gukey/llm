@@ -170,6 +170,13 @@ impl RawTerm {
             RawByte::Timeout
         }
     }
+
+    /// POSIX readers are byte-at-a-time and the native console repaint bug
+    /// this coalescing protects against is Windows-specific, so keep the
+    /// existing redraw cadence here.
+    pub fn has_pending_key(&mut self) -> bool {
+        false
+    }
 }
 
 unsafe impl Send for RawTerm {}

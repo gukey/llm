@@ -598,7 +598,10 @@ def child_tools(agent):
     """The definition's whitelist, minus this extension: a child that cannot
     name the tool cannot call it, whatever the depth guard says."""
     names = [t.strip() for t in agent.get("tools", "").split(",")]
-    return [t for t in names if t and t not in ("subagent", "task")]
+    # "subagents" is the core in-process coordinator; a plugin child must not
+    # recurse through it either (the core also refuses while
+    # YAK_SUBAGENT_DEPTH is set, but keeping it out of argv is the first gate).
+    return [t for t in names if t and t not in ("subagent", "subagents", "task")]
 
 
 def selects_mutating(entries):

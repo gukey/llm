@@ -55,6 +55,10 @@ impl Tool for WriteTool {
     fn execute(&self, args: &Value, cwd: &Path, _log: &mut dyn FnMut(ToolProgress)) -> ToolOutput {
         let path = resolve_path(cwd, args["path"].as_str().unwrap_or(""));
         let content = args["content"].as_str().unwrap_or("");
+        // concurrent sub-agents never write the same file at once
+        if let Err(e) = crate::agent::multi::check_file_claim(cwd, &path) {
+            return ToolOutput::err(e);
+        }
         if let Some(parent) = path.parent()
             && let Err(e) = std::fs::create_dir_all(parent)
         {

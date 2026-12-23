@@ -38,8 +38,6 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::approval::Tier;
-#[cfg(test)]
-use super::tools::MAX_BYTES;
 use super::tools::{Tool, ToolOutput};
 use proto::{lossy_lines, reader_loop, writer_loop};
 use script::ScriptTool;
@@ -1239,12 +1237,14 @@ impl Ext {
     /// [`Ext::emit`]. The writer owns the pipe, so this only fails when the
     /// connection is already gone — which the next request notices anyway.
     #[cfg(test)]
+    #[allow(dead_code)]
     fn send(&self, msg: &Value) -> Result<(), String> {
         let line = Self::serialize_frame(msg);
         self.send_line(&line)
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     fn send_line(&self, line: &str) -> Result<(), String> {
         self.ensure_alive()?;
         let mut guard = crate::core::sync::lock(&self.conn);
@@ -1480,7 +1480,10 @@ fn format_segments(items: &[Value]) -> String {
     out.join("\n")
 }
 
-#[derive(Clone)]
+// Deliberately not `Clone`: `Drop` shuts down the shared plugin connections,
+// so a temporary clone would take the live host's children with it. Workers
+// that need plugin-known models receive provider-attached `ResolvedModel`s
+// resolved on the session thread instead.
 pub struct Extensions {
     /// the live session context shared with every resident: the session
     /// writes it (`set_context`), the residents read it per tool call
@@ -1787,6 +1790,7 @@ impl ExtensionsConnecting {
 
 /// A context cell for a hand-built test host: empty, never refreshed.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn test_host_context() -> Arc<Mutex<Value>> {
     Arc::new(Mutex::new(serde_json::json!({})))
 }
@@ -1963,8 +1967,7 @@ impl Extensions {
 
     /// The host with no extensions: fires nothing, mounts nothing (the
     /// function form of the old const — the shared context cannot live in a
-    /// const). Tests only; production paths always hold a connected host.
-    #[cfg(test)]
+    /// const). Used by in-process sub-agents and tests.
     pub fn empty() -> Extensions {
         Extensions {
             context: Arc::new(Mutex::new(serde_json::json!({}))),
@@ -2523,6 +2526,7 @@ impl Extensions {
 
     /// Compatibility-shaped helper for callers that only need replacement.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub fn replace_compaction(&self, params: &Value) -> Option<(String, Option<u32>)> {
         self.compact_reply(params).0
     }

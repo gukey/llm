@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use super::manifest::{ExtManifest, discover_in, file_fingerprint_with, parse_tool_manifest};
 use super::*;
 
@@ -2065,9 +2067,8 @@ fn argv_mode_picks_the_declared_argument_by_name() {
     // model sent the keys out of order and added one the manifest never
     // declared: only `word` may ride argv[1]
     let args = json!({"extra": "WRONG", "word": "RIGHT"});
-    let mut command = std::process::Command::new("printf");
-    command.arg("%s");
-    // mirror the execute() argv assembly without spawning the script
+    // mirror the execute() argv assembly without spawning an external
+    // program, so this test is portable to Windows hosts without `printf`
     let value = tool
         .spec
         .schema
@@ -2080,9 +2081,7 @@ fn argv_mode_picks_the_declared_argument_by_name() {
             other => crate::jsonfmt::dumps_indent(other, 0),
         })
         .unwrap_or_default();
-    command.arg(value);
-    let out = command.output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "RIGHT");
+    assert_eq!(value, "RIGHT");
 }
 
 #[test]

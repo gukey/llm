@@ -75,6 +75,10 @@ impl Tool for EditTool {
     }
     fn execute(&self, args: &Value, cwd: &Path, _log: &mut dyn FnMut(ToolProgress)) -> ToolOutput {
         let path = resolve_path(cwd, args["path"].as_str().unwrap_or(""));
+        // concurrent sub-agents never write the same file at once
+        if let Err(e) = crate::agent::multi::check_file_claim(cwd, &path) {
+            return ToolOutput::err(e);
+        }
         let raw = match std::fs::read_to_string(&path) {
             Ok(r) => r,
             Err(e) => return ToolOutput::err(format!("cannot read {} ({e})", path.display())),

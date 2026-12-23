@@ -1,7 +1,5 @@
 use super::manifest::ExtManifest;
 use super::*;
-use crate::core::http::{Event, StopReason, Usage};
-use crate::providers::{PromptInput, ResolvedModel};
 use serde_json::json;
 use std::path::Path;
 

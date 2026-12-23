@@ -37,11 +37,54 @@ pub mod interrupt {
     }
 
     pub fn checked() -> bool {
-        INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
+        INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) || local_cancelled()
     }
 
     pub fn flag() -> &'static AtomicBool {
         &INTERRUPTED
+    }
+
+    thread_local! {
+        /// Per-thread cancellation tokens (a worker agent's own cancel flag):
+        /// they cancel only the work on the thread that installed them,
+        /// leaving the main session and sibling agents running.
+        static LOCAL: std::cell::RefCell<Vec<std::sync::Arc<AtomicBool>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Guard that removes a thread-local cancellation token on drop.
+    pub struct LocalScope {
+        token: std::sync::Arc<AtomicBool>,
+    }
+
+    impl Drop for LocalScope {
+        fn drop(&mut self) {
+            LOCAL.with(|cell| {
+                let mut stack = cell.borrow_mut();
+                if let Some(pos) = stack
+                    .iter()
+                    .rposition(|token| std::sync::Arc::ptr_eq(token, &self.token))
+                {
+                    stack.remove(pos);
+                }
+            });
+        }
+    }
+
+    /// Install `token` as this thread's cancellation override until the
+    /// returned guard drops in the same thread.
+    pub fn local_scope(token: std::sync::Arc<AtomicBool>) -> LocalScope {
+        LOCAL.with(|cell| cell.borrow_mut().push(std::sync::Arc::clone(&token)));
+        LocalScope { token }
+    }
+
+    /// Whether any thread-local cancellation token on this thread fired.
+    pub fn local_cancelled() -> bool {
+        LOCAL.with(|cell| {
+            cell.borrow()
+                .iter()
+                .any(|token| token.load(std::sync::atomic::Ordering::Relaxed))
+        })
     }
 }
 
@@ -139,6 +182,7 @@ impl RawByte {
 /// file manager's copy carries a `text/uri-list`, not pixels.
 pub enum Clip {
     Bytes(Vec<u8>),
+    #[allow(dead_code)] // constructed by the Unix file-URI clipboard paths
     File(PathBuf),
 }
 
@@ -327,8 +371,12 @@ pub(crate) fn run_with_progress(
                 // 0 means no timeout (bash's default): only enforce the
                 // deadline when the caller asked for one
                 let timed_out = timeout > 0 && Instant::now() >= deadline;
-                if interrupt.load(Ordering::Relaxed) || timed_out {
-                    let interrupted = interrupt.load(Ordering::Relaxed);
+                if interrupt.load(Ordering::Relaxed)
+                    || crate::platform::interrupt::local_cancelled()
+                    || timed_out
+                {
+                    let interrupted = interrupt.load(Ordering::Relaxed)
+                        || crate::platform::interrupt::local_cancelled();
                     kill_process_tree(child.id());
                     let _ = child.kill();
                     let _ = child.wait();

@@ -136,6 +136,36 @@ impl RawTerm {
         self.push_unit(unit)
     }
 
+    /// Whether another character-producing key event is already queued. This
+    /// never blocks: it lets the key loop drain a paste or a fast key-repeat
+    /// burst before repainting the composer, instead of doing one full VT
+    /// erase and repaint per key while the rest of the burst is still queued.
+    /// Key-up records alone do not count — otherwise the ordinary key-up of
+    /// every physical keypress would delay its repaint behind the next poll.
+    pub fn has_pending_key(&mut self) -> bool {
+        if !self.queue.is_empty() {
+            return true;
+        }
+        let mut records: [ConsoleInputRecord; 8] = std::array::from_fn(|_| ConsoleInputRecord {
+            event_type: 0,
+            padding: 0,
+            event: [0; 4],
+        });
+        let mut read = 0u32;
+        if unsafe {
+            PeekConsoleInputW(
+                self.handle,
+                records.as_mut_ptr(),
+                records.len() as u32,
+                &mut read,
+            )
+        } == 0
+        {
+            return false;
+        }
+        records[..read as usize].iter().any(is_character_key)
+    }
+
     fn read_code_unit(&mut self) -> Option<u16> {
         let start = std::time::Instant::now();
         loop {
@@ -160,10 +190,7 @@ impl RawTerm {
             {
                 return None;
             }
-            let virtual_key = (record.event[1] >> 16) as u16;
-            let modifier_only = matches!(virtual_key, 0x10..=0x12 | 0x5B..=0x5C | 0xA0..=0xA5)
-                && record.event[2] >> 16 == 0;
-            if record.event_type != KEY_EVENT || record.event[0] == 0 || modifier_only {
+            if !is_character_key(&record) {
                 let _ = unsafe { ReadConsoleInputW(self.handle, &mut record, 1, &mut read) };
                 continue;
             }
@@ -232,6 +259,19 @@ impl RawTerm {
             None => RawByte::Timeout,
         }
     }
+}
+
+/// The same key-event predicate `read_code_unit` consumes: a key-down that
+/// produces a character (or starts a VT sequence), not a key-up or a bare
+/// modifier. Keeping peek and read on one predicate avoids a burst detector
+/// that counts records the reader is going to discard.
+fn is_character_key(record: &ConsoleInputRecord) -> bool {
+    const MODIFIER_KEYS: &[u16] = &[
+        0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
+    ];
+    let virtual_key = (record.event[1] >> 16) as u16;
+    let modifier_only = MODIFIER_KEYS.contains(&virtual_key) && record.event[2] >> 16 == 0;
+    record.event_type == KEY_EVENT && record.event[0] != 0 && !modifier_only
 }
 
 impl Drop for RawTerm {
@@ -633,13 +673,13 @@ pub fn repair_write_integrity(path: &Path, boundary: &Path) -> bool {
     let Some(process_rid) = process_integrity_rid() else {
         return false;
     };
-    let Some(object_rid) = object_integrity_rid(&target) else {
+    let Some(object_rid) = object_integrity_rid(target) else {
         return false;
     };
     if object_rid <= process_rid {
         return false;
     }
-    set_integrity_label(&target, process_rid)
+    set_integrity_label(target, process_rid)
 }
 
 #[cfg(test)]

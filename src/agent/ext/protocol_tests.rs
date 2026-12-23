@@ -7,7 +7,6 @@
 use super::manifest::ExtManifest;
 #[cfg(unix)]
 use super::manifest::discover_in;
-use super::*;
 use serde_json::json;
 use std::path::Path;
 
