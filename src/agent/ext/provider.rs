@@ -218,12 +218,11 @@ fn parse_usage(value: &Value) -> Result<Usage, String> {
                 "provider usage field 'reasoning' must be a non-negative integer".to_string()
             })?),
         },
-        cache_reported: value.get("cached").is_some()
-            || value.get("cached_write").is_some()
-            || value
-                .get("cache_reported")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+        // A declared flag without numeric cache fields is not enough: only a
+        // real integer read/write count establishes that the plugin reported
+        // cache accounting. Null placeholders therefore stay unreported.
+        cache_reported: value.get("cached").is_some_and(Value::is_u64)
+            || value.get("cached_write").is_some_and(Value::is_u64),
     })
 }
 
@@ -380,6 +379,24 @@ struct ExtProviderBackend {
     wire: ProviderWire,
 }
 
+/// Preserve the last standalone usage frame when a native provider plugin
+/// closes with `done` and omits its usage there. `Done.usage` is terminal, so
+/// the main loop only sees the carried snapshot instead of clearing a real
+/// Provider report to `None`.
+fn carry_usage_into_done(event: Event, last_usage: &mut Option<Usage>) -> Event {
+    match event {
+        Event::Usage(usage) => {
+            *last_usage = Some(usage);
+            Event::Usage(usage)
+        }
+        Event::Done { usage: None, stop } if last_usage.is_some() => Event::Done {
+            usage: *last_usage,
+            stop,
+        },
+        other => other,
+    }
+}
+
 impl ProviderBackend for ExtProviderBackend {
     fn wire(&self) -> ProviderWire {
         self.wire
@@ -417,12 +434,13 @@ impl ProviderBackend for ExtProviderBackend {
     ) -> Result<(), String> {
         let params = normalized_request(model, input, stream, extra_headers)?;
         let mut done = false;
+        let mut last_usage = None;
         self.ext
             .provider_stream("stream", params, STREAM_TIMEOUT, &mut |value| {
                 if done {
                     return Err("provider plugin sent an event after done".to_string());
                 }
-                let event = parse_provider_event(&value)?;
+                let event = carry_usage_into_done(parse_provider_event(&value)?, &mut last_usage);
                 if matches!(event, Event::Done { .. }) {
                     done = true;
                 }
@@ -666,5 +684,79 @@ impl Extensions {
             Some(_) => return Err("provider models \"url\" must be a string".to_string()),
         };
         Ok(Some(ProviderModels { url, models }))
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn standalone_usage_frame_survives_usage_less_done() {
+        let usage = Usage {
+            input: 10,
+            output: 2,
+            cached: 3,
+            cached_write: 0,
+            reasoning: None,
+            cache_reported: true,
+        };
+        let mut last = None;
+        let emitted = carry_usage_into_done(Event::Usage(usage), &mut last);
+        assert!(matches!(emitted, Event::Usage(u) if u == usage));
+        let done = carry_usage_into_done(
+            Event::Done {
+                usage: None,
+                stop: StopReason::Stop,
+            },
+            &mut last,
+        );
+        assert!(
+            matches!(done, Event::Done { usage: Some(u), stop: StopReason::Stop } if u == usage)
+        );
+    }
+
+    #[test]
+    fn usage_less_done_without_prior_usage_stays_unknown() {
+        let mut last = None;
+        let done = carry_usage_into_done(
+            Event::Done {
+                usage: None,
+                stop: StopReason::Stop,
+            },
+            &mut last,
+        );
+        assert!(matches!(
+            done,
+            Event::Done {
+                usage: None,
+                stop: StopReason::Stop
+            }
+        ));
+    }
+
+    #[test]
+    fn plugin_cache_accounting_requires_numeric_cache_fields() {
+        let null_placeholder = parse_usage(&json!({
+            "input": 100,
+            "output": 5,
+            "cached": null,
+            "cache_reported": true
+        }))
+        .expect("valid usage frame");
+        assert_eq!(null_placeholder.cached, 0);
+        assert!(!null_placeholder.cache_reported);
+
+        let reported_zero = parse_usage(&json!({
+            "input": 100,
+            "output": 5,
+            "cached": 0,
+            "cached_write": 0
+        }))
+        .expect("valid usage frame");
+        assert_eq!(reported_zero.cached, 0);
+        assert_eq!(reported_zero.cached_write, 0);
+        assert!(reported_zero.cache_reported);
     }
 }

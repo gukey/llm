@@ -286,8 +286,11 @@ pub(crate) fn split_glued_reasoning(previous: &str, delta: &str) -> bool {
 /// OpenRouter-compatible gateways (OpenAI never sends it). `None` when the
 /// object carries no complete usage — a delta chunk.
 pub(crate) fn wire_usage(u: &Value) -> Option<Usage> {
+    // Only an actual hit/read or write count establishes cache accounting.
+    // A gateway that returns only `prompt_cache_miss_tokens` has not told us
+    // the hit count, so claiming cache was reported would turn that unknown
+    // into a fabricated zero-hit sample.
     let cache_reported = u["prompt_cache_hit_tokens"].is_u64()
-        || u["prompt_cache_miss_tokens"].is_u64()
         || u["prompt_tokens_details"]["cached_tokens"].is_u64()
         || u["prompt_tokens_details"]["cache_write_tokens"].is_u64()
         || u["cached_tokens"].is_u64();
@@ -1184,6 +1187,20 @@ mod tests {
             &mut |_| {},
         );
         assert_eq!(usage.unwrap().cached, 60);
+    }
+
+    #[test]
+    fn cache_miss_alone_does_not_claim_cache_accounting_was_reported() {
+        let usage = wire_usage(&json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 5,
+            "prompt_cache_miss_tokens": 10
+        }))
+        .expect("complete input/output usage");
+        assert_eq!(usage.input, 100);
+        assert_eq!(usage.output, 5);
+        assert_eq!(usage.cached, 0);
+        assert!(!usage.cache_reported);
     }
 
     #[test]
