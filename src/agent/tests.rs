@@ -214,7 +214,7 @@ fn a_capped_keep_window_still_notifies_the_compaction_extension() {
         buffer: None,
         background: false,
     };
-    let mut history = vec![Msg::user("old task"), Msg::user("x".repeat(2_400))];
+    let mut history = vec![Msg::user("x".repeat(20_000)), Msg::user("old task")];
     assert!(compact::find_cut(&history, cfg.keep_recent_tokens).is_none());
     let mut after = AfterTurn {
         usage_marker: None,
@@ -260,7 +260,7 @@ fn forced_compaction_bypasses_and_resets_the_automatic_cooldown() {
     retry.failed();
     retry.failed();
     assert!(retry.remaining > 0);
-    let mut history = vec![Msg::user("old task"), Msg::user("recent task")];
+    let mut history = vec![Msg::user("x".repeat(20_000)), Msg::user("recent task")];
     let mut marker = None;
     let mut cache = Some(2);
     let mut skip = false;
@@ -316,10 +316,10 @@ fn compaction_preservation_observes_the_actual_builtin_cut() {
         background: false,
     };
     let mut history = vec![
-        Msg::user("old task"),
+        Msg::user("x".repeat(20_000)),
         Msg::assistant("old response"),
         Msg::tool_result("old-call", "read", "recoverable state"),
-        Msg::user("x".repeat(2_400)),
+        Msg::user("recent task"),
     ];
     let mut after = AfterTurn {
         usage_marker: None,
@@ -1369,7 +1369,7 @@ fn an_extension_compaction_replaces_the_builtin_and_ends_the_task() {
             tools: &tools,
             prompt: "go",
             attachments: vec![],
-            seed: vec![Msg::user("the task"), Msg::user("x".repeat(20_000))],
+            seed: vec![Msg::user("x".repeat(20_000)), Msg::user("the task")],
             opts: &opts,
         },
         RunCallbacks {
@@ -1395,7 +1395,7 @@ fn an_extension_compaction_replaces_the_builtin_and_ends_the_task() {
     );
     assert_eq!(outcome.history.len(), 2, "the summary plus the kept tail");
     assert!(
-        matches!(&outcome.history[1], Msg::User { text, .. } if text.starts_with('x')),
+        matches!(&outcome.history[1], Msg::User { text, .. } if text == "the task"),
         "the kept tail survives the fold in memory"
     );
     let stored = rounds.last().expect("the ending round boundary");
@@ -2168,7 +2168,7 @@ fn manual_compaction_reaches_the_extension_with_instructions() {
         buffer: None,
         background: false,
     };
-    let mut history = vec![Msg::user("the task"), Msg::user("y".repeat(20))];
+    let mut history = vec![Msg::user("x".repeat(20_000)), Msg::user("recent task")];
     let removed = crate::agent::compact_manual(
         &model,
         &mut history,
@@ -2786,7 +2786,10 @@ fn before_request_context_is_reused_once_on_an_overflow_retry() {
             tools: &[],
             prompt: "go",
             attachments: vec![],
-            seed: vec![Msg::user("the long task"), Msg::user("more")],
+            seed: vec![
+                Msg::user(format!("the long task {}", "x".repeat(20_000))),
+                Msg::user("more"),
+            ],
             opts: &opts,
         },
         deny_callbacks(),
@@ -4427,7 +4430,7 @@ fn empty_extension_summary_falls_back_to_builtin_fold() {
         buffer: None,
         background: false,
     };
-    let mut history = vec![Msg::user("old task"), Msg::user("recent task")];
+    let mut history = vec![Msg::user("x".repeat(20_000)), Msg::user("recent task")];
     let mut after = AfterTurn {
         usage_marker: None,
         cache_stable: None,

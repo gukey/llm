@@ -1191,7 +1191,7 @@ fn manual_compaction_helper_usage_is_billed_persisted_and_resumed_once() {
     });
     let mut session = session_with_helper(&body, backend.clone());
     session.store = Some(threads::Store::open_path(&store_dir).unwrap());
-    session.seed = vec![Msg::user("old task"), Msg::user("x".repeat(800))];
+    session.seed = vec![Msg::user("x".repeat(20_000)), Msg::user("old task")];
     session
         .compact_manual(Some("focus"))
         .expect("replacement fold");
@@ -1286,7 +1286,7 @@ fn manual_compaction_failed_helper_and_fallback_usage_are_both_billed_once() {
     });
     let mut session = session_with_helper(&body, backend.clone());
     session.store = Some(threads::Store::open_path(&store_dir).unwrap());
-    session.seed = vec![Msg::user("old task"), Msg::user("x".repeat(800))];
+    session.seed = vec![Msg::user("x".repeat(20_000)), Msg::user("old task")];
     session.compact_manual(None).expect("fallback fold");
     assert_eq!(backend.helper_calls.load(Ordering::SeqCst), 1);
     assert_eq!(backend.main_calls.load(Ordering::SeqCst), 1);
