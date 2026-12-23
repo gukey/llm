@@ -6,7 +6,7 @@
 use std::io::IsTerminal;
 use std::os::unix::io::AsRawFd;
 
-use super::{RawByte, TermSize};
+use super::{FileIdentity, LockAttempt, RawByte, TermSize};
 
 mod ffi {
     use std::ffi::c_void;
@@ -262,6 +262,71 @@ pub fn kill_process_tree(pid: u32) {
     let _ = unsafe { ffi::killpg(pid as i32, SIGTERM) };
 }
 
+/// Identity of an already-open handle (`dev`, `ino`), rejecting anything that
+/// is not a regular file so a symlink at a lock path is never followed into
+/// treating its target as the lock file.
+pub fn file_identity(file: &std::fs::File) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    Some(FileIdentity {
+        volume: meta.dev(),
+        file: meta.ino(),
+    })
+}
+
+/// Identity of what `path` names right now, without following symlinks.
+pub fn path_file_identity(path: &std::path::Path) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    Some(FileIdentity {
+        volume: meta.dev(),
+        file: meta.ino(),
+    })
+}
+
+/// Non-blocking exclusive lock on the open file (`flock` via std). On Unix
+/// the lock is advisory, so a contending process can still read the holder
+/// metadata; real locking errors are returned separately from contention.
+pub fn try_lock_thread_file(file: &std::fs::File) -> std::io::Result<LockAttempt> {
+    match file.try_lock() {
+        Ok(()) => Ok(LockAttempt::Acquired),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(LockAttempt::Busy),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+pub fn unlock_thread_file(file: &std::fs::File) -> std::io::Result<()> {
+    file.unlock()
+}
+
+#[cfg(target_os = "linux")]
+pub fn process_start_time(pid: u32) -> Option<String> {
+    // /proc/<pid>/stat field 22 (starttime, clock ticks since boot); the
+    // comm field in parentheses can itself contain spaces and parentheses,
+    // so fields are counted from the last ')'.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    let ticks: u64 = after_comm.split_whitespace().nth(19)?.parse().ok()?;
+    Some(format!("linux:{ticks}"))
+}
+
+#[cfg(target_os = "macos")]
+pub fn process_start_time(pid: u32) -> Option<String> {
+    super::macos::process_start_time(pid)
+}
+
+/// This process's start token, for lock metadata only. `None` means the
+/// platform could not provide it; it never affects lock ownership.
+pub fn current_process_start_time() -> Option<String> {
+    process_start_time(std::process::id())
+}
+
 pub fn default_editor() -> &'static str {
     "vi"
 }
@@ -370,5 +435,23 @@ mod tests {
         let size = super::term_size();
         assert!(size.cols > 0);
         assert!(size.rows > 0);
+    }
+
+    #[test]
+    fn process_start_token_is_present_stable_and_opaque() {
+        let current = super::current_process_start_time().expect("process start token");
+        #[cfg(target_os = "linux")]
+        assert!(current.starts_with("linux:"), "{current}");
+        #[cfg(target_os = "macos")]
+        assert!(current.starts_with("macos:"), "{current}");
+        assert_eq!(
+            super::current_process_start_time().as_deref(),
+            Some(current.as_str())
+        );
+        assert_eq!(
+            super::process_start_time(std::process::id()).as_deref(),
+            Some(current.as_str())
+        );
+        assert!(super::process_start_time(u32::MAX).is_none());
     }
 }

@@ -76,7 +76,20 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
     let store = if args.flag(&["no-session"]) {
         None
     } else {
-        Some(threads::Store::open()?)
+        let store = threads::Store::open()?;
+        // Housekeeping before any conversation is read: remove sidecars whose
+        // writer is gone (OS lock free) and that carry a recognized record or
+        // the legacy empty format. Active locks, unknown/damaged/future
+        // formats and every thread JSONL stay untouched; the report is
+        // conservative about what was left behind.
+        let report = store.cleanup_stale_locks();
+        if report.kept_unknown > 0 || report.skipped > 0 {
+            eprintln!(
+                "Warning: left {} unrecognized/corrupt and {} unverified thread lock file(s) untouched",
+                report.kept_unknown, report.skipped
+            );
+        }
+        Some(store)
     };
     if let Some(raw) = args.opt(&["session", "cid", "sess"]) {
         let store = store

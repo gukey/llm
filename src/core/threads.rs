@@ -272,19 +272,198 @@ pub struct Store {
     dir: PathBuf,
 }
 
-/// Exclusive writer ownership for one thread id, held in `threads/<id>.lock`
-/// (an empty 0600 sidecar ignored by thread listing). Dropping releases it;
-/// the OS releases it on process exit, so a crashed writer cannot leave a
-/// stale lock behind. Advisory: cooperation comes from every yak writer
-/// going through [`Store::lock_thread`].
+/// Version of the holder record stored inside `threads/<id>.lock`.
+const THREAD_LOCK_VERSION: u32 = 1;
+const THREAD_LOCK_KIND: &str = "yak-thread-lock";
+const THREAD_LOCK_RECORD_MAX: usize = 4096;
+const THREAD_LOCK_ATTEMPTS: usize = 64;
+
+/// The diagnostic record a live writer leaves in its lock sidecar. It names
+/// the process (PID plus an OS-specific start token so a reused PID is never
+/// mistaken for the same process), the conversation (`thread`) and this lock
+/// acquisition (`session`/`token`). The OS lock on the sidecar is still the
+/// only authority for liveness: none of these fields may be used alone to
+/// steal or delete a lock. `proc_start` is `None` when the platform could
+/// not provide it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadLockRecord {
+    pub kind: String,
+    pub v: u32,
+    pub pid: u32,
+    pub proc_start: Option<String>,
+    pub thread: String,
+    pub session: String,
+    pub token: String,
+    pub acquired_at: String,
+}
+
+/// Result of one startup orphan-lock sweep. `kept_active` locks belong to
+/// live instances; `kept_unknown` are malformed/unknown-format/future files
+/// the sweep refused to interpret; `skipped` could not be
+/// opened/verified/locked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LockCleanupReport {
+    pub removed_v1: usize,
+    pub removed_legacy: usize,
+    pub kept_active: usize,
+    pub kept_unknown: usize,
+    pub skipped: usize,
+}
+
+/// Exclusive writer ownership for one thread id, held in `threads/<id>.lock`.
+/// The OS lock is taken first, then the open handle is checked to still be
+/// the file at that path (unlink-while-locked is what makes cleanup safe).
+/// Dropping removes this acquisition's sidecar while still holding the lock,
+/// then unlocks; a process killed before that leaves an orphan sidecar that
+/// [`Store::cleanup_stale_locks`] recognizes and removes on a later start.
+/// Advisory: cooperation comes from every yak writer going through
+/// [`Store::lock_thread`].
+#[derive(Debug)]
 pub struct ThreadLock {
-    _file: fs::File,
+    file: fs::File,
+    path: PathBuf,
+    id: String,
+    #[allow(dead_code)]
+    session: String,
+    token: String,
+}
+
+#[allow(dead_code)]
+impl ThreadLock {
+    /// The thread id this lock owns.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The per-acquisition session identifier recorded in the sidecar.
+    pub fn session_id(&self) -> &str {
+        &self.session
+    }
+
+    /// The record currently stored in this lock's sidecar, if it is still
+    /// this acquisition's own recognized v1 record.
+    pub fn record(&self) -> Option<ThreadLockRecord> {
+        let record = parse_lock_record(&read_lock_bytes(&self.file)?)?;
+        (record.token == self.token && record.thread == self.id).then_some(record)
+    }
+
+    /// True while the path still names the file this handle locked and the
+    /// sidecar still carries this acquisition's token. Only then may drop
+    /// remove the path: a replaced/re-used path belongs to someone else.
+    fn still_ours(&self) -> bool {
+        let (Some(held), Some(on_disk)) = (
+            crate::platform::file_identity(&self.file),
+            crate::platform::path_file_identity(&self.path),
+        ) else {
+            return false;
+        };
+        if held != on_disk {
+            return false;
+        }
+        matches!(
+            read_lock_bytes(&self.file).and_then(|bytes| parse_lock_record(&bytes)),
+            Some(record) if record.token == self.token && record.thread == self.id
+        )
+    }
 }
 
 impl Drop for ThreadLock {
     fn drop(&mut self) {
-        let _ = self._file.unlock();
+        // Best effort, in this order: unlink while the OS lock is still held,
+        // then unlock/close. Unlocking first would let another instance take
+        // the old inode while we delete the path out from under it.
+        if self.still_ours() {
+            let _ = fs::remove_file(&self.path);
+        }
+        let _ = crate::platform::unlock_thread_file(&self.file);
     }
+}
+
+/// Read the raw sidecar bytes from the open handle, capped one byte past the
+/// largest valid record so an oversized file is detectable. A read error is
+/// `None` (callers treat it conservatively, never as proof of an orphan).
+fn read_lock_bytes(file: &fs::File) -> Option<Vec<u8>> {
+    let mut reader = file;
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    let mut bytes = Vec::new();
+    if reader
+        .take(THREAD_LOCK_RECORD_MAX as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_ok()
+    {
+        return Some(bytes);
+    }
+    None
+}
+
+/// Parse a recognized v1 holder record. Empty, oversized, malformed, unknown
+/// kind or future versions all return `None` and are treated conservatively.
+fn parse_lock_record(bytes: &[u8]) -> Option<ThreadLockRecord> {
+    if bytes.is_empty() || bytes.len() > THREAD_LOCK_RECORD_MAX {
+        return None;
+    }
+    let record: ThreadLockRecord = serde_json::from_slice(bytes).ok()?;
+    if record.kind != THREAD_LOCK_KIND
+        || record.v != THREAD_LOCK_VERSION
+        || record.thread.is_empty()
+        || record.session.is_empty()
+        || record.token.is_empty()
+    {
+        return None;
+    }
+    Some(record)
+}
+
+/// The old sidecar format was exactly an empty 0-byte file (written by older
+/// yak builds). Only whitespace counts: anything else is unknown, not legacy.
+fn is_legacy_empty_lock(bytes: &[u8]) -> bool {
+    bytes.len() <= THREAD_LOCK_RECORD_MAX && bytes.iter().all(u8::is_ascii_whitespace)
+}
+
+/// Write our record in place through the already-locked handle. Never
+/// rename/replace: the lock belongs to this inode.
+fn write_lock_record(file: &mut fs::File, record: &ThreadLockRecord) -> Result<(), String> {
+    let mut bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    if bytes.len() > THREAD_LOCK_RECORD_MAX {
+        return Err("thread lock record is too large".to_string());
+    }
+    file.set_len(0).map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    file.write_all(&bytes).map_err(|e| e.to_string())?;
+    file.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn busy_lock_message(id: &str, holder: Option<&ThreadLockRecord>) -> String {
+    match holder {
+        Some(holder) => format!(
+            "thread {id} is already in use by another yak process \
+             (pid={}, session={}, acquired_at={})",
+            holder.pid, holder.session, holder.acquired_at
+        ),
+        None => format!("thread {id} is already in use by another yak process"),
+    }
+}
+
+fn open_lock_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Windows reports a DELETE_PENDING sidecar as access denied or a sharing
+/// violation while the previous holder's handle is still closing. That is
+/// contention, not a dead or corrupt lock: retry briefly before failing.
+fn lock_file_race(error: &std::io::Error) -> bool {
+    cfg!(windows)
+        && (error.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(error.raw_os_error(), Some(5 | 32 | 33)))
 }
 
 /// The session-name table that lives beside the threads: one JSON object
@@ -323,28 +502,177 @@ impl Store {
 
     /// Claim exclusive writer ownership of `id`. Returns a loud error when
     /// another live yak process already holds the thread, so two processes
-    /// never append rounds to the same conversation concurrently.
+    /// never append rounds to the same conversation concurrently. The sidecar
+    /// records this process and session for diagnostics; liveness itself is
+    /// always the OS lock, never the recorded PID or timestamps.
     pub fn lock_thread(&self, id: &str) -> Result<ThreadLock, String> {
         if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
             return Err(format!("invalid thread id for locking: {id:?}"));
         }
         let path = self.dir.join(format!("{id}.lock"));
-        let mut opts = fs::OpenOptions::new();
-        opts.read(true).write(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+        for attempt in 0..THREAD_LOCK_ATTEMPTS {
+            let file = match open_lock_file(&path) {
+                Ok(file) => file,
+                Err(error) if lock_file_race(&error) && attempt + 1 < THREAD_LOCK_ATTEMPTS => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "cannot open thread lock {}: {error}",
+                        path.display()
+                    ));
+                }
+            };
+            match crate::platform::try_lock_thread_file(&file) {
+                Ok(crate::platform::LockAttempt::Acquired) => {
+                    // We hold the lock on `file`; only proceed if the path
+                    // still names that same inode/file index. A waiter that
+                    // woke up on an already-unlinked inode must retry.
+                    let same_file = matches!(
+                        (
+                            crate::platform::file_identity(&file),
+                            crate::platform::path_file_identity(&path),
+                        ),
+                        (Some(held), Some(on_disk)) if held == on_disk
+                    );
+                    if !same_file {
+                        let _ = crate::platform::unlock_thread_file(&file);
+                        continue;
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        // Tighten an inherited old sidecar without following
+                        // a symlink: the path has been verified as this file.
+                        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+                    }
+                    let session = crate::core::db::ulid();
+                    let token = crate::core::db::ulid();
+                    let record = ThreadLockRecord {
+                        kind: THREAD_LOCK_KIND.to_string(),
+                        v: THREAD_LOCK_VERSION,
+                        pid: std::process::id(),
+                        proc_start: crate::platform::current_process_start_time(),
+                        thread: id.to_string(),
+                        session: session.clone(),
+                        token: token.clone(),
+                        acquired_at: crate::core::db::now_turn_datetime(),
+                    };
+                    let mut file = file;
+                    if let Err(error) = write_lock_record(&mut file, &record) {
+                        let _ = crate::platform::unlock_thread_file(&file);
+                        return Err(format!(
+                            "cannot record thread lock {}: {error}",
+                            path.display()
+                        ));
+                    }
+                    return Ok(ThreadLock {
+                        file,
+                        path,
+                        id: id.to_string(),
+                        session,
+                        token,
+                    });
+                }
+                Ok(crate::platform::LockAttempt::Busy) => {
+                    // best effort: a contending process may be unable to
+                    // read the record (e.g. a non-cooperating whole-file
+                    // lock); fall back to the generic busy message.
+                    let holder = read_lock_bytes(&file).and_then(|b| parse_lock_record(&b));
+                    return Err(busy_lock_message(id, holder.as_ref()));
+                }
+                Err(error) => {
+                    return Err(format!("cannot lock thread {id}: {error}"));
+                }
+            }
         }
-        let file = opts
-            .open(&path)
-            .map_err(|e| format!("cannot open thread lock {}: {e}", path.display()))?;
-        match file.try_lock() {
-            Ok(()) => Ok(ThreadLock { _file: file }),
-            Err(e) => Err(format!(
-                "thread {id} is already in use by another yak process ({e})"
-            )),
+        Err(format!(
+            "cannot lock thread {id}: lock file kept changing while acquiring"
+        ))
+    }
+
+    /// Startup sweep for sidecars whose writer is gone. The OS lock decides
+    /// liveness: a lock we cannot acquire is active and is never touched; a
+    /// lock we do acquire is first checked against its path identity, then
+    /// removed only when it holds a recognized v1 record or is the legacy
+    /// empty format. Unknown, damaged and future-version files are left
+    /// untouched and reported. Only top-level regular `*.lock` files are
+    /// considered; thread JSONL files are never opened or removed here.
+    pub fn cleanup_stale_locks(&self) -> LockCleanupReport {
+        let mut report = LockCleanupReport::default();
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return report;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("lock") {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                report.skipped += 1;
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                // directories, symlinks and other non-regular entries: leave.
+                report.skipped += 1;
+                continue;
+            }
+            let file = match fs::OpenOptions::new().read(true).write(true).open(&path) {
+                Ok(file) => file,
+                Err(_) => {
+                    report.skipped += 1;
+                    continue;
+                }
+            };
+            match crate::platform::try_lock_thread_file(&file) {
+                Ok(crate::platform::LockAttempt::Busy) => {
+                    report.kept_active += 1;
+                    continue;
+                }
+                Ok(crate::platform::LockAttempt::Acquired) => {}
+                Err(_) => {
+                    report.skipped += 1;
+                    continue;
+                }
+            }
+            let same_file = matches!(
+                (
+                    crate::platform::file_identity(&file),
+                    crate::platform::path_file_identity(&path),
+                ),
+                (Some(held), Some(on_disk)) if held == on_disk
+            );
+            if !same_file {
+                let _ = crate::platform::unlock_thread_file(&file);
+                report.skipped += 1;
+                continue;
+            }
+            enum Removal {
+                V1,
+                Legacy,
+            }
+            let removal = match read_lock_bytes(&file) {
+                None => None,
+                Some(bytes) if is_legacy_empty_lock(&bytes) => Some(Removal::Legacy),
+                Some(bytes) => parse_lock_record(&bytes).map(|_| Removal::V1),
+            };
+            match removal {
+                Some(kind) => {
+                    if fs::remove_file(&path).is_ok() {
+                        match kind {
+                            Removal::V1 => report.removed_v1 += 1,
+                            Removal::Legacy => report.removed_legacy += 1,
+                        }
+                    } else {
+                        report.skipped += 1;
+                    }
+                }
+                None => report.kept_unknown += 1,
+            }
+            let _ = crate::platform::unlock_thread_file(&file);
         }
+        report
     }
 
     fn thread_path(&self, id: &str) -> PathBuf {
@@ -962,10 +1290,7 @@ mod tests {
         let dir = crate::core::testutil::scratch_path("thread-lock");
         let store = Store::open_path(&dir).unwrap();
         let held = store.lock_thread("th1").unwrap();
-        let err = store
-            .lock_thread("th1")
-            .err()
-            .expect("second lock must fail");
+        let err = store.lock_thread("th1").expect_err("second lock must fail");
         assert!(err.contains("already in use"), "{err}");
         // a different thread id has its own lock and stays available
         let other = store.lock_thread("th2").unwrap();
@@ -973,6 +1298,434 @@ mod tests {
         drop(held);
         assert!(store.lock_thread("th1").is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn lock_record_bytes(id: &str, token: &str) -> Vec<u8> {
+        let record = ThreadLockRecord {
+            kind: THREAD_LOCK_KIND.to_string(),
+            v: THREAD_LOCK_VERSION,
+            pid: std::process::id(),
+            proc_start: crate::platform::current_process_start_time(),
+            thread: id.to_string(),
+            session: "test-session".to_string(),
+            token: token.to_string(),
+            acquired_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        let mut bytes = serde_json::to_vec(&record).unwrap();
+        bytes.push(b'\n');
+        bytes
+    }
+
+    #[test]
+    fn thread_lock_records_pid_process_start_thread_and_session() {
+        let dir = scratch("lock-record");
+        let store = Store::open_path(&dir).unwrap();
+        let held = store.lock_thread("th1").unwrap();
+        let path = dir.join("th1.lock");
+        let bytes = fs::read(&path).unwrap();
+        let record: ThreadLockRecord = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(held.id(), "th1");
+        assert_eq!(record.kind, THREAD_LOCK_KIND);
+        assert_eq!(record.v, THREAD_LOCK_VERSION);
+        assert_eq!(record.pid, std::process::id());
+        assert_eq!(record.thread, "th1");
+        assert_eq!(record.session, held.session_id());
+        assert_eq!(record.token, held.token);
+        assert!(!record.acquired_at.is_empty());
+        #[cfg(target_os = "windows")]
+        assert!(
+            record
+                .proc_start
+                .as_deref()
+                .is_some_and(|s| s.starts_with("win:")),
+            "Windows start token missing: {:?}",
+            record.proc_start
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            record
+                .proc_start
+                .as_deref()
+                .is_some_and(|s| s.starts_with("linux:")),
+            "Linux start token missing: {:?}",
+            record.proc_start
+        );
+        #[cfg(target_os = "macos")]
+        assert!(
+            record
+                .proc_start
+                .as_deref()
+                .is_some_and(|s| s.starts_with("macos:")),
+            "macOS start token missing: {:?}",
+            record.proc_start
+        );
+        assert_eq!(held.record(), Some(record));
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for field in [
+            "kind",
+            "v",
+            "pid",
+            "proc_start",
+            "thread",
+            "session",
+            "token",
+            "acquired_at",
+        ] {
+            assert!(value.get(field).is_some(), "missing {field}: {value}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "lock sidecar must stay private");
+        }
+        drop(held);
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropping_thread_lock_removes_sidecar_and_preserves_transcript() {
+        let dir = scratch("lock-drop");
+        let store = Store::open_path(&dir).unwrap();
+        let id = seed(&store, &[turn("1", "task", "ans", "agent")], 0);
+        let jsonl = store.thread_path(&id);
+        let before = fs::read(&jsonl).unwrap();
+        let held = store.lock_thread(&id).unwrap();
+        let lock_path = dir.join(format!("{id}.lock"));
+        assert!(lock_path.exists());
+        drop(held);
+        assert!(
+            !lock_path.exists(),
+            "normal release must remove the sidecar"
+        );
+        assert_eq!(fs::read(&jsonl).unwrap(), before, "JSONL must be untouched");
+        assert_eq!(store.read_thread(&id).unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropping_thread_lock_does_not_delete_a_replaced_or_foreign_lock_file() {
+        let dir = scratch("lock-replaced");
+        let store = Store::open_path(&dir).unwrap();
+        #[allow(unused_mut)]
+        let mut held = store.lock_thread("th1").unwrap();
+        let path = dir.join("th1.lock");
+        let foreign = lock_record_bytes("th1", "some-other-token");
+        #[cfg(unix)]
+        {
+            // Replace the path with a different inode holding another
+            // acquisition's record: the old handle must leave it alone.
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, &foreign).unwrap();
+            drop(held);
+            assert_eq!(fs::read(&path).unwrap(), foreign);
+        }
+        #[cfg(windows)]
+        {
+            // Windows keeps a deleted-but-open name delete-pending, so
+            // exercise the token guard by replacing the record through the
+            // owning handle; drop must not delete a record that is not ours.
+            let record: ThreadLockRecord = serde_json::from_slice(&foreign).unwrap();
+            write_lock_record(&mut held.file, &record).unwrap();
+            drop(held);
+            let after: ThreadLockRecord =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(after.token, "some-other-token");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn busy_lock_error_names_the_recorded_holder() {
+        let dir = scratch("lock-busy");
+        let store = Store::open_path(&dir).unwrap();
+        let held = store.lock_thread("th1").unwrap();
+        let record = held.record().unwrap();
+        let error = store.lock_thread("th1").unwrap_err();
+        assert!(error.contains("already in use"), "{error}");
+        assert!(
+            error.contains(&format!("pid={}", std::process::id())),
+            "holder pid missing: {error}"
+        );
+        assert!(
+            error.contains(&record.session),
+            "holder session missing: {error}"
+        );
+        drop(held);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_lock_and_legacy_whole_file_lock_exclude_each_other() {
+        let dir = scratch("lock-legacy");
+        let store = Store::open_path(&dir).unwrap();
+        let path = dir.join("th1.lock");
+        // A legacy build holds the whole-file std lock on an empty sidecar.
+        let legacy = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        legacy.try_lock().unwrap();
+        let error = store.lock_thread("th1").unwrap_err();
+        assert!(error.contains("already in use"), "{error}");
+        drop(legacy);
+        // The new byte-range lock must also exclude a legacy whole-file
+        // locker, so mixed versions remain mutually exclusive.
+        let held = store.lock_thread("th1").unwrap();
+        let legacy = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(
+            legacy.try_lock().is_err(),
+            "legacy whole-file lock must conflict with the new lock"
+        );
+        drop(legacy);
+        drop(held);
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_sweep_removes_v1_and_legacy_orphans_but_keeps_other_files() {
+        let dir = scratch("lock-sweep-clean");
+        let store = Store::open_path(&dir).unwrap();
+        let id = seed(&store, &[turn("1", "task", "ans", "agent")], 0);
+        let jsonl = store.thread_path(&id);
+        let before = fs::read(&jsonl).unwrap();
+        fs::write(dir.join("v1.lock"), lock_record_bytes("v1", "tok-v1")).unwrap();
+        fs::write(dir.join("legacy.lock"), b"").unwrap();
+        fs::write(dir.join("notes.txt"), b"keep").unwrap();
+        fs::write(dir.join("thread.lock.bak"), b"keep bak").unwrap();
+        let report = store.cleanup_stale_locks();
+        assert_eq!(report.removed_v1, 1, "{report:?}");
+        assert_eq!(report.removed_legacy, 1, "{report:?}");
+        assert_eq!(report.kept_active, 0, "{report:?}");
+        assert_eq!(report.kept_unknown, 0, "{report:?}");
+        assert_eq!(report.skipped, 0, "{report:?}");
+        assert!(!dir.join("v1.lock").exists());
+        assert!(!dir.join("legacy.lock").exists());
+        assert_eq!(fs::read(&jsonl).unwrap(), before, "JSONL must be untouched");
+        assert_eq!(fs::read(dir.join("notes.txt")).unwrap(), b"keep");
+        assert_eq!(fs::read(dir.join("thread.lock.bak")).unwrap(), b"keep bak");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_sweep_keeps_unknown_damaged_and_future_lock_files() {
+        let dir = scratch("lock-sweep-unknown");
+        let store = Store::open_path(&dir).unwrap();
+        let names = [
+            "garbage.lock",
+            "future.lock",
+            "unknown-kind.lock",
+            "empty-object.lock",
+        ];
+        fs::write(dir.join(names[0]), b"not json at all").unwrap();
+        fs::write(
+            dir.join(names[1]),
+            br#"{"kind":"yak-thread-lock","v":2,"pid":1,"proc_start":null,"thread":"future","session":"s","token":"t","acquired_at":"x"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join(names[2]),
+            br#"{"kind":"something-else","v":1,"pid":1,"proc_start":null,"thread":"u","session":"s","token":"t","acquired_at":"x"}"#,
+        )
+        .unwrap();
+        fs::write(dir.join(names[3]), b"{}").unwrap();
+        let before: Vec<Vec<u8>> = names
+            .iter()
+            .map(|name| fs::read(dir.join(name)).unwrap())
+            .collect();
+        let report = store.cleanup_stale_locks();
+        assert_eq!(report.removed_v1, 0, "{report:?}");
+        assert_eq!(report.removed_legacy, 0, "{report:?}");
+        assert_eq!(report.kept_active, 0, "{report:?}");
+        assert_eq!(report.kept_unknown, names.len(), "{report:?}");
+        assert!(report.kept_unknown > 0 || report.skipped > 0);
+        for (name, bytes) in names.iter().zip(before) {
+            assert_eq!(fs::read(dir.join(name)).unwrap(), bytes, "{name} changed");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_sweep_keeps_a_lock_held_by_a_live_instance() {
+        let dir = scratch("lock-sweep-active");
+        let store = Store::open_path(&dir).unwrap();
+        let held = store.lock_thread("busy").unwrap();
+        let record = held.record().unwrap();
+        fs::write(dir.join("orphan.lock"), lock_record_bytes("orphan", "tok")).unwrap();
+        let report = store.cleanup_stale_locks();
+        assert_eq!(report.kept_active, 1, "{report:?}");
+        assert_eq!(report.removed_v1, 1, "{report:?}");
+        assert!(dir.join("busy.lock").exists(), "active lock was deleted");
+        assert_eq!(held.record(), Some(record));
+        let error = store.lock_thread("busy").unwrap_err();
+        assert!(error.contains("already in use"), "{error}");
+        drop(held);
+        assert!(!dir.join("busy.lock").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pid_and_mtime_do_not_decide_whether_a_lock_is_alive() {
+        let dir = scratch("lock-pid-mtime");
+        let store = Store::open_path(&dir).unwrap();
+        // Looks alive (current PID/start token, fresh file) but no OS lock
+        // is held: it is an orphan and must be recovered by the sweep.
+        fs::write(
+            dir.join("looks-live.lock"),
+            lock_record_bytes("looks-live", "t"),
+        )
+        .unwrap();
+        // Genuinely held, but the sidecar's mtime is old: still active.
+        let held = store.lock_thread("busy").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        held.file.set_modified(old).unwrap();
+        let report = store.cleanup_stale_locks();
+        assert_eq!(report.removed_v1, 1, "{report:?}");
+        assert_eq!(report.kept_active, 1, "{report:?}");
+        assert!(!dir.join("looks-live.lock").exists());
+        assert!(dir.join("busy.lock").exists());
+        drop(held);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_acquire_and_release_never_yields_two_holders() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = scratch("lock-race");
+        let store = Store::open_path(&dir).unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let acquired = Arc::new(AtomicUsize::new(0));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let store = store.clone();
+            let active = active.clone();
+            let max_seen = max_seen.clone();
+            let acquired = acquired.clone();
+            threads.push(std::thread::spawn(move || {
+                for _ in 0..60 {
+                    match store.lock_thread("contended") {
+                        Ok(lock) => {
+                            acquired.fetch_add(1, Ordering::SeqCst);
+                            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            max_seen.fetch_max(now, Ordering::SeqCst);
+                            assert_eq!(now, 1, "two threads held the same thread lock");
+                            std::thread::yield_now();
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            drop(lock);
+                        }
+                        Err(error) => assert!(error.contains("already in use"), "{error}"),
+                    }
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert!(acquired.load(Ordering::SeqCst) > 0);
+        assert_eq!(max_seen.load(Ordering::SeqCst), 1);
+        assert!(
+            !dir.join("contended.lock").exists(),
+            "the last Drop must remove the sidecar"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thread_lock_is_exclusive_across_processes_and_recovers_after_forced_exit() {
+        if let Some(dir) = std::env::var_os("YAK_THREAD_LOCK_TEST_CHILD_DIR") {
+            // Child helper: acquire, announce readiness, then wait to be
+            // killed by the parent (no Drop runs on that path).
+            let dir = std::path::PathBuf::from(dir);
+            let id = std::env::var("YAK_THREAD_LOCK_TEST_CHILD_ID").unwrap();
+            let ready = std::path::PathBuf::from(
+                std::env::var_os("YAK_THREAD_LOCK_TEST_CHILD_READY").unwrap(),
+            );
+            let store = Store::open_path(&dir).unwrap();
+            let _held = store.lock_thread(&id).unwrap();
+            fs::write(&ready, b"ready").unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            // Fallback if the parent never kills us: exit without Drop so
+            // the orphan recovery path is exercised, not normal cleanup.
+            std::process::exit(0);
+        }
+        let dir = scratch("lock-cross-process");
+        let store = Store::open_path(&dir).unwrap();
+        let id = "cross-process";
+        let ready = dir.join("child-ready");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("thread_lock_is_exclusive_across_processes_and_recovers_after_forced_exit")
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env("YAK_THREAD_LOCK_TEST_CHILD_DIR", &dir)
+            .env("YAK_THREAD_LOCK_TEST_CHILD_ID", id)
+            .env("YAK_THREAD_LOCK_TEST_CHILD_READY", &ready)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn lock-holder child");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !ready.exists() {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("lock-holder child exited before acquiring the lock: {status}");
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("lock-holder child did not acquire the lock in time");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let path = dir.join(format!("{id}.lock"));
+        assert!(
+            path.exists(),
+            "child's sidecar should exist while it is alive"
+        );
+        // A sweep in another instance must see the lock as active.
+        let report = store.cleanup_stale_locks();
+        assert_eq!(report.kept_active, 1, "{report:?}");
+        assert_eq!(report.removed_v1 + report.removed_legacy, 0, "{report:?}");
+        assert!(path.exists(), "sweep must not delete an active lock");
+        // Busy diagnostics come from the child's record.
+        let error = store.lock_thread(id).unwrap_err();
+        assert!(error.contains("already in use"), "{error}");
+        assert!(
+            error.contains(&format!("pid={}", child.id())),
+            "holder pid missing: {error}"
+        );
+        // Forced exit: no Drop runs, OS releases the lock, sidecar remains.
+        child.kill().expect("kill lock-holder child");
+        let _ = child.wait();
+        assert!(
+            path.exists(),
+            "killed holder's sidecar remains for the sweep"
+        );
+        let report = store.cleanup_stale_locks();
+        assert_eq!(report.removed_v1, 1, "{report:?}");
+        assert_eq!(report.kept_active, 0, "{report:?}");
+        assert!(
+            !path.exists(),
+            "orphan sidecar should be removed by the sweep"
+        );
+        let held = store
+            .lock_thread(id)
+            .expect("lock is acquirable after recovery");
+        drop(held);
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -49,3 +49,70 @@ pub fn paste_clipboard_image() -> Result<Clip, String> {
     }
     Ok(Clip::Bytes(bytes))
 }
+
+/// `struct proc_bsdinfo` from `<libproc.h>`; `pbi_start_tvsec`/`usec` are the
+/// process's creation time. Only those two fields are read, but the full
+/// layout is declared so `proc_pidinfo` fills the correct offsets.
+#[repr(C)]
+#[allow(dead_code)]
+struct ProcBsdInfo {
+    pbi_flags: u32,
+    pbi_status: u32,
+    pbi_xstatus: u32,
+    pbi_pid: u32,
+    pbi_ppid: u32,
+    pbi_uid: u32,
+    pbi_gid: u32,
+    pbi_ruid: u32,
+    pbi_rgid: u32,
+    pbi_svuid: u32,
+    pbi_svgid: u32,
+    rfu_1: u32,
+    pbi_comm: [u8; 16],
+    pbi_name: [u8; 32],
+    pbi_nfiles: u32,
+    pbi_pgid: u32,
+    pbi_pjobc: u32,
+    e_tdev: u32,
+    e_tpgid: u32,
+    pbi_nice: i32,
+    pbi_start_tvsec: u64,
+    pbi_start_tvusec: u64,
+}
+
+#[link(name = "proc")]
+unsafe extern "C" {
+    fn proc_pidinfo(
+        pid: i32,
+        flavor: i32,
+        arg: u64,
+        buffer: *mut std::ffi::c_void,
+        buffersize: i32,
+    ) -> i32;
+}
+
+/// macOS has no `/proc`; ask libproc for the BSD info record and format its
+/// start time. A failed or short read is `None` (unknown), never fatal.
+pub(super) fn process_start_time(pid: u32) -> Option<String> {
+    const PROC_PIDTBSDINFO: i32 = 3;
+    let mut info = std::mem::MaybeUninit::<ProcBsdInfo>::zeroed();
+    let size = std::mem::size_of::<ProcBsdInfo>() as i32;
+    let written = unsafe {
+        proc_pidinfo(
+            pid as i32,
+            PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr() as *mut std::ffi::c_void,
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    // SAFETY: proc_pidinfo reported filling the whole zero-initialized record.
+    let info = unsafe { info.assume_init() };
+    Some(format!(
+        "macos:{}.{:06}",
+        info.pbi_start_tvsec, info.pbi_start_tvusec
+    ))
+}

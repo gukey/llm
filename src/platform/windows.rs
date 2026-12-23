@@ -9,7 +9,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
-use super::{Clip, RawByte, TermSize};
+use super::{Clip, FileIdentity, LockAttempt, RawByte, TermSize};
 
 const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
 const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
@@ -52,6 +52,31 @@ unsafe extern "system" {
     fn SetConsoleWindowInfo(h: *mut c_void, absolute: i32, window: *const SmallRect) -> i32;
     fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
     fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
+    fn GetFileInformationByHandle(h: *mut c_void, info: *mut ByHandleFileInformation) -> i32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn GetProcessTimes(
+        process: *mut c_void,
+        creation: *mut FileTime,
+        exit: *mut FileTime,
+        kernel: *mut FileTime,
+        user: *mut FileTime,
+    ) -> i32;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+    fn LockFileEx(
+        file: *mut c_void,
+        flags: u32,
+        reserved: u32,
+        bytes_low: u32,
+        bytes_high: u32,
+        overlapped: *mut Overlapped,
+    ) -> i32;
+    fn UnlockFileEx(
+        file: *mut c_void,
+        reserved: u32,
+        bytes_low: u32,
+        bytes_high: u32,
+        overlapped: *mut Overlapped,
+    ) -> i32;
 }
 
 #[repr(C)]
@@ -85,6 +110,67 @@ struct ConsoleInputRecord {
     padding: u16,
     event: [u32; 4],
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ByHandleFileInformation {
+    file_attributes: u32,
+    creation_time: FileTime,
+    last_access_time: FileTime,
+    last_write_time: FileTime,
+    volume_serial_number: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+/// `OVERLAPPED`'s first fields through `hEvent`. `usize` mirrors
+/// `ULONG_PTR` on both 32- and 64-bit Windows; the union is represented by
+/// its offset fields, which is all `LockFileEx` reads for a synchronous
+/// (no-event) call.
+#[repr(C)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    h_event: *mut c_void,
+}
+
+impl Overlapped {
+    fn at(offset: u32) -> Overlapped {
+        Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset,
+            offset_high: 0,
+            h_event: std::ptr::null_mut(),
+        }
+    }
+}
+
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x0000_1000;
+const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+const ERROR_LOCK_VIOLATION: i32 = 33;
+/// The one byte new yak builds lock, far past any real sidecar content and
+/// beyond EOF (Windows permits locking past EOF without growing the file).
+/// Keeping the locked range off the JSON bytes lets any handle read the
+/// holder record while the lock is busy. Older builds lock the whole file
+/// from offset 0, which still overlaps this byte, so versions stay mutually
+/// exclusive.
+const THREAD_LOCK_BYTE_OFFSET: u32 = 0x4000_0000;
 
 /// Win32 raw terminal state.
 pub struct RawTerm {
@@ -464,6 +550,121 @@ pub fn kill_process_tree(pid: u32) {
         .status();
 }
 
+/// Identity of an already-open handle. Rejects directories and reparse
+/// points so a symlink/junction planted at a lock path can never be treated
+/// as the lock file itself.
+pub fn file_identity(file: &std::fs::File) -> Option<FileIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    let mut info = ByHandleFileInformation::default();
+    let ok = unsafe {
+        GetFileInformationByHandle(
+            file.as_raw_handle(),
+            &mut info as *mut ByHandleFileInformation,
+        )
+    };
+    if ok == 0
+        || info.file_attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return None;
+    }
+    Some(FileIdentity {
+        volume: info.volume_serial_number as u64,
+        file: ((info.file_index_high as u64) << 32) | info.file_index_low as u64,
+    })
+}
+
+/// Identity of what `path` names right now (following no symlink/reparse
+/// point), for comparing against a locked handle after it was acquired.
+pub fn path_file_identity(path: &std::path::Path) -> Option<FileIdentity> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new().read(true).open(path).ok()?;
+    file_identity(&file)
+}
+
+/// Try to take the exclusive thread lock. Windows byte-range locks are
+/// mandatory, so locking the whole file (as `File::try_lock` does) would make
+/// the holder record unreadable to a contending process. New builds instead
+/// lock one byte far beyond EOF; the JSON stays readable. Older yak builds
+/// lock the whole file from offset 0, which overlaps this byte, so mixed
+/// versions remain mutually exclusive.
+pub fn try_lock_thread_file(file: &std::fs::File) -> std::io::Result<LockAttempt> {
+    use std::os::windows::io::AsRawHandle;
+    let mut overlapped = Overlapped::at(THREAD_LOCK_BYTE_OFFSET);
+    let ok = unsafe {
+        LockFileEx(
+            file.as_raw_handle(),
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    if ok != 0 {
+        return Ok(LockAttempt::Acquired);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION) {
+        Ok(LockAttempt::Busy)
+    } else {
+        Err(error)
+    }
+}
+
+pub fn unlock_thread_file(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    let mut overlapped = Overlapped::at(THREAD_LOCK_BYTE_OFFSET);
+    let ok = unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut overlapped) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn process_creation_time(handle: *mut c_void) -> Option<u64> {
+    let mut creation = FileTime::default();
+    let mut exit = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    Some(((creation.high as u64) << 32) | creation.low as u64)
+}
+
+/// Opaque start token for a process: its creation FILETIME. `None`
+/// means "could not confirm" (missing process, access denied), never "dead".
+pub fn process_start_time(pid: u32) -> Option<String> {
+    let (handle, close) = if pid == std::process::id() {
+        // The pseudo-handle needs no OpenProcess/CloseHandle and cannot fail
+        // with access denied for our own process.
+        (unsafe { GetCurrentProcess() }, false)
+    } else {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        (handle, true)
+    };
+    let start = process_creation_time(handle);
+    if close {
+        unsafe {
+            CloseHandle(handle);
+        }
+    }
+    start.map(|value| format!("win:{value}"))
+}
+
+/// This process's creation time as an opaque token for lock metadata.
+pub fn current_process_start_time() -> Option<String> {
+    process_start_time(std::process::id())
+}
+
 pub fn default_editor() -> &'static str {
     "notepad"
 }
@@ -708,6 +909,24 @@ mod tests {
         let size = term_size();
         assert!(size.cols > 0);
         assert!(size.rows > 0);
+    }
+
+    #[test]
+    fn process_start_token_is_present_stable_and_opaque() {
+        let current = current_process_start_time().expect("current process start token");
+        assert!(current.starts_with("win:"), "{current}");
+        assert_eq!(
+            current_process_start_time().as_deref(),
+            Some(current.as_str())
+        );
+        assert_eq!(
+            process_start_time(std::process::id()).as_deref(),
+            Some(current.as_str())
+        );
+        assert!(
+            process_start_time(0).is_none(),
+            "PID 0 must be unknown, not dead"
+        );
     }
 
     #[test]

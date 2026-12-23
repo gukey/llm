@@ -19,6 +19,25 @@ mod unix;
 #[cfg(target_os = "windows")]
 mod windows;
 
+/// Identity of one opened regular file: Unix `(dev, ino)`, Windows
+/// `(volume serial, file index)`. Two handles with equal identities name the
+/// same file even after it has been unlinked, which is what lets a thread
+/// lock prove that the path still points at the file it locked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileIdentity {
+    pub volume: u64,
+    pub file: u64,
+}
+
+/// Outcome of one non-blocking exclusive file-lock attempt. `Busy` means a
+/// live holder was observed; an actual I/O or unsupported-locking failure is
+/// returned as `Err` so callers never mistake it for contention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockAttempt {
+    Acquired,
+    Busy,
+}
+
 /// The cooperative interrupt flag: SIGINT and ctrl+c handlers set it, the
 /// long-running loops poll it. Lives here so the SIGINT handlers in the
 /// platform leaves can set it without reaching up into `core::http`; core
@@ -337,6 +356,18 @@ pub(crate) fn run_with_progress(
     interrupt: &AtomicBool,
     on_stdout_line: &mut dyn FnMut(&str),
 ) -> ShellOutcome {
+    // Do not spawn an external process after a timeout/cancellation has
+    // already been signalled. This closes the window between the tool-level
+    // check and the actual spawn.
+    if interrupt.load(Ordering::Relaxed) || crate::platform::interrupt::local_cancelled() {
+        return ShellOutcome {
+            code: -1,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            interrupted: true,
+            timed_out: false,
+        };
+    }
     let mut child = match child_command.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -349,6 +380,20 @@ pub(crate) fn run_with_progress(
             };
         }
     };
+    // A cancel arriving during spawn must not run the new process to
+    // completion: terminate this command's tree immediately.
+    if interrupt.load(Ordering::Relaxed) || crate::platform::interrupt::local_cancelled() {
+        kill_process_tree(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        return ShellOutcome {
+            code: -1,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            interrupted: true,
+            timed_out: false,
+        };
+    }
 
     let deadline = Instant::now() + Duration::from_secs(timeout);
     let mut pipes = Pipes::new(child.stdout.take(), child.stderr.take());
