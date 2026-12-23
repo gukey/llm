@@ -1754,6 +1754,7 @@ pub enum TaskPhase {
     Thinking,
     Running,
     Waiting,
+    Compacting,
     Interrupted,
     Error,
 }
@@ -1765,6 +1766,7 @@ impl TaskPhase {
             Self::Thinking => "Thinking",
             Self::Running => "Running",
             Self::Waiting => "Waiting",
+            Self::Compacting => "Compacting",
             Self::Interrupted => "Interrupted",
             Self::Error => "Error",
         }
@@ -1778,6 +1780,7 @@ impl TaskPhase {
             Self::Thinking => ((96, 165, 250), 75),
             Self::Running => ((34, 197, 94), 41),
             Self::Waiting => ((234, 179, 8), 178),
+            Self::Compacting => ((192, 132, 252), 141),
             Self::Interrupted => ((249, 115, 22), 202),
             Self::Error => ((239, 68, 68), 203),
         }
@@ -2712,6 +2715,7 @@ mod tests {
             TaskPhase::Thinking,
             TaskPhase::Running,
             TaskPhase::Waiting,
+            TaskPhase::Compacting,
             TaskPhase::Interrupted,
             TaskPhase::Error,
         ] {
@@ -2730,12 +2734,13 @@ mod tests {
     }
 
     #[test]
-    fn task_phase_palette_keeps_the_six_semantic_colors() {
+    fn task_phase_palette_keeps_the_seven_semantic_colors() {
         let expected = [
             (TaskPhase::Ready, ((156, 163, 175), 248)),
             (TaskPhase::Thinking, ((96, 165, 250), 75)),
             (TaskPhase::Running, ((34, 197, 94), 41)),
             (TaskPhase::Waiting, ((234, 179, 8), 178)),
+            (TaskPhase::Compacting, ((192, 132, 252), 141)),
             (TaskPhase::Interrupted, ((249, 115, 22), 202)),
             (TaskPhase::Error, ((239, 68, 68), 203)),
         ];

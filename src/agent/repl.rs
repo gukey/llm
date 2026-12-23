@@ -98,6 +98,9 @@ pub fn repl(
                 eprintln!("Error: {e}");
                 continue;
             }
+            // `!cmd` is an arbitrary shell too: keep it out of concurrent
+            // structured writes and other tool shells until it exits.
+            let _workspace_gate = crate::agent::tools::write_gate::exclusive();
             let status = crate::platform::run_shell_interactive(rest, &session.cwd);
             match status {
                 Ok(s) => {
@@ -1235,8 +1238,12 @@ fn repl_command(
         }
         "/compact" => {
             let focus = (!arg.is_empty()).then_some(arg);
-            if let Err(e) = session.compact_manual(focus) {
-                eprintln!("Error: {e}");
+            if let Err(e) = session.compact_manual_with_input(focus, Some(live_input)) {
+                if e.contains("interrupted") {
+                    eprintln!("{}", crate::agent::session::compaction_cancelled_notice());
+                } else {
+                    eprintln!("{}", crate::agent::session::compaction_failure_notice(&e));
+                }
             }
         }
         "/context" => {
@@ -1307,8 +1314,20 @@ fn repl_command(
                                 .and_then(serde_json::Value::as_str)
                                 .filter(|s| !s.trim().is_empty())
                                 .map(str::to_string);
-                            if let Err(e) = session.compact_manual(focus.as_deref()) {
-                                eprintln!("Error: {e}");
+                            if let Err(e) = session
+                                .compact_manual_with_input(focus.as_deref(), Some(live_input))
+                            {
+                                if e.contains("interrupted") {
+                                    eprintln!(
+                                        "{}",
+                                        crate::agent::session::compaction_cancelled_notice()
+                                    );
+                                } else {
+                                    eprintln!(
+                                        "{}",
+                                        crate::agent::session::compaction_failure_notice(&e)
+                                    );
+                                }
                             }
                         } else if let Some(task) =
                             reply.get("task").and_then(serde_json::Value::as_str)
@@ -1417,77 +1436,13 @@ fn context_report(stats: &crate::agent::context::ContextStats) -> String {
 
 /// `/usage`: detailed per-session accounting from provider-reported values.
 fn usage_report(session: &Session) -> String {
-    use crate::agent::usage::format_tokens;
-    use crate::term::render::humanize_tokens;
-    let stats = &session.usage_stats;
-    let mut out = String::new();
     let model = session
         .model
         .as_ref()
         .map(|m| m.qualified_id())
         .unwrap_or_else(|| "(未配置模型)".to_string());
-    out.push_str(&format!("当前模型: {model}\n"));
-    out.push_str(&format!("累计请求次数: {}\n", stats.requests));
-    out.push_str(&format!(
-        "输入 Token: {}（{}）\n",
-        humanize_tokens(stats.input),
-        stats.input
-    ));
-    out.push_str(&format!(
-        "输出 Token: {}（{}）\n",
-        humanize_tokens(stats.output),
-        stats.output
-    ));
-    match stats.reasoning {
-        Some(n) => out.push_str(&format!("推理 Token: {}（API 报告）\n", humanize_tokens(n))),
-        None => out.push_str("推理 Token: 未知（当前 Provider 未单独报告）\n"),
-    }
-    match stats.cache_hit_percent() {
-        Some(percent) => {
-            let write = if stats.cache_write_seen {
-                humanize_tokens(stats.cached_write)
-            } else {
-                "未知/未报告".to_string()
-            };
-            out.push_str(&format!(
-                "缓存命中率: {percent}%（缓存读取 {} · 缓存写入 {} · 未命中 {}）\n",
-                humanize_tokens(stats.cached),
-                write,
-                humanize_tokens(stats.cache_miss_tokens().unwrap_or(0))
-            ));
-        }
-        None => {
-            out.push_str("缓存命中率: 不支持（当前 Provider 未报告缓存字段）\n");
-        }
-    }
-    out.push_str(&format!(
-        "当前请求耗时: {} ms（累计 {} ms，均值 {} ms）\n",
-        stats.last_latency_ms,
-        stats.latency_ms,
-        stats.latency_ms.checked_div(stats.requests).unwrap_or(0)
-    ));
-    // cost: only when the user configured a price table
     let root = crate::core::config::read_root_or_die();
-    let pricing = crate::agent::usage::pricing_for_model(&root, &model);
-    match pricing {
-        Some(pricing) => {
-            out.push_str(&format!(
-                "累计费用: ${:.4}（按当前模型单价估算；切换模型后历史 Token 也按此单价计算）\n",
-                pricing.cost(stats)
-            ));
-        }
-        None => out.push_str("累计费用: 未知（未在 agent.pricing 中配置单价）\n"),
-    }
-    out.push_str(&format!(
-        "上下文压缩次数: {}（累计 {} → {}）\n",
-        stats.compaction_count,
-        format_tokens(stats.compaction_before_tokens),
-        format_tokens(stats.compaction_after_tokens)
-    ));
-    out.push_str(
-        "说明: Token/缓存/推理与费用来自 Provider API 实际返回的 usage；耗时为本机实测，压缩前后为本地估算。未返回的字段显示为未知/不支持，不用估算值填充",
-    );
-    out
+    crate::agent::usage::render_report(&session.usage_stats, &model, &root)
 }
 
 /// `/permission`: current mode, what it means, and where the audit trail is.

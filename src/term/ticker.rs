@@ -12,6 +12,28 @@ const TICK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(60);
 /// already flowing there.
 const HINT_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// The relabel the task view uses while a context fold is in progress. The
+/// compacting phase is a real task phase (purple in the footer), not merely a
+/// spinner caption.
+pub(crate) const COMPACTING_PHASE: &str = "compacting context";
+
+/// Map the spinner's caption and its provider-wait flag to the single footer
+/// phase the user sees. Compacting wins over the generic wait: a fold is local
+/// maintenance even though the next model request follows it.
+pub(crate) fn task_phase(caption: &str, waiting: bool) -> crate::term::lineedit::TaskPhase {
+    use crate::term::lineedit::TaskPhase;
+
+    if caption == COMPACTING_PHASE {
+        TaskPhase::Compacting
+    } else if caption == "thinking ..." {
+        TaskPhase::Thinking
+    } else if waiting {
+        TaskPhase::Waiting
+    } else {
+        TaskPhase::Running
+    }
+}
+
 /// Redraws `[3s · phase]` on stderr while stopped=false, only while nothing
 /// else prints (model wait, tool execution); stop() erases the line.
 pub struct Ticker {
@@ -49,7 +71,8 @@ impl Ticker {
         let phase = std::sync::Arc::new(std::sync::Mutex::new(phase.to_string()));
         let phase_text = phase.clone();
         let handle = if let Some(display) = &input {
-            display.set_task_status(crate::term::lineedit::TaskPhase::Running);
+            let initial = crate::core::sync::lock(&phase_text).clone();
+            display.set_task_status(task_phase(&initial, false));
             None
         } else {
             Some(std::thread::spawn(move || {
@@ -120,16 +143,12 @@ impl Ticker {
     }
 
     fn publish_phase(&self) {
-        use crate::term::lineedit::TaskPhase;
         if let Some(input) = &self.input {
             let phase = crate::core::sync::lock(&self.phase);
-            let status = if phase.as_str() == "thinking ..." {
-                TaskPhase::Thinking
-            } else if self.waiting.load(std::sync::atomic::Ordering::Relaxed) {
-                TaskPhase::Waiting
-            } else {
-                TaskPhase::Running
-            };
+            let status = task_phase(
+                &phase,
+                self.waiting.load(std::sync::atomic::Ordering::Relaxed),
+            );
             input.set_task_status(status);
         }
     }
@@ -218,5 +237,22 @@ mod tests {
             frame_text('⠙', 23.0, "glm-5.3-flash", true),
             "⠙ 23s · glm-5.3-flash · waiting for prefill"
         );
+    }
+
+    #[test]
+    fn compacting_caption_maps_to_compacting_even_after_a_provider_wait() {
+        use crate::term::lineedit::TaskPhase;
+
+        assert_eq!(
+            task_phase("compacting context", false),
+            TaskPhase::Compacting
+        );
+        assert_eq!(
+            task_phase("compacting context", true),
+            TaskPhase::Compacting
+        );
+        assert_eq!(task_phase("thinking ...", false), TaskPhase::Thinking);
+        assert_eq!(task_phase("glm-5.3-flash", true), TaskPhase::Waiting);
+        assert_eq!(task_phase("running", false), TaskPhase::Running);
     }
 }

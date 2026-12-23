@@ -184,7 +184,7 @@ pub struct Session {
 }
 
 /// One concise status line for a completed context fold:
-/// `上下文压缩完成：108.6K → 32.4K，释放 70.2%`
+/// `✓ 上下文压缩完成：108.6K → 32.4K（释放 70.2%）`.
 pub fn compaction_notice(before: u64, after: u64) -> String {
     let freed = if before > 0 {
         (before.saturating_sub(after) as f64) * 100.0 / before as f64
@@ -192,11 +192,23 @@ pub fn compaction_notice(before: u64, after: u64) -> String {
         0.0
     };
     format!(
-        "上下文压缩完成：{} → {}，释放 {:.1}%",
+        "✓ 上下文压缩完成：{} → {}（释放 {:.1}%）",
         crate::agent::usage::format_tokens(before),
         crate::agent::usage::format_tokens(after),
         freed
     )
+}
+
+/// One concise status line for a compaction that could not be applied. The
+/// original context is kept intact; the reason is always shown.
+pub fn compaction_failure_notice(reason: &str) -> String {
+    format!("✗ 上下文压缩失败：{reason}（原始上下文已保留）")
+}
+
+/// One concise status line for a user-cancelled compaction. Cancellation is
+/// not a failure: the original history stays in place.
+pub fn compaction_cancelled_notice() -> String {
+    "上下文压缩已取消，原始上下文已保留".to_string()
 }
 
 fn combined_round_usage(
@@ -670,12 +682,15 @@ impl Session {
         if let Some(input) = input {
             input.configure_thinking(model.thinking_levels(), self.thinking.clone());
         }
-        let view = std::cell::RefCell::new(crate::term::render::TaskView::new_with_input(
-            2,
-            &model_id,
-            true,
-            input.cloned(),
-        ));
+        let view = std::cell::RefCell::new(match input {
+            Some(input) => crate::term::render::TaskView::new_with_input(
+                2,
+                &model_id,
+                true,
+                Some(input.clone()),
+            ),
+            None => crate::term::render::TaskView::new(2, &model_id, true),
+        });
         view.borrow_mut().terminal_md(2);
         self.publish_status_metrics(input);
         let task_start = std::time::Instant::now();
@@ -861,7 +876,8 @@ impl Session {
                     // and keep the clock, so a fold that takes minutes still
                     // reads as work in progress, not a dead terminal — the
                     // summarizer's output is folded silently
-                    view.borrow_mut().relabel("compacting context");
+                    view.borrow_mut()
+                        .relabel(crate::term::ticker::COMPACTING_PHASE);
                 }
                 AgentUpdate::Compacted {
                     removed,
@@ -899,8 +915,10 @@ impl Session {
                     view.borrow_mut().pause();
                     let p = crate::theme::err();
                     let line = format!(
-                        "{}! compaction stalled: {reason} — the context stays over the window{}\n",
-                        p.red, p.reset
+                        "{}{}{}\n",
+                        p.red,
+                        compaction_failure_notice(&reason),
+                        p.reset
                     );
                     crate::term::live::write_stderr(&line);
                     view.borrow_mut().resume_wait();
@@ -1054,6 +1072,7 @@ impl Session {
             },
             &mut |_| {},
             None,
+            input,
         );
         view.borrow_mut().abort();
         watcher.stop();
@@ -1105,6 +1124,18 @@ impl Session {
     /// its own line, so a resume rebuilds the folded history, not the
     /// unfolded one.
     pub fn compact_manual(&mut self, focus: Option<&str>) -> Result<(), String> {
+        self.compact_manual_with_input(focus, None)
+    }
+
+    /// `/compact` from the interactive prompt. With a [`LiveInput`] the fold
+    /// drives the same inline footer/composer as a running task: the status
+    /// becomes `Compacting`, input typed during the fold is retained as a
+    /// draft, and the footer metrics are refreshed when the fold finishes.
+    pub fn compact_manual_with_input(
+        &mut self,
+        focus: Option<&str>,
+        input: Option<&crate::term::lineedit::LiveInput>,
+    ) -> Result<(), String> {
         let Some(model) = self.model.as_ref() else {
             return Err("No model configured. Use /model to pick one.".to_string());
         };
@@ -1130,7 +1161,18 @@ impl Session {
             self.permission,
         );
         let model_id = model.model_id.clone();
-        let view = std::cell::RefCell::new(crate::term::render::TaskView::new(2, &model_id, true));
+        let mut watcher = input
+            .map(|input| crate::term::lineedit::KeyWatcher::start_with_input(Some(input.clone())));
+        if let Some(input) = input {
+            input.begin_task();
+            self.publish_status_metrics(Some(input));
+        }
+        let view = std::cell::RefCell::new(crate::term::render::TaskView::new_with_input(
+            2,
+            &model_id,
+            true,
+            input.cloned(),
+        ));
         view.borrow_mut().terminal_md(2);
         let started = std::time::Instant::now();
         let identity = TaskIdentity {
@@ -1154,7 +1196,8 @@ impl Session {
             }
             match u {
                 AgentUpdate::Compacting => {
-                    view.borrow_mut().relabel("compacting context");
+                    view.borrow_mut()
+                        .relabel(crate::term::ticker::COMPACTING_PHASE);
                 }
                 AgentUpdate::Compacted {
                     before_tokens,
@@ -1168,8 +1211,10 @@ impl Session {
                     view.borrow_mut().pause();
                     let p = crate::theme::err();
                     let line = format!(
-                        "{}! compaction stalled: {reason} — the context stays over the window{}\n",
-                        p.red, p.reset
+                        "{}{}{}\n",
+                        p.red,
+                        compaction_failure_notice(&reason),
+                        p.reset
                     );
                     crate::term::live::write_stderr(&line);
                 }
@@ -1189,6 +1234,7 @@ impl Session {
             request_overhead,
             &mut on_update,
         );
+        let was_interrupted = crate::core::http::interrupted();
         view.borrow_mut().abort();
         crate::core::http::clear_interrupt();
         let usage_dir = self.usage_dir();
@@ -1303,6 +1349,22 @@ impl Session {
             }
         }
         self.refresh_extension_context();
+        if let Some(input) = input {
+            self.publish_status_metrics(Some(input));
+            use crate::term::lineedit::TaskPhase;
+            let phase = match &result {
+                Ok(_) => TaskPhase::Ready,
+                Err(e) if was_interrupted || e.contains("interrupted") => TaskPhase::Ready,
+                Err(_) => TaskPhase::Error,
+            };
+            let remaining = input.end_task(phase);
+            if remaining > 0 {
+                eprintln!("{remaining} unprocessed input(s) retained in the prompt draft");
+            }
+        }
+        if let Some(mut watcher) = watcher.take() {
+            watcher.stop();
+        }
         result
     }
 
@@ -1436,6 +1498,7 @@ impl Session {
             },
             &mut on_session,
             enrich_events.then_some(&event_meta),
+            None,
         );
         match result {
             Ok(outcome) => {
@@ -1473,6 +1536,7 @@ impl Session {
         callbacks: RunCallbacks<'_>,
         on_session: &mut dyn FnMut(Option<&str>),
         event_meta: Option<&std::cell::RefCell<EventMeta>>,
+        live_input: Option<&crate::term::lineedit::LiveInput>,
     ) -> Result<crate::agent::AgentOutcome, TaskFailure> {
         // the declared hard dependencies are re-proven at every task
         // boundary: a `/reload` that broke or removed one, or a required
@@ -1546,6 +1610,10 @@ impl Session {
         on_session(self.conversation_id.as_deref());
         self.refresh_extension_context();
         let stats_model = model.qualified_id();
+        let metrics_window = self.model.as_ref().and_then(|m| m.context_window);
+        let (metrics_window, metrics_window_source) =
+            crate::agent::compact::effective_window(metrics_window);
+        let metrics_trigger = self.compact.effective_trigger(Some(metrics_window));
         let mut record_update = |update: AgentUpdate| {
             match &update {
                 AgentUpdate::ReasoningDelta(text) => round_reasoning.borrow_mut().push_str(text),
@@ -1590,6 +1658,37 @@ impl Session {
                     }
                 }
                 _ => {}
+            }
+            if let (
+                Some(input),
+                AgentUpdate::Compacted {
+                    removed,
+                    after_tokens,
+                    ..
+                },
+            ) = (live_input, &update)
+                && *removed > 0
+                && *after_tokens > 0
+            {
+                let context = crate::agent::context::ContextStats {
+                    tokens: *after_tokens,
+                    window: Some(metrics_window),
+                    percent: Some(*after_tokens as f64 / metrics_window as f64 * 100.0),
+                    remaining: Some(metrics_window.saturating_sub(*after_tokens)),
+                    compact_at: (metrics_trigger > 0).then_some(metrics_trigger),
+                    source: "estimated",
+                    window_source: metrics_window_source,
+                    breakdown: crate::agent::context::Breakdown {
+                        system: 0,
+                        tools: 0,
+                        messages: 0,
+                    },
+                    unpriced_attachments: 0,
+                };
+                input.set_metrics(crate::agent::usage::status_line(
+                    &self.usage_stats,
+                    &context,
+                ));
             }
             on_update(update);
         };
@@ -1665,6 +1764,26 @@ impl Session {
         // a helper round that finished after the loop's last drain still bills
         // to this task: its usage joins the leftover below, never the next task
         let late_helper = self.extensions.take_model_request_usage();
+        // Sub-Agent request records share this process but were accumulated
+        // under their own scopes while `run_agent` owned the tool call. Fold
+        // them into the main ledger before saving so `/usage`, restart and
+        // the status row include child tokens/costs exactly once.
+        // Merge request records produced by sub-Agents into this session's
+        // ledger before saving. Request ids make this idempotent and the
+        // parent keeps each child's scope for independent `/usage` detail.
+        let child_board = self.agent_board();
+        let mut child_records = {
+            let mut guard = crate::core::sync::lock(&child_board);
+            std::mem::take(&mut guard.usage_records)
+        };
+        let temp_board = crate::agent::multi::board_for(None);
+        if !std::sync::Arc::ptr_eq(&temp_board, &child_board) {
+            let mut guard = crate::core::sync::lock(&temp_board);
+            child_records.extend(std::mem::take(&mut guard.usage_records));
+        }
+        if !child_records.is_empty() {
+            self.usage_stats.add_external_records(child_records);
+        }
         if late_helper != crate::core::http::Usage::default() {
             total.add(late_helper);
             last_usage = Some(late_helper);

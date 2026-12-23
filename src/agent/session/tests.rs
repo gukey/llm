@@ -2904,3 +2904,19 @@ fn synchronous_compaction_usage_reaches_the_session_total_once() {
     assert_eq!(compacted[0]["usage"]["input"], 111);
     assert_eq!(compacted[0]["usage"]["output"], 22);
 }
+
+#[test]
+fn compaction_notices_use_the_concise_chinese_success_failure_and_cancel_shapes() {
+    assert_eq!(
+        crate::agent::session::compaction_notice(104_000, 28_000),
+        "✓ 上下文压缩完成：104.0K → 28.0K（释放 73.1%）"
+    );
+    assert_eq!(
+        crate::agent::session::compaction_failure_notice("summarizer refused"),
+        "✗ 上下文压缩失败：summarizer refused（原始上下文已保留）"
+    );
+    assert_eq!(
+        crate::agent::session::compaction_cancelled_notice(),
+        "上下文压缩已取消，原始上下文已保留"
+    );
+}
