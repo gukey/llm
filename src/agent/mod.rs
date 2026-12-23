@@ -369,7 +369,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
     // Automatic compaction cooldown and the once-per-run stall notice.
     let mut compact_stalled = CompactRetry::default();
     // background pre-summary started before the trigger is crossed
-    let mut background_summary: Option<compact::BackgroundSummary> = None;
+    let mut background_summary = compact::BackgroundSummary::new();
     // how many times a refused request was answered with a fresh compaction:
     // bounded, so a provider that refuses everything ends the run
     const MAX_OVERFLOW_COMPACTIONS: usize = 2;
@@ -1088,19 +1088,16 @@ fn drain_model_request_usage(
 /// Record a background summary that finished but was never applied. A worker
 /// still running when the run ends is lost (its usage is never observed).
 fn drain_background_usage(
-    background: &mut Option<compact::BackgroundSummary>,
+    background: &mut compact::BackgroundSummary,
     on_update: &mut dyn FnMut(AgentUpdate),
 ) {
-    let Some(bg) = background.as_mut() else {
-        return;
-    };
-    if let Some(Ok((_summary, Some(usage)))) = bg.try_take() {
-        on_update(AgentUpdate::Compacted {
-            removed: 0,
-            usage: Some(usage),
-            before_tokens: 0,
-            after_tokens: 0,
-        });
+    // A background summarizer may still be streaming when the run ends. Its
+    // provider call is already paid for, so wait for the terminal result
+    // (bounded by the same budget as a trigger-time wait) and bill whatever
+    // usage it reported, successful or not. A timeout leaves the worker in
+    // place; that is the remaining unavoidable unknown for a hung provider.
+    if let Some(result) = background.wait_take(compact::BACKGROUND_WAIT) {
+        emit_unapplied_usage(compact::summary_result_usage(&result), on_update);
     }
 }
 
@@ -1191,7 +1188,11 @@ fn stream_round(
             }
             crate::core::http::Event::Usage(u) => usage = Some(u),
             crate::core::http::Event::Done { usage: u, stop: s } => {
-                usage = u;
+                // A plugin may deliver usage in its own frame and then a
+                // usage-less `done`: never erase the already reported sample.
+                if u.is_some() {
+                    usage = u;
+                }
                 stop = s;
             }
         })
@@ -1246,17 +1247,15 @@ fn note_prefix_changes(
     images_changed: bool,
     rewrite: &PrefixRewrite,
     cache_stable: &mut Option<usize>,
-    background: &mut Option<compact::BackgroundSummary>,
+    background: &mut compact::BackgroundSummary,
 ) {
     if images_changed || rewrite.changed {
         *cache_stable = None;
     }
     // BackgroundSummary strips attachments, so image-pixel aging does not
     // stale its fingerprint; only text rewrites do.
-    if rewrite.changed
-        && let Some(bg) = background.as_mut()
-    {
-        bg.note_history_changed();
+    if rewrite.changed {
+        background.note_history_changed();
     }
 }
 
@@ -1345,7 +1344,7 @@ fn maybe_compact(
     cache_stable: Option<usize>,
     sink: &mut StallSink<'_>,
     ch: &mut CompactHooks<'_>,
-    background: &mut Option<compact::BackgroundSummary>,
+    background: &mut compact::BackgroundSummary,
 ) -> AfterTurn {
     maybe_compact_with_estimate(
         model,
@@ -1374,7 +1373,7 @@ fn maybe_compact_with_estimate(
     request_overhead: u64,
     sink: &mut StallSink<'_>,
     ch: &mut CompactHooks<'_>,
-    background: &mut Option<compact::BackgroundSummary>,
+    background: &mut compact::BackgroundSummary,
 ) -> AfterTurn {
     let mut after = AfterTurn {
         usage_marker,
@@ -1405,18 +1404,14 @@ fn maybe_compact_with_estimate(
             estimate = estimate.saturating_sub(deduped.freed_tokens);
             credit_covered_freed(&mut after.usage_marker, deduped.covered_freed_tokens);
             after.cache_stable = None;
-            if let Some(bg) = background.as_mut() {
-                bg.note_history_changed();
-            }
+            background.note_history_changed();
         }
         let pruned = compact::prune_tool_results_covered(history, covered);
         if pruned.count > 0 {
             estimate = estimate.saturating_sub(pruned.freed_tokens);
             credit_covered_freed(&mut after.usage_marker, pruned.covered_freed_tokens);
             after.cache_stable = None;
-            if let Some(bg) = background.as_mut() {
-                bg.note_history_changed();
-            }
+            background.note_history_changed();
             (sink.on_update)(AgentUpdate::ToolResultsPruned {
                 count: pruned.count,
             });
@@ -1439,33 +1434,56 @@ fn maybe_compact_with_estimate(
             ch,
             background,
         ) {
-            Ok(()) => sink.retry.succeeded(),
+            Ok(()) => {
+                // A fold that applied but left the next request at or over
+                // the trigger is not progress. Reset no cooldown for it:
+                // otherwise every loop iteration could pay for another
+                // "successful" fold until the run-round cap. An extension
+                // replacement that ends the task is exempt because no next
+                // request is sent.
+                if *ch.skip_round {
+                    sink.retry.succeeded();
+                } else {
+                    let after_estimate = compact::estimate_request_tokens(
+                        history,
+                        after.usage_marker,
+                        pending,
+                        request_overhead,
+                    );
+                    if after_estimate < trigger {
+                        sink.retry.succeeded();
+                    } else {
+                        sink.stalled(
+                            "compaction did not reduce context pressure below the trigger"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
             // The history is untouched either way: the run continues, but a
             // session that keeps growing past the trigger has to say why
             Err(reason) => sink.stalled(reason),
         }
     } else if !compact::should_compact(estimate, trigger) {
-        if background
-            .as_mut()
-            .is_some_and(|summary| !summary.matches_cached(history))
-        {
-            if let Some(bg) = background.as_mut()
-                && let Some(Ok((_summary, usage))) = bg.try_take()
-            {
-                emit_unapplied_usage(usage, &mut *sink.on_update);
+        if background.is_running() && !background.matches_cached(history) {
+            // Keep an in-flight stale worker until its terminal result arrives;
+            // only a terminal result clears it and starts the relaunch pause.
+            // Dropping the receiver here used to lose its already-reported
+            // usage (and let the old provider call run unbilled).
+            if let Some(result) = background.try_take() {
+                emit_unapplied_usage(compact::summary_result_usage(&result), &mut *sink.on_update);
             }
-            *background = None;
         }
         if cfg.background
             && trigger > 0
             && ch.focus.is_none()
             && !ch.hooks.subscribes("compact")
-            && background.is_none()
+            && background.can_start()
             && estimate.saturating_mul(4) >= trigger.saturating_mul(3)
         {
             let keep = cfg.effective_keep_recent(trigger);
             if let Some(cut) = compact::find_cut(history, keep) {
-                *background = compact::BackgroundSummary::start(model, history, cut);
+                background.start_worker(model, history, cut);
             }
         }
     }
@@ -1559,8 +1577,11 @@ fn compact_now(
     after: &mut AfterTurn,
     on_update: &mut dyn FnMut(AgentUpdate),
     ch: &mut CompactHooks<'_>,
-    background: &mut Option<compact::BackgroundSummary>,
+    background: &mut compact::BackgroundSummary,
 ) -> Result<(), String> {
+    if crate::core::http::interrupted() {
+        return Err("compaction interrupted".to_string());
+    }
     // an extension that answers the `compact` event with a
     // `{"decision":"compact","summary":..}` reply replaces the built-in
     // summarizer entirely; the whole path is fail-open, so a dead or silent
@@ -1585,12 +1606,9 @@ fn compact_now(
     // in a loop: skip silently unless the kept tail is what needs the fold
     // (then find_cut lands deeper).
     if cut == Some(1) && matches!(history.first(), Some(Msg::Summary { .. })) {
-        if let Some(bg) = background.as_mut()
-            && let Some(Ok((_summary, usage))) = bg.try_take()
-        {
-            emit_unapplied_usage(usage, on_update);
+        if let Some(result) = background.try_take() {
+            emit_unapplied_usage(compact::summary_result_usage(&result), on_update);
         }
-        *background = None;
         return Err("already compacted; the remaining tail cannot be reduced further".to_string());
     }
     let mut preserved = Vec::new();
@@ -1624,14 +1642,17 @@ fn compact_now(
         }
         let (replacement, additions) = hooks.compact_reply(&params);
         preserved = additions;
-        if let Some((summary, ext_keep)) = replacement {
+        if let Some((summary, ext_keep)) =
+            replacement.filter(|(summary, _)| !summary.trim().is_empty())
+        {
             let mut usage = None;
-            if let Some(bg) = background.as_mut()
-                && let Some(Ok((_summary, bg_usage))) = bg.try_take()
-            {
-                merge_usage(&mut usage, bg_usage);
+            if let Some(result) = background.try_take() {
+                merge_usage(&mut usage, compact::summary_result_usage(&result));
             }
-            *background = None;
+            if crate::core::http::interrupted() {
+                emit_unapplied_usage(usage, on_update);
+                return Err("compaction interrupted".to_string());
+            }
             let cut = ext_keep
                 .and_then(|k| compact::find_cut(history, u64::from(k)))
                 .unwrap_or(cut);
@@ -1654,27 +1675,18 @@ fn compact_now(
         }
     }
     let Some(mut cut) = cut else {
-        if let Some(bg) = background.as_mut()
-            && let Some(Ok((_summary, usage))) = bg.try_take()
-        {
-            emit_unapplied_usage(usage, on_update);
+        if let Some(result) = background.try_take() {
+            emit_unapplied_usage(compact::summary_result_usage(&result), on_update);
         }
-        *background = None;
         return Err("no turn boundary can be dropped without orphaning a tool result".to_string());
     };
     let mut summary_usage = None;
-    let background_matches = ch.focus.is_none()
-        && background
-            .as_mut()
-            .is_some_and(|bg| bg.matches_cached(history));
+    let background_matches = ch.focus.is_none() && background.matches_cached(history);
+    let bg_cut = background.cut();
     let prepared = if background_matches {
-        let bg_cut = background.as_ref().map(|bg| bg.cut()).unwrap_or(0);
-        let taken = if let Some(bg) = background.as_mut() {
-            bg.try_take()
-                .or_else(|| bg.wait_take(std::time::Duration::from_secs(600)))
-        } else {
-            None
-        };
+        let taken = background
+            .try_take()
+            .or_else(|| background.wait_take(compact::BACKGROUND_WAIT));
         match taken {
             Some(Ok((summary, usage))) if !summary.trim().is_empty() && bg_cut > 0 => {
                 Some((bg_cut, summary, usage))
@@ -1683,40 +1695,58 @@ fn compact_now(
                 merge_usage(&mut summary_usage, usage);
                 None
             }
-            _ => None,
+            Some(Err(failure)) => {
+                merge_usage(&mut summary_usage, failure.usage);
+                None
+            }
+            // The bounded wait timed out. Keep the worker and its receiver so
+            // a later drain can still bill the call it already made.
+            None => None,
         }
     } else {
         None
     };
     if prepared.is_none()
-        && let Some(bg) = background.as_mut()
-        && let Some(Ok((_summary, usage))) = bg.try_take()
+        && let Some(result) = background.try_take()
     {
-        merge_usage(&mut summary_usage, usage);
+        merge_usage(&mut summary_usage, compact::summary_result_usage(&result));
     }
-    *background = None;
-    let summary = match prepared {
+    let prepared = match prepared {
         Some((prepared_cut, summary, usage)) if prepared_cut <= history.len() => {
-            cut = prepared_cut;
-            merge_usage(&mut summary_usage, usage);
-            summary
+            Some((prepared_cut, summary, usage))
         }
-        _ => match compact::summarize(model, &history[..cut], ch.focus) {
+        Some((_prepared_cut, _summary, usage)) => {
+            merge_usage(&mut summary_usage, usage);
+            None
+        }
+        None => None,
+    };
+    let summary = if let Some((prepared_cut, summary, usage)) = prepared {
+        cut = prepared_cut;
+        merge_usage(&mut summary_usage, usage);
+        summary
+    } else {
+        match compact::summarize_with_usage(model, &history[..cut], ch.focus) {
             Ok((summary, usage)) => {
                 merge_usage(&mut summary_usage, usage);
                 summary
             }
-            Err(e) => {
+            Err(failure) => {
                 // a precomputed summary that was spent but unusable is still
                 // billed: record it before the fallback's failure surfaces
+                merge_usage(&mut summary_usage, failure.usage);
                 emit_unapplied_usage(summary_usage, on_update);
-                return Err(e);
+                return Err(failure.message);
             }
-        },
+        }
     };
     if summary.trim().is_empty() {
         emit_unapplied_usage(summary_usage, on_update);
         return Err("the summarizer returned nothing".to_string());
+    }
+    if crate::core::http::interrupted() {
+        emit_unapplied_usage(summary_usage, on_update);
+        return Err("compaction interrupted".to_string());
     }
     // Core-generated anchors (goal, user supplements, modified files, recent
     // errors) ride verbatim after the model's summary, so the fold can never
@@ -1850,7 +1880,8 @@ pub fn compact_manual_with_overhead(
         compacted: false,
     };
     let before = history.len();
-    let mut background = None;
+    let mut background = compact::BackgroundSummary::new();
+    (on_update)(AgentUpdate::Compacting);
     compact_now(
         model,
         history,
@@ -1870,6 +1901,17 @@ pub fn compact_manual_with_overhead(
     Ok(before - history.len() + 1)
 }
 
+/// Whether the newest message is an assistant turn whose tool calls have no
+/// results yet. This is the shape produced immediately after a streamed
+/// tool-call answer and before the execution loop has appended any
+/// `ToolResult`; retrying a request with it would send an invalid transcript.
+fn has_trailing_unanswered_tool_call(history: &[Msg]) -> bool {
+    matches!(
+        history.last(),
+        Some(Msg::Assistant { tool_calls, .. }) if !tool_calls.is_empty()
+    )
+}
+
 /// Force a compaction regardless of the trigger: a provider refused the prompt
 /// (400 overflow), or reported usage past the known window without one (silent
 /// overflow). The caller retries the round on success, bounded by
@@ -1885,8 +1927,15 @@ fn force_compact(
     cache_stable: &mut Option<usize>,
     sink: &mut StallSink<'_>,
     ch: &mut CompactHooks<'_>,
-    background: &mut Option<compact::BackgroundSummary>,
+    background: &mut compact::BackgroundSummary,
 ) -> bool {
+    // A silent overflow is detected after the streamed assistant (possibly
+    // with tool calls) was appended, before tools execute. Drop that
+    // unanswered call only while the forced fold runs; if the fold cannot be
+    // applied, restore it so the normal tool-execution path still sees the
+    // history it was given.
+    let held_unanswered =
+        (has_trailing_unanswered_tool_call(history)).then(|| history.pop().expect("checked last"));
     let mut after = AfterTurn {
         usage_marker: *usage_marker,
         cache_stable: *cache_stable,
@@ -1911,6 +1960,9 @@ fn force_compact(
             true
         }
         Err(reason) => {
+            if let Some(unanswered) = held_unanswered {
+                history.push(unanswered);
+            }
             sink.stalled(reason);
             false
         }
@@ -1997,6 +2049,11 @@ fn run_tool_calls(
                         let tool = cleared.tool;
                         let cwd = opts.cwd.as_path();
                         Some(scope.spawn(move || {
+                            // Cancellation can arrive after the read-only
+                            // batch was prepared: never start the tool call.
+                            if crate::core::http::interrupted() {
+                                return (tools::ToolOutput::err("interrupted by user"), Vec::new());
+                            }
                             // read-only tools do not stream: buffer any lines and
                             // replay them in order below
                             let mut logs: Vec<String> = Vec::new();
@@ -2072,18 +2129,26 @@ fn run_tool_calls(
             let out = match prepare_call(&mut call, &mut ctx) {
                 Err(denied) => denied.into(),
                 Ok(cleared) => {
-                    let mut log = |p: tools::ToolProgress| match p {
-                        tools::ToolProgress::Line(line) => {
-                            on_update(AgentUpdate::ToolLog(crate::core::text::strip_ansi(&line)))
-                        }
-                        tools::ToolProgress::Lane { lane, text } => {
-                            on_update(AgentUpdate::Lane { lane, text })
-                        }
-                    };
-                    let started = std::time::Instant::now();
-                    let out = cleared.tool.execute_call(&call, &opts.cwd, &mut log);
-                    took = Some(started.elapsed());
-                    out
+                    // prepare_call includes validation, preview/diff work and
+                    // approval prompts: cancellation may have arrived while it
+                    // ran. Re-check immediately before any tool starts, so a
+                    // cancelled turn cannot launch a new write or command.
+                    if crate::core::http::interrupted() {
+                        tools::ToolOutput::err("interrupted by user")
+                    } else {
+                        let mut log = |p: tools::ToolProgress| match p {
+                            tools::ToolProgress::Line(line) => on_update(AgentUpdate::ToolLog(
+                                crate::core::text::strip_ansi(&line),
+                            )),
+                            tools::ToolProgress::Lane { lane, text } => {
+                                on_update(AgentUpdate::Lane { lane, text })
+                            }
+                        };
+                        let started = std::time::Instant::now();
+                        let out = cleared.tool.execute_call(&call, &opts.cwd, &mut log);
+                        took = Some(started.elapsed());
+                        out
+                    }
                 }
             };
             let mut ctx = call_ctx(
@@ -2742,7 +2807,7 @@ mod efficiency_tests {
         let mut updates = Vec::new();
         let mut push = |u: AgentUpdate| updates.push(u);
         let mut sink = StallSink::new(&mut retry, &mut push);
-        let mut background = None;
+        let mut background = compact::BackgroundSummary::new();
         let after = maybe_compact_with_estimate(
             &model,
             &mut history,
@@ -2820,7 +2885,7 @@ mod efficiency_tests {
         let mut updates = Vec::new();
         let mut push = |u: AgentUpdate| updates.push(u);
         let mut sink = StallSink::new(&mut retry, &mut push);
-        let mut background = None;
+        let mut background = compact::BackgroundSummary::new();
         let after = maybe_compact_with_estimate(
             &model,
             &mut history,
@@ -2873,9 +2938,19 @@ mod efficiency_tests {
             changed: false,
         };
         let mut cache_stable = Some(4);
-        note_prefix_changes(false, &unchanged, &mut cache_stable, &mut None);
+        note_prefix_changes(
+            false,
+            &unchanged,
+            &mut cache_stable,
+            &mut compact::BackgroundSummary::new(),
+        );
         assert_eq!(cache_stable, Some(4));
-        note_prefix_changes(true, &unchanged, &mut cache_stable, &mut None);
+        note_prefix_changes(
+            true,
+            &unchanged,
+            &mut cache_stable,
+            &mut compact::BackgroundSummary::new(),
+        );
         assert_eq!(cache_stable, None);
 
         let mut cache_stable = Some(4);
@@ -2883,7 +2958,12 @@ mod efficiency_tests {
             estimate: None,
             changed: true,
         };
-        note_prefix_changes(false, &changed, &mut cache_stable, &mut None);
+        note_prefix_changes(
+            false,
+            &changed,
+            &mut cache_stable,
+            &mut compact::BackgroundSummary::new(),
+        );
         assert_eq!(cache_stable, None);
     }
 
@@ -2911,7 +2991,7 @@ mod efficiency_tests {
         let mut retry = CompactRetry::default();
         let mut ignore = |_| {};
         let mut sink = StallSink::new(&mut retry, &mut ignore);
-        let mut background = None;
+        let mut background = compact::BackgroundSummary::new();
         let after = maybe_compact_with_estimate(
             &model,
             &mut history,

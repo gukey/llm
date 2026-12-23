@@ -398,60 +398,63 @@ fn summary_fingerprint(previous: Option<&str>, conversation: &str) -> [u8; 32] {
     }
 }
 
-/// A summary computed on a worker thread before the trigger is crossed. The
-/// live loop keeps working while the summarizer streams; when compaction is
-/// due and the history prefix still matches, the prepared summary is applied
-/// instead of blocking the next round. A finished result that was never
-/// applied still carries its provider usage to the run for accounting.
-pub struct BackgroundSummary {
+/// A summarizer call can fail after the provider has already reported usage
+/// (a later transport error, a cancelled stream, or an unusable reply). Keep
+/// that usage beside the error so the caller can bill the attempted call once
+/// without inventing counts the provider never reported.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SummaryFailure {
+    pub message: String,
+    pub usage: Option<Usage>,
+}
+
+impl SummaryFailure {
+    fn new(message: impl Into<String>, usage: Option<Usage>) -> Self {
+        SummaryFailure {
+            message: message.into(),
+            usage,
+        }
+    }
+}
+
+pub(crate) type SummaryResult = Result<(String, Option<Usage>), SummaryFailure>;
+
+/// The usage carried by a terminal summarizer result, successful or not.
+pub(crate) fn summary_result_usage(result: &SummaryResult) -> Option<Usage> {
+    match result {
+        Ok((_, usage)) => *usage,
+        Err(failure) => failure.usage,
+    }
+}
+
+/// How long a compaction check may wait for the worker it already launched,
+/// and how long a run-end drain waits to recover usage from an in-flight one.
+pub(crate) const BACKGROUND_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// A completed background summary stops immediate relaunches: a stale worker
+/// may have been made obsolete by a prefix rewrite, and replacing it with
+/// another paid call on the same pressure check used to start a chain of
+/// detached calls. Require both a few pressure checks and a short wall-clock
+/// pause before starting the next pre-summary.
+const BACKGROUND_RESTART_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+const BACKGROUND_RESTART_CHECKS: u8 = 2;
+
+struct BackgroundWorker {
     cut: usize,
     fingerprint: [u8; 32],
     /// The prefix matched at start or on the last recheck; the loop clears
     /// this whenever a rewrite pass may have touched history, so waiting
     /// rounds do not reserialize and rehash an unchanged prefix.
     verified: bool,
-    receiver: std::sync::mpsc::Receiver<Result<(String, Option<Usage>), String>>,
+    receiver: std::sync::mpsc::Receiver<SummaryResult>,
 }
 
-impl BackgroundSummary {
-    pub fn start(
-        model: &crate::providers::ResolvedModel,
-        history: &[Msg],
-        cut: usize,
-    ) -> Option<Self> {
-        if cut == 0 || cut > history.len() {
-            return None;
-        }
-        let input = SummaryInput::from_prefix(&history[..cut]);
-        let fingerprint = summary_input_fingerprint(&input);
-        let model = model.clone();
-        let (tx, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let result = summarize_prepared(&model, input, None);
-            let _ = tx.send(result);
-        });
-        Some(BackgroundSummary {
-            cut,
-            fingerprint,
-            verified: true,
-            receiver,
-        })
-    }
-
-    /// Report that a rewrite pass may have changed the history prefix.
-    pub fn note_history_changed(&mut self) {
-        self.verified = false;
-    }
-
-    /// Whether the current history still begins with the summarized prefix.
-    pub fn matches(&self, history: &[Msg]) -> bool {
+impl BackgroundWorker {
+    fn matches(&self, history: &[Msg]) -> bool {
         self.cut <= history.len() && prefix_fingerprint(&history[..self.cut]) == self.fingerprint
     }
 
-    /// Check the prefix, reusing the last successful check while no caller
-    /// has reported a rewrite. A shorter history invalidates the cache so a
-    /// later growth must rehash instead of reusing the old verification.
-    pub fn matches_cached(&mut self, history: &[Msg]) -> bool {
+    fn matches_cached(&mut self, history: &[Msg]) -> bool {
         if history.len() < self.cut {
             self.verified = false;
             return false;
@@ -462,37 +465,164 @@ impl BackgroundSummary {
         self.verified = self.matches(history);
         self.verified
     }
+}
 
-    /// Non-blocking result poll; `None` means the worker is still running.
-    pub fn try_take(&mut self) -> Option<Result<(String, Option<Usage>), String>> {
-        match self.receiver.try_recv() {
-            Ok(result) => Some(result),
-            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(
-                "background summarizer exited without a result".to_string(),
-            )),
+/// A summary computed on a worker thread before the trigger is crossed. The
+/// live loop keeps working while the summarizer streams; when compaction is
+/// due and the history prefix still matches, the prepared summary is applied
+/// instead of blocking the next round. A finished result that was never
+/// applied still carries its provider usage to the run for accounting.
+///
+/// The manager keeps at most one worker alive. A stale worker is not dropped:
+/// its receiver stays reachable until its terminal result (including usage on
+/// failure) is drained, so a rewrite cannot silently orphan a paid call.
+#[derive(Default)]
+pub struct BackgroundSummary {
+    worker: Option<BackgroundWorker>,
+    restart_after: Option<std::time::Instant>,
+    restart_skip: u8,
+}
+
+impl BackgroundSummary {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[allow(dead_code)] // compatibility wrapper; the loop uses one manager
+    pub fn start(
+        model: &crate::providers::ResolvedModel,
+        history: &[Msg],
+        cut: usize,
+    ) -> Option<Self> {
+        let mut background = Self::new();
+        background
+            .start_worker(model, history, cut)
+            .then_some(background)
+    }
+
+    /// Launch one pre-summary worker. A second worker is never started while
+    /// the first is still in flight; callers that may replace a stale worker
+    /// also consult [`Self::can_start`] for the relaunch throttle.
+    pub fn start_worker(
+        &mut self,
+        model: &crate::providers::ResolvedModel,
+        history: &[Msg],
+        cut: usize,
+    ) -> bool {
+        if self.worker.is_some() || cut == 0 || cut > history.len() {
+            return false;
+        }
+        let input = SummaryInput::from_prefix(&history[..cut]);
+        let fingerprint = summary_input_fingerprint(&input);
+        let model = model.clone();
+        let (tx, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = summarize_prepared(&model, input, None);
+            let _ = tx.send(result);
+        });
+        self.worker = Some(BackgroundWorker {
+            cut,
+            fingerprint,
+            verified: true,
+            receiver,
+        });
+        self.restart_after = None;
+        self.restart_skip = 0;
+        true
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    /// Whether a new pre-summary may start now. A completed worker imposes a
+    /// check-count and wall-clock pause on the next launch; a still-running
+    /// one always blocks a second call.
+    pub fn can_start(&mut self) -> bool {
+        if self.worker.is_some() {
+            return false;
+        }
+        if self.restart_skip > 0 {
+            self.restart_skip -= 1;
+            return false;
+        }
+        if let Some(after) = self.restart_after {
+            if std::time::Instant::now() < after {
+                return false;
+            }
+            self.restart_after = None;
+        }
+        true
+    }
+
+    /// Report that a rewrite pass may have changed the history prefix.
+    pub fn note_history_changed(&mut self) {
+        if let Some(worker) = self.worker.as_mut() {
+            worker.verified = false;
         }
     }
 
-    /// Wait (bounded) for an in-flight pre-summary. The compaction trigger can
-    /// arrive while the worker is still streaming; waiting for that call is
-    /// cheaper and more truthful than abandoning it and paying for a second
-    /// synchronous summarizer (which also loses the first call's usage).
-    pub fn wait_take(
-        &mut self,
-        timeout: std::time::Duration,
-    ) -> Option<Result<(String, Option<Usage>), String>> {
-        match self.receiver.recv_timeout(timeout) {
-            Ok(result) => Some(result),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some(Err(
-                "background summarizer exited without a result".to_string(),
-            )),
-        }
+    /// Whether the current history still begins with the summarized prefix.
+    #[allow(dead_code)] // direct predicate kept alongside the cached production path
+    pub fn matches(&self, history: &[Msg]) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| worker.matches(history))
+    }
+
+    /// Check the prefix, reusing the last successful check while no caller
+    /// has reported a rewrite. A shorter history invalidates the cache so a
+    /// later growth must rehash instead of reusing the old verification.
+    pub fn matches_cached(&mut self, history: &[Msg]) -> bool {
+        self.worker
+            .as_mut()
+            .is_some_and(|worker| worker.matches_cached(history))
+    }
+
+    fn consume(&mut self, result: Option<SummaryResult>) -> Option<SummaryResult> {
+        let result = result?;
+        self.worker = None;
+        self.restart_after = Some(std::time::Instant::now() + BACKGROUND_RESTART_DELAY);
+        self.restart_skip = BACKGROUND_RESTART_CHECKS;
+        Some(result)
+    }
+
+    /// Non-blocking result poll; `None` means the worker is still running.
+    /// A terminal result clears the worker and starts the relaunch throttle.
+    pub fn try_take(&mut self) -> Option<SummaryResult> {
+        let terminal = {
+            let receiver = &self.worker.as_ref()?.receiver;
+            match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(SummaryFailure::new(
+                    "background summarizer exited without a result",
+                    None,
+                ))),
+            }
+        };
+        self.consume(terminal)
+    }
+
+    /// Wait (bounded) for an in-flight pre-summary. A timeout leaves the
+    /// worker and its receiver intact for a later drain; only a terminal
+    /// result clears it.
+    pub fn wait_take(&mut self, timeout: std::time::Duration) -> Option<SummaryResult> {
+        let terminal = {
+            let receiver = &self.worker.as_ref()?.receiver;
+            match receiver.recv_timeout(timeout) {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some(Err(
+                    SummaryFailure::new("background summarizer exited without a result", None),
+                )),
+            }
+        };
+        self.consume(terminal)
     }
 
     pub fn cut(&self) -> usize {
-        self.cut
+        self.worker.as_ref().map_or(0, |worker| worker.cut)
     }
 }
 
@@ -792,11 +922,23 @@ pub(crate) fn append_preserved(mut summary: String, items: &[String]) -> String 
 /// Run the summarization call: streaming, no tools. A prefix that already
 /// starts with a summary is an incremental update (the
 /// `UPDATE_SUMMARIZATION_PROMPT`), not a from-scratch re-summary.
+#[allow(dead_code)] // compatibility wrapper that drops the error's usage metadata
 pub fn summarize(
     model: &crate::providers::ResolvedModel,
     prefix: &[Msg],
     focus: Option<&str>,
 ) -> Result<(String, Option<Usage>), String> {
+    summarize_prepared(model, SummaryInput::from_prefix(prefix), focus)
+        .map_err(|failure| failure.message)
+}
+
+/// The same call, keeping usage reported before a failed or cancelled stream
+/// attached to the error so the loop can bill the attempted summarizer once.
+pub(crate) fn summarize_with_usage(
+    model: &crate::providers::ResolvedModel,
+    prefix: &[Msg],
+    focus: Option<&str>,
+) -> SummaryResult {
     summarize_prepared(model, SummaryInput::from_prefix(prefix), focus)
 }
 
@@ -804,7 +946,7 @@ fn summarize_prepared(
     model: &crate::providers::ResolvedModel,
     input: SummaryInput,
     focus: Option<&str>,
-) -> Result<(String, Option<Usage>), String> {
+) -> SummaryResult {
     // a manual compaction can carry user instructions for what the summary
     // must keep; they extend the template before the section list so the
     // summarizer reads them as emphasis, not as part of the conversation
@@ -823,12 +965,15 @@ fn summarize_prepared(
     };
     let mut text = String::new();
     let mut usage = None;
-    model.stream(&request, true, &mut |event| match event {
+    let streamed = model.stream(&request, true, &mut |event| match event {
         Event::Delta(t) => text.push_str(&t),
         Event::Usage(u) => usage = Some(u),
         Event::Done { usage: u, .. } if u.is_some() => usage = u,
         _ => {}
-    })?;
+    });
+    if let Err(error) = streamed {
+        return Err(SummaryFailure::new(error, usage));
+    }
     Ok((text.trim().to_string(), usage))
 }
 
@@ -1285,6 +1430,23 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn background_with_receiver(
+        cut: usize,
+        fingerprint: [u8; 32],
+        receiver: std::sync::mpsc::Receiver<SummaryResult>,
+    ) -> BackgroundSummary {
+        BackgroundSummary {
+            worker: Some(BackgroundWorker {
+                cut,
+                fingerprint,
+                verified: true,
+                receiver,
+            }),
+            restart_after: None,
+            restart_skip: 0,
+        }
+    }
+
     fn user(s: &str) -> Msg {
         Msg::user(s)
     }
@@ -1604,12 +1766,7 @@ mod tests {
     fn background_summary_matches_only_an_unchanged_prefix() {
         let history = vec![Msg::user("hello"), Msg::assistant("world")];
         let (_tx, receiver) = std::sync::mpsc::channel();
-        let mut bg = BackgroundSummary {
-            cut: 1,
-            fingerprint: prefix_fingerprint(&history[..1]),
-            verified: true,
-            receiver,
-        };
+        let mut bg = background_with_receiver(1, prefix_fingerprint(&history[..1]), receiver);
         assert_eq!(bg.cut(), 1);
         assert!(bg.matches(&history));
         assert!(bg.try_take().is_none());
@@ -1636,12 +1793,7 @@ mod tests {
         };
         let history = vec![Msg::user("hello"), Msg::assistant("world")];
         let (tx, receiver) = std::sync::mpsc::channel();
-        let mut bg = BackgroundSummary {
-            cut: 1,
-            fingerprint: prefix_fingerprint(&history[..1]),
-            verified: true,
-            receiver,
-        };
+        let mut bg = background_with_receiver(1, prefix_fingerprint(&history[..1]), receiver);
         assert!(bg.matches_cached(&history));
         tx.send(Ok(("summary".into(), Some(usage)))).unwrap();
         let mut changed = history.clone();
@@ -1660,12 +1812,11 @@ mod tests {
         );
         let mut extended = history.clone();
         extended.push(Msg::assistant("more"));
-        let mut bg = BackgroundSummary {
-            cut: 1,
-            fingerprint: prefix_fingerprint(&history[..1]),
-            verified: true,
-            receiver: std::sync::mpsc::channel().1,
-        };
+        let mut bg = background_with_receiver(
+            1,
+            prefix_fingerprint(&history[..1]),
+            std::sync::mpsc::channel().1,
+        );
         bg.note_history_changed();
         assert!(bg.matches_cached(&extended));
         assert!(bg.matches_cached(&extended));
@@ -1675,12 +1826,7 @@ mod tests {
     fn cached_background_check_resets_when_history_shrinks() {
         let history = vec![Msg::user("hello"), Msg::assistant("world")];
         let (_tx, receiver) = std::sync::mpsc::channel();
-        let mut bg = BackgroundSummary {
-            cut: 2,
-            fingerprint: prefix_fingerprint(&history),
-            verified: true,
-            receiver,
-        };
+        let mut bg = background_with_receiver(2, prefix_fingerprint(&history), receiver);
         assert!(!bg.matches_cached(&history[..1]));
         let mut regrown = history.clone();
         if let Msg::Assistant { text, .. } = &mut regrown[1] {
@@ -1690,6 +1836,71 @@ mod tests {
             !bg.matches_cached(&regrown),
             "a later growth must rehash after the shortened history"
         );
+    }
+
+    #[test]
+    fn background_timeout_keeps_the_worker_for_later_usage() {
+        let usage = Usage {
+            input: 17,
+            output: 5,
+            cached: 0,
+            cached_write: 0,
+            reasoning: None,
+            cache_reported: false,
+        };
+        let history = [Msg::user("hello"), Msg::assistant("world")];
+        let (tx, receiver) = std::sync::mpsc::channel();
+        let mut bg = background_with_receiver(1, prefix_fingerprint(&history[..1]), receiver);
+        assert!(bg.wait_take(std::time::Duration::from_millis(5)).is_none());
+        assert!(bg.is_running(), "a timeout must not drop the receiver");
+        tx.send(Ok(("late summary".into(), Some(usage)))).unwrap();
+        let result = bg.try_take().expect("late result is still reachable");
+        assert_eq!(summary_result_usage(&result), Some(usage));
+        assert!(!bg.is_running());
+    }
+
+    #[test]
+    fn failed_background_summary_keeps_reported_usage() {
+        let usage = Usage {
+            input: 23,
+            output: 4,
+            cached: 0,
+            cached_write: 0,
+            reasoning: None,
+            cache_reported: false,
+        };
+        let history = [Msg::user("hello"), Msg::assistant("world")];
+        let (tx, receiver) = std::sync::mpsc::channel();
+        let mut bg = background_with_receiver(1, prefix_fingerprint(&history[..1]), receiver);
+        tx.send(Err(SummaryFailure::new("interrupted", Some(usage))))
+            .unwrap();
+        let result = bg.try_take().expect("terminal failure is delivered");
+        assert_eq!(summary_result_usage(&result), Some(usage));
+        assert!(!bg.is_running());
+    }
+
+    #[test]
+    fn background_completion_starts_restart_throttle() {
+        let usage = Usage {
+            input: 1,
+            output: 1,
+            cached: 0,
+            cached_write: 0,
+            reasoning: None,
+            cache_reported: false,
+        };
+        let history = [Msg::user("hello"), Msg::assistant("world")];
+        let (tx, receiver) = std::sync::mpsc::channel();
+        let mut bg = background_with_receiver(1, prefix_fingerprint(&history[..1]), receiver);
+        tx.send(Ok(("summary".into(), Some(usage)))).unwrap();
+        assert!(bg.try_take().is_some());
+        assert!(!bg.is_running());
+        // The wall-clock pause is briefly moved into the past so this test
+        // exercises the check-count guard deterministically.
+        bg.restart_after = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        assert!(!bg.can_start());
+        assert!(!bg.can_start());
+        assert!(bg.can_start());
     }
 
     #[test]
@@ -2260,12 +2471,8 @@ mod tests {
         let mut cached = Vec::new();
         for sample in 0..30 {
             let (_tx, receiver) = std::sync::mpsc::channel();
-            let mut bg = BackgroundSummary {
-                cut: prefix.len(),
-                fingerprint: prefix_fingerprint(&prefix),
-                verified: true,
-                receiver,
-            };
+            let mut bg =
+                background_with_receiver(prefix.len(), prefix_fingerprint(&prefix), receiver);
             let started = Instant::now();
             if sample % 2 == 0 {
                 black_box(prefix_fingerprint(black_box(&prefix)));

@@ -139,7 +139,7 @@ fn a_stalled_compaction_is_reported_once() {
             None,
             &mut sink,
             &mut ch,
-            &mut None,
+            &mut compact::BackgroundSummary::new(),
         );
     }
     assert_eq!(
@@ -172,7 +172,7 @@ fn a_stalled_compaction_is_reported_once() {
             None,
             &mut sink,
             &mut ch,
-            &mut None,
+            &mut compact::BackgroundSummary::new(),
         );
     }
     assert_eq!(stalled(&updates), 1);
@@ -236,7 +236,7 @@ fn a_capped_keep_window_still_notifies_the_compaction_extension() {
             reason: "trigger",
             focus: None,
         },
-        &mut None,
+        &mut compact::BackgroundSummary::new(),
     )
     .unwrap();
     assert!(
@@ -284,7 +284,7 @@ fn forced_compaction_bypasses_and_resets_the_automatic_cooldown() {
             reason: "overflow",
             focus: None
         },
-        &mut None,
+        &mut compact::BackgroundSummary::new(),
     ));
     assert!(retry.ready());
     assert_eq!(retry.failures, 0);
@@ -341,7 +341,7 @@ fn compaction_preservation_observes_the_actual_builtin_cut() {
             reason: "trigger",
             focus: None,
         },
-        &mut None,
+        &mut compact::BackgroundSummary::new(),
     )
     .unwrap();
     server.join().unwrap();
@@ -3663,5 +3663,783 @@ fn finished_unapplied_background_summary_usage_is_drained_at_run_end() {
             })
         )],
         "the unapplied background summary's usage is recorded once at run end"
+    );
+}
+
+type ScriptHandler = dyn Fn(
+        &crate::providers::ResolvedModel,
+        &crate::providers::PromptInput<'_>,
+        &mut dyn FnMut(crate::core::http::Event),
+    ) -> Result<(), String>
+    + Send
+    + Sync;
+
+/// A deterministic in-process provider for compaction lifecycle tests. It
+/// avoids sockets and lets a test hold the summarizer worker in flight while
+/// the main loop reaches a round end or the task boundary.
+struct ScriptedBackend {
+    handler: Box<ScriptHandler>,
+}
+
+impl crate::providers::ProviderBackend for ScriptedBackend {
+    fn wire(&self) -> crate::providers::ProviderWire {
+        crate::providers::ProviderWire::Native
+    }
+
+    fn prepare(
+        &self,
+        _model: &crate::providers::ResolvedModel,
+        _input: &crate::providers::PromptInput,
+        _stream: bool,
+        _extra: &[(String, String)],
+        _stale: bool,
+    ) -> Result<crate::providers::PreparedResponse, String> {
+        Err("unused".into())
+    }
+
+    fn stream_native(
+        &self,
+        model: &crate::providers::ResolvedModel,
+        input: &crate::providers::PromptInput,
+        _stream: bool,
+        _extra: &[(String, String)],
+        on_event: &mut dyn FnMut(crate::core::http::Event),
+    ) -> Result<(), String> {
+        (self.handler)(model, input, on_event)
+    }
+}
+
+fn scripted_model<F>(window: Option<u64>, handler: F) -> crate::providers::ResolvedModel
+where
+    F: Fn(
+            &crate::providers::ResolvedModel,
+            &crate::providers::PromptInput<'_>,
+            &mut dyn FnMut(crate::core::http::Event),
+        ) -> Result<(), String>
+        + Send
+        + Sync
+        + 'static,
+{
+    let mut model = mock_model(0);
+    model.context_window = window;
+    model.backend = Some(std::sync::Arc::new(ScriptedBackend {
+        handler: Box::new(handler),
+    }));
+    model
+}
+
+fn is_summary_call(input: &crate::providers::PromptInput<'_>) -> bool {
+    input
+        .system
+        .is_some_and(|system| system.contains("context summarization assistant"))
+}
+
+fn compact_usage(input: u64, output: u64) -> Usage {
+    Usage {
+        input,
+        output,
+        cached: 0,
+        cached_write: 0,
+        reasoning: None,
+        cache_reported: false,
+    }
+}
+
+fn summary_done(usage: Usage, text: &str) -> [crate::core::http::Event; 2] {
+    [
+        crate::core::http::Event::Delta(text.to_string()),
+        crate::core::http::Event::Done {
+            usage: Some(usage),
+            stop: crate::core::http::StopReason::Stop,
+        },
+    ]
+}
+
+/// A silent-overflow fold runs after the streamed assistant (possibly with
+/// tool calls) was appended but before tools execute. The retried request must
+/// never retain that unanswered tool call: the round is already persisted, and
+/// the retry sees only the summary plus the pending user turn.
+#[test]
+fn silent_overflow_with_tool_call_retries_without_an_unanswered_call() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let main_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let summary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let histories = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<Msg>>::new()));
+    let model = scripted_model(Some(1_000_000), {
+        let main_calls = main_calls.clone();
+        let summary_calls = summary_calls.clone();
+        let histories = histories.clone();
+        move |_model, input, on_event| {
+            if is_summary_call(input) {
+                summary_calls.fetch_add(1, Ordering::SeqCst);
+                for event in summary_done(compact_usage(10, 5), "SUMMARY") {
+                    on_event(event);
+                }
+                return Ok(());
+            }
+            let call = main_calls.fetch_add(1, Ordering::SeqCst);
+            histories.lock().unwrap().push(input.history.to_vec());
+            if call == 0 {
+                on_event(crate::core::http::Event::ToolCallDelta {
+                    index: 0,
+                    id: Some("c1".into()),
+                    name: Some("noop".into()),
+                    fragment: "{}".into(),
+                });
+                on_event(crate::core::http::Event::Done {
+                    usage: Some(compact_usage(2_000_000, 1)),
+                    stop: crate::core::http::StopReason::ToolUse,
+                });
+            } else {
+                on_event(crate::core::http::Event::Delta("done".into()));
+                on_event(crate::core::http::Event::Done {
+                    usage: Some(compact_usage(100, 2)),
+                    stop: crate::core::http::StopReason::Stop,
+                });
+            }
+            Ok(())
+        }
+    });
+    let tools: Vec<Box<dyn tools::Tool>> = vec![];
+    let mut opts = test_opts();
+    opts.compact = Some(compact::CompactConfig {
+        trigger_tokens: None,
+        keep_recent_tokens: 0,
+        buffer: None,
+        background: false,
+    });
+    let mut on_update = |_| {};
+    let mut deny = |_: ApprovalRequest<'_>| ApprovalResponse::Deny;
+    let outcome = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &tools,
+            prompt: "go",
+            attachments: vec![],
+            seed: vec![Msg::user("old task"), Msg::assistant("old answer")],
+            opts: &opts,
+        },
+        deny_callbacks_with(&mut on_update, &mut deny),
+    )
+    .expect("the silent overflow is answered by a forced fold and retry");
+    assert_eq!(summary_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(main_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(outcome.final_text, "done");
+    let recorded = histories.lock().unwrap();
+    let retry = recorded.get(1).expect("the retry request was recorded");
+    assert!(
+        !retry.iter().any(
+            |message| matches!(message, Msg::Assistant { tool_calls, .. } if !tool_calls.is_empty())
+        ),
+        "the retry carried an unanswered tool call: {retry:?}"
+    );
+    assert!(
+        matches!(retry.first(), Some(Msg::Summary { text }) if text.contains("SUMMARY")),
+        "the forced fold kept its prepared prefix: {retry:?}"
+    );
+    assert!(
+        matches!(retry.last(), Some(Msg::User { text, .. }) if text == "go"),
+        "the pending user turn still ends the retry history: {retry:?}"
+    );
+    assert!(matches!(outcome.history.first(), Some(Msg::Summary { .. })));
+}
+
+fn run_failed_manual_summary(
+    error: &'static str,
+) -> (Result<usize, String>, Vec<AgentUpdate>, Vec<Msg>, Usage) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let failure_usage = compact_usage(321, 45);
+    let summary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let model = scripted_model(Some(10_000), {
+        let summary_calls = summary_calls.clone();
+        move |_model, input, on_event| {
+            assert!(is_summary_call(input));
+            summary_calls.fetch_add(1, Ordering::SeqCst);
+            on_event(crate::core::http::Event::Usage(failure_usage));
+            Err(error.to_string())
+        }
+    });
+    let cfg = compact::CompactConfig {
+        trigger_tokens: Some(1_000),
+        keep_recent_tokens: 0,
+        buffer: None,
+        background: false,
+    };
+    let mut history = vec![Msg::user("old task"), Msg::user("x".repeat(400))];
+    let original = history.clone();
+    let opts = test_opts();
+    let mut updates = Vec::new();
+    let result = {
+        let mut push = |update| updates.push(update);
+        compact_manual(&model, &mut history, &cfg, None, &opts, &mut push)
+    };
+    assert_eq!(summary_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        history, original,
+        "a failed summarizer leaves the seed alone"
+    );
+    (result, updates, history, failure_usage)
+}
+
+#[test]
+fn failed_summarizer_with_reported_usage_is_billed_once() {
+    let (result, updates, _history, failure_usage) =
+        run_failed_manual_summary("summarizer failed after usage");
+    assert_eq!(
+        result,
+        Err("summarizer failed after usage".to_string()),
+        "the manual fold surfaces the summarizer error"
+    );
+    assert!(
+        matches!(updates.first(), Some(AgentUpdate::Compacting)),
+        "the manual fold emits its start before calling the model"
+    );
+    let billed: Vec<_> = updates
+        .iter()
+        .filter_map(|update| match update {
+            AgentUpdate::Compacted {
+                removed,
+                usage,
+                before_tokens,
+                after_tokens,
+            } => Some((*removed, *usage, *before_tokens, *after_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        billed,
+        vec![(0, Some(failure_usage), 0, 0)],
+        "usage reported before the failure is billed exactly once as a non-fold"
+    );
+}
+
+#[test]
+fn failed_forced_fold_restores_the_unanswered_tool_call() {
+    let model = scripted_model(Some(10_000), |_model, _input, _on_event| {
+        Err("the fold has no cut and must not call the model".into())
+    });
+    let call = crate::providers::ToolCall {
+        id: "c1".into(),
+        name: "noop".into(),
+        arguments: json!({}),
+    };
+    let original = vec![
+        Msg::user("go"),
+        Msg::Assistant {
+            text: String::new(),
+            tool_calls: vec![call],
+            reasoning: None,
+            reasoning_meta: None,
+            effort: None,
+        },
+    ];
+    let mut history = original.clone();
+    let cfg = compact::CompactConfig {
+        trigger_tokens: Some(1_000),
+        keep_recent_tokens: 0,
+        buffer: None,
+        background: false,
+    };
+    let mut marker = None;
+    let mut cache = None;
+    let mut retry = CompactRetry::default();
+    let mut skip = false;
+    let mut update = |_| {};
+    let mut sink = StallSink::new(&mut retry, &mut update);
+    let mut ch = CompactHooks {
+        hooks: empty_extensions(),
+        skip_round: &mut skip,
+        reason: "overflow",
+        focus: None,
+    };
+    assert!(!force_compact(
+        &model,
+        &mut history,
+        &cfg,
+        0,
+        &mut marker,
+        &mut cache,
+        &mut sink,
+        &mut ch,
+        &mut compact::BackgroundSummary::new(),
+    ));
+    assert_eq!(
+        history, original,
+        "a failed forced fold must hand the unanswered call back to normal tool execution"
+    );
+}
+
+#[test]
+fn cancelled_summarizer_with_reported_usage_is_billed_once() {
+    let (result, updates, _history, failure_usage) = run_failed_manual_summary("interrupted");
+    assert_eq!(result, Err("interrupted".to_string()));
+    let billed: Vec<_> = updates
+        .iter()
+        .filter_map(|update| match update {
+            AgentUpdate::Compacted { usage, .. } => *usage,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        billed,
+        vec![failure_usage],
+        "a cancelled stream still reports its provider usage once"
+    );
+}
+
+/// A finished background summarizer failure carries usage. Waiting to drain it
+/// at run end records the already-paid call without applying its empty result.
+#[test]
+fn failed_background_summary_usage_is_drained_at_run_end() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let summary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let main_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let failure_usage = compact_usage(88, 13);
+    let model = scripted_model(Some(10_000), {
+        let summary_calls = summary_calls.clone();
+        let main_calls = main_calls.clone();
+        move |_model, input, on_event| {
+            if is_summary_call(input) {
+                summary_calls.fetch_add(1, Ordering::SeqCst);
+                on_event(crate::core::http::Event::Usage(failure_usage));
+                Err("background summarizer failed".into())
+            } else {
+                main_calls.fetch_add(1, Ordering::SeqCst);
+                on_event(crate::core::http::Event::Delta("ok".into()));
+                on_event(crate::core::http::Event::Done {
+                    usage: Some(compact_usage(9, 2)),
+                    stop: crate::core::http::StopReason::Stop,
+                });
+                Ok(())
+            }
+        }
+    });
+    let tools: Vec<Box<dyn tools::Tool>> = vec![];
+    let mut opts = test_opts();
+    opts.compact = Some(compact::CompactConfig {
+        trigger_tokens: None,
+        keep_recent_tokens: 0,
+        buffer: None,
+        background: true,
+    });
+    let mut updates = Vec::new();
+    let mut on_update = |update| updates.push(update);
+    let mut deny = |_: ApprovalRequest<'_>| ApprovalResponse::Deny;
+    let outcome = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &tools,
+            prompt: "go",
+            attachments: vec![],
+            seed: vec![Msg::user("old task"), Msg::user("x".repeat(27_900))],
+            opts: &opts,
+        },
+        deny_callbacks_with(&mut on_update, &mut deny),
+    )
+    .expect("the background summary failure does not fail the task");
+    assert_eq!(summary_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(main_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome.final_text, "ok");
+    assert!(
+        !matches!(outcome.history.first(), Some(Msg::Summary { .. })),
+        "a failed summary is never applied"
+    );
+    let billed: Vec<_> = updates
+        .iter()
+        .filter_map(|update| match update {
+            AgentUpdate::Compacted {
+                removed,
+                usage,
+                before_tokens,
+                after_tokens,
+            } => Some((*removed, *usage, *before_tokens, *after_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        billed,
+        vec![(0, Some(failure_usage), 0, 0)],
+        "failed background usage is billed once at the task boundary"
+    );
+}
+
+/// The pre-summary worker is still streaming when the main answer finishes.
+/// The run boundary waits for its terminal result and bills it once; dropping
+/// the receiver as the task ended used to lose the already-paid call.
+#[test]
+fn inflight_background_summary_is_billed_once_at_run_end() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let summary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let bg_usage = compact_usage(77, 11);
+    let (main_done_tx, main_done_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+    let releaser = std::thread::spawn(move || {
+        main_done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the main round reports its final frame");
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        let _ = release_tx.send(());
+    });
+    let model = scripted_model(Some(10_000), {
+        let summary_calls = summary_calls.clone();
+        let release_rx = release_rx.clone();
+        move |_model, input, on_event| {
+            if is_summary_call(input) {
+                summary_calls.fetch_add(1, Ordering::SeqCst);
+                on_event(crate::core::http::Event::Usage(bg_usage));
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("the test releases the summarizer");
+                for event in summary_done(bg_usage, "LATE SUMMARY") {
+                    on_event(event);
+                }
+                Ok(())
+            } else {
+                on_event(crate::core::http::Event::Delta("ok".into()));
+                on_event(crate::core::http::Event::Done {
+                    usage: Some(compact_usage(3, 1)),
+                    stop: crate::core::http::StopReason::Stop,
+                });
+                let _ = main_done_tx.send(());
+                Ok(())
+            }
+        }
+    });
+    let tools: Vec<Box<dyn tools::Tool>> = vec![];
+    let mut opts = test_opts();
+    opts.compact = Some(compact::CompactConfig {
+        trigger_tokens: None,
+        keep_recent_tokens: 0,
+        buffer: None,
+        background: true,
+    });
+    let mut updates = Vec::new();
+    let mut on_update = |update| updates.push(update);
+    let mut deny = |_: ApprovalRequest<'_>| ApprovalResponse::Deny;
+    let started = std::time::Instant::now();
+    let outcome = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &tools,
+            prompt: "go",
+            attachments: vec![],
+            seed: vec![Msg::user("old task"), Msg::user("x".repeat(27_900))],
+            opts: &opts,
+        },
+        deny_callbacks_with(&mut on_update, &mut deny),
+    )
+    .expect("the task completes after draining the background call");
+    let elapsed = started.elapsed();
+    releaser.join().unwrap();
+    assert_eq!(summary_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome.final_text, "ok");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(300),
+        "the run boundary waited for the in-flight summary: {elapsed:?}"
+    );
+    assert!(
+        !matches!(outcome.history.first(), Some(Msg::Summary { .. })),
+        "the late summary is billed as unused, not applied"
+    );
+    let billed: Vec<_> = updates
+        .iter()
+        .filter_map(|update| match update {
+            AgentUpdate::Compacted { usage, .. } => *usage,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        billed,
+        vec![bg_usage],
+        "the in-flight worker's usage reaches the run exactly once"
+    );
+}
+
+/// A fold that applied but did not bring the next request below the trigger is
+/// not progress: it spends the failure cooldown so the next pressure check
+/// cannot immediately pay for another successful-looking fold.
+#[test]
+fn non_reducing_successful_fold_does_not_reset_cooldown() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let summary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let model = scripted_model(Some(10_000), {
+        let summary_calls = summary_calls.clone();
+        move |_model, input, on_event| {
+            assert!(is_summary_call(input));
+            summary_calls.fetch_add(1, Ordering::SeqCst);
+            let huge = "s".repeat(12_000);
+            for event in summary_done(compact_usage(100, 50), &huge) {
+                on_event(event);
+            }
+            Ok(())
+        }
+    });
+    let cfg = compact::CompactConfig {
+        trigger_tokens: Some(1_000),
+        keep_recent_tokens: 0,
+        buffer: None,
+        background: false,
+    };
+    // The kept tail plus the oversized summary still exceed the 1k trigger.
+    let mut history = vec![Msg::user("x".repeat(400)), Msg::user("y".repeat(4_000))];
+    let mut retry = CompactRetry::default();
+    let mut no_skip = false;
+    let mut background = compact::BackgroundSummary::new();
+    let mut updates = Vec::new();
+    {
+        let mut push = |update| updates.push(update);
+        let mut sink = StallSink::new(&mut retry, &mut push);
+        let mut ch = CompactHooks {
+            hooks: empty_extensions(),
+            skip_round: &mut no_skip,
+            reason: "trigger",
+            focus: None,
+        };
+        let after = maybe_compact(
+            &model,
+            &mut history,
+            None,
+            Some(&cfg),
+            None,
+            &mut sink,
+            &mut ch,
+            &mut background,
+        );
+        assert!(after.compacted, "the first fold is applied");
+    }
+    assert_eq!(summary_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(retry.failures, 1, "no-progress success consumes cooldown");
+    assert!(retry.remaining > 0);
+    assert!(updates.iter().any(|update| matches!(
+        update,
+        AgentUpdate::CompactStalled { reason } if reason.contains("did not reduce context pressure")
+    )));
+    {
+        let mut push = |update| updates.push(update);
+        let mut sink = StallSink::new(&mut retry, &mut push);
+        let mut ch = CompactHooks {
+            hooks: empty_extensions(),
+            skip_round: &mut no_skip,
+            reason: "trigger",
+            focus: None,
+        };
+        let after = maybe_compact(
+            &model,
+            &mut history,
+            None,
+            Some(&cfg),
+            None,
+            &mut sink,
+            &mut ch,
+            &mut background,
+        );
+        assert!(
+            !after.compacted,
+            "the next pressure check obeys the cooldown"
+        );
+    }
+    assert_eq!(
+        summary_calls.load(Ordering::SeqCst),
+        1,
+        "the cooldown prevents an immediate second paid fold"
+    );
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|update| matches!(update, AgentUpdate::Compacting))
+            .count(),
+        1
+    );
+}
+
+/// A prefix rewrite invalidates the prepared summary. Its terminal usage is
+/// billed once, and the completed stale worker cannot be relaunched into a
+/// chain of fresh detached summarizers immediately.
+#[test]
+fn invalidated_background_summary_is_billed_once_without_immediate_relaunch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let summary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let bg_usage = compact_usage(33, 7);
+    let model = scripted_model(Some(10_000), {
+        let summary_calls = summary_calls.clone();
+        move |_model, input, on_event| {
+            assert!(is_summary_call(input));
+            summary_calls.fetch_add(1, Ordering::SeqCst);
+            for event in summary_done(bg_usage, "STALE SUMMARY") {
+                on_event(event);
+            }
+            Ok(())
+        }
+    });
+    let cfg = compact::CompactConfig {
+        trigger_tokens: None,
+        keep_recent_tokens: 0,
+        buffer: None,
+        background: true,
+    };
+    let mut history = vec![Msg::user("old task"), Msg::user("x".repeat(28_000))];
+    let mut retry = CompactRetry::default();
+    let mut no_skip = false;
+    let mut background = compact::BackgroundSummary::new();
+    let mut updates = Vec::new();
+    {
+        let mut push = |update| updates.push(update);
+        let mut sink = StallSink::new(&mut retry, &mut push);
+        let mut ch = CompactHooks {
+            hooks: empty_extensions(),
+            skip_round: &mut no_skip,
+            reason: "trigger",
+            focus: None,
+        };
+        maybe_compact(
+            &model,
+            &mut history,
+            None,
+            Some(&cfg),
+            None,
+            &mut sink,
+            &mut ch,
+            &mut background,
+        );
+    }
+    assert!(background.is_running(), "the pre-summary worker started");
+    // A text rewrite changes the summarized prefix and invalidates the worker.
+    history[0] = Msg::user("changed task");
+    background.note_history_changed();
+    let mut billed = false;
+    for _ in 0..2_000 {
+        {
+            let mut push = |update| updates.push(update);
+            let mut sink = StallSink::new(&mut retry, &mut push);
+            let mut ch = CompactHooks {
+                hooks: empty_extensions(),
+                skip_round: &mut no_skip,
+                reason: "trigger",
+                focus: None,
+            };
+            maybe_compact(
+                &model,
+                &mut history,
+                None,
+                Some(&cfg),
+                None,
+                &mut sink,
+                &mut ch,
+                &mut background,
+            );
+        }
+        billed = updates.iter().any(|update| {
+            matches!(
+                update,
+                AgentUpdate::Compacted { removed: 0, usage: Some(usage), .. } if *usage == bg_usage
+            )
+        });
+        if billed {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(billed, "the stale worker's reported usage was drained");
+    assert_eq!(summary_calls.load(Ordering::SeqCst), 1);
+    for _ in 0..5 {
+        let mut push = |update| updates.push(update);
+        let mut sink = StallSink::new(&mut retry, &mut push);
+        let mut ch = CompactHooks {
+            hooks: empty_extensions(),
+            skip_round: &mut no_skip,
+            reason: "trigger",
+            focus: None,
+        };
+        maybe_compact(
+            &model,
+            &mut history,
+            None,
+            Some(&cfg),
+            None,
+            &mut sink,
+            &mut ch,
+            &mut background,
+        );
+    }
+    assert_eq!(
+        summary_calls.load(Ordering::SeqCst),
+        1,
+        "a completed stale worker is not replaced during its relaunch pause"
+    );
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|update| matches!(
+                update,
+                AgentUpdate::Compacted {
+                    removed: 0,
+                    usage: Some(..),
+                    ..
+                }
+            ))
+            .count(),
+        1,
+        "the stale usage is billed exactly once"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn empty_extension_summary_falls_back_to_builtin_fold() {
+    let hooks = crate::agent::ext::tests::compact_stub_host("   ");
+    let model = scripted_model(Some(10_000), |_model, input, on_event| {
+        assert!(is_summary_call(input));
+        for event in summary_done(compact_usage(11, 6), "BUILTIN SUMMARY") {
+            on_event(event);
+        }
+        Ok(())
+    });
+    let cfg = compact::CompactConfig {
+        trigger_tokens: Some(1_000),
+        keep_recent_tokens: 0,
+        buffer: None,
+        background: false,
+    };
+    let mut history = vec![Msg::user("old task"), Msg::user("recent task")];
+    let mut after = AfterTurn {
+        usage_marker: None,
+        cache_stable: None,
+        compacted: false,
+    };
+    let mut skip_round = false;
+    compact_now(
+        &model,
+        &mut history,
+        &cfg,
+        1_000,
+        0,
+        &mut after,
+        &mut |_| {},
+        &mut CompactHooks {
+            hooks: &hooks,
+            skip_round: &mut skip_round,
+            reason: "trigger",
+            focus: None,
+        },
+        &mut compact::BackgroundSummary::new(),
+    )
+    .expect("whitespace replacement falls back to the built-in summarizer");
+    assert!(
+        !skip_round,
+        "an empty extension replacement must not end the task like a verdict"
+    );
+    assert!(
+        matches!(history.first(), Some(Msg::Summary { text }) if text.contains("BUILTIN SUMMARY")),
+        "the built-in summary replaced the prefix: {:?}",
+        history.first()
     );
 }
