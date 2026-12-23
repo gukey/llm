@@ -2827,7 +2827,10 @@ mod efficiency_tests {
             &mut background,
         );
         assert!(skip_round);
-        assert!(matches!(&history[0], Msg::Summary { text } if text == "folded"));
+        assert!(
+            matches!(&history[0], Msg::Summary { text } if text.starts_with("folded")),
+            "the extension replacement keeps the model summary and appends core anchors"
+        );
         assert!(
             after.usage_marker.is_none(),
             "the rebuilt history needs a fresh sample"

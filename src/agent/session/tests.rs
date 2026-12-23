@@ -782,7 +782,7 @@ fn helper_usage_is_billed_once_and_enforced_by_max_tokens() {
         cached: 5,
         cached_write: 2,
         reasoning: None,
-        cache_reported: false,
+        cache_reported: true,
     };
     let main_usage = crate::core::http::Usage {
         input: 20,
@@ -790,7 +790,7 @@ fn helper_usage_is_billed_once_and_enforced_by_max_tokens() {
         cached: 3,
         cached_write: 1,
         reasoning: None,
-        cache_reported: false,
+        cache_reported: true,
     };
     let backend = std::sync::Arc::new(HelperAccountingBackend {
         helper_usage,
@@ -882,7 +882,7 @@ fn failed_helper_partial_usage_is_billed_once() {
         cached: 2,
         cached_write: 1,
         reasoning: None,
-        cache_reported: false,
+        cache_reported: true,
     };
     let main_usage = crate::core::http::Usage {
         input: 20,
@@ -890,7 +890,7 @@ fn failed_helper_partial_usage_is_billed_once() {
         cached: 3,
         cached_write: 0,
         reasoning: None,
-        cache_reported: false,
+        cache_reported: true,
     };
     let backend = std::sync::Arc::new(HelperAccountingBackend {
         helper_usage,
@@ -988,7 +988,7 @@ fn late_idle_helper_completion_is_billed_once_at_the_next_boundary() {
         cached: 4,
         cached_write: 3,
         reasoning: None,
-        cache_reported: false,
+        cache_reported: true,
     };
     let main_usage = crate::core::http::Usage {
         input: 11,
@@ -996,7 +996,7 @@ fn late_idle_helper_completion_is_billed_once_at_the_next_boundary() {
         cached: 1,
         cached_write: 0,
         reasoning: None,
-        cache_reported: false,
+        cache_reported: true,
     };
     let backend = std::sync::Arc::new(HelperAccountingBackend {
         helper_usage,
@@ -1170,7 +1170,7 @@ fn manual_compaction_helper_usage_is_billed_persisted_and_resumed_once() {
         cached: 4,
         cached_write: 2,
         reasoning: None,
-        cache_reported: false,
+        cache_reported: true,
     };
     let main_usage = crate::core::http::Usage {
         input: 99,
@@ -1211,7 +1211,10 @@ fn manual_compaction_helper_usage_is_billed_persisted_and_resumed_once() {
         (18, 6, 4, 2),
         "only the helper request is billed"
     );
-    assert!(matches!(&session.seed[0], Msg::Summary { text } if text == "folded"));
+    assert!(
+        matches!(&session.seed[0], Msg::Summary { text } if text.starts_with("folded")),
+        "the extension replacement keeps its summary plus core anchors"
+    );
     let hooks = wait_for_turn_end_log(&log, 1);
     assert_eq!(hooks.len(), 1);
     assert_eq!(
@@ -1262,7 +1265,7 @@ fn manual_compaction_failed_helper_and_fallback_usage_are_both_billed_once() {
         cached: 2,
         cached_write: 1,
         reasoning: None,
-        cache_reported: false,
+        cache_reported: true,
     };
     let main_usage = crate::core::http::Usage {
         input: 20,
@@ -1270,7 +1273,7 @@ fn manual_compaction_failed_helper_and_fallback_usage_are_both_billed_once() {
         cached: 3,
         cached_write: 0,
         reasoning: None,
-        cache_reported: false,
+        cache_reported: true,
     };
     let backend = std::sync::Arc::new(HelperAccountingBackend {
         helper_usage,
@@ -2600,7 +2603,7 @@ fn json_events_name_every_update() {
                     cached: 8,
                     cached_write: 1,
                     reasoning: None,
-                    cache_reported: false,
+                    cache_reported: true,
                 }),
             },
             json!({"type": "turn_end", "usage":
@@ -2631,7 +2634,7 @@ fn json_events_name_every_update() {
                     cached: 8,
                     cached_write: 1,
                     reasoning: None,
-                    cache_reported: false,
+                    cache_reported: true,
                 }),
                 before_tokens: 0,
                 after_tokens: 0,

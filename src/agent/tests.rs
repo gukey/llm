@@ -243,7 +243,10 @@ fn a_capped_keep_window_still_notifies_the_compaction_extension() {
         skip_round,
         "the extension replaced compaction without a model request"
     );
-    assert!(matches!(&history[0], Msg::Summary { text } if text == "preserved verdict"));
+    assert!(
+        matches!(&history[0], Msg::Summary { text } if text.starts_with("preserved verdict")),
+        "the extension replacement keeps its verdict plus core anchors"
+    );
     assert_eq!(history.len(), 2);
     assert!(after.usage_marker.is_none());
     assert!(after.cache_stable.is_none());
@@ -1368,9 +1371,12 @@ fn an_extension_compaction_replaces_the_builtin_and_ends_the_task() {
     )
     .expect("the extension compaction must succeed");
     drop(server);
-    assert_eq!(
-        outcome.final_text, "replacement summary\nverdict: done",
-        "the replacement summary is the last word"
+    assert!(
+        outcome
+            .final_text
+            .starts_with("replacement summary\nverdict: done"),
+        "the replacement summary is the last word (core anchors may follow): {:?}",
+        outcome.final_text
     );
     assert!(
         matches!(outcome.history.first(), Some(Msg::Summary { text }) if text.contains("replacement summary"))
@@ -2159,8 +2165,8 @@ fn manual_compaction_reaches_the_extension_with_instructions() {
     .expect("the extension answered the compact event");
     assert_eq!(removed, 1);
     assert!(
-        matches!(history.first(), Some(Msg::Summary { text }) if text == "focused replacement"),
-        "the extension's summary replaced the prefix"
+        matches!(history.first(), Some(Msg::Summary { text }) if text.starts_with("focused replacement")),
+        "the extension's summary replaced the prefix (core anchors may follow)"
     );
 }
 
