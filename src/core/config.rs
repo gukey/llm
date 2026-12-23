@@ -374,6 +374,31 @@ fn edit_mode_default(edit: impl FnOnce(&mut serde_json::Value)) -> std::io::Resu
     write_root(&root)
 }
 
+/// Write (or remove, on None) one `agent.<key>` value, preserving every other
+/// config key. Used by `/permission` to persist the chosen mode.
+pub fn edit_agent_value(key: &str, value: Option<serde_json::Value>) -> std::io::Result<()> {
+    crate::core::fsx::create_private_dir_all(&user_dir())?;
+    let mut root = read_root()?;
+    let map = root
+        .as_object_mut()
+        .expect("read_root only yields objects")
+        .entry("agent".to_string())
+        .or_insert_with(|| serde_json::Value::Object(Default::default()));
+    if !map.is_object() {
+        *map = serde_json::Value::Object(Default::default());
+    }
+    let map = map.as_object_mut().expect("just ensured an object");
+    match value {
+        Some(v) => {
+            map.insert(key.to_string(), v);
+        }
+        None => {
+            map.remove(key);
+        }
+    }
+    write_root(&root)
+}
+
 /// The mutable `models` object, created when absent.
 fn models_map_mut(
     value: &mut serde_json::Value,
