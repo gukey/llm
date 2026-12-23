@@ -212,7 +212,7 @@ The state root is `user_dir()` (`~/.yak` on every platform), relocated by `YAK_U
 | Relative path | Owner / purpose |
 |---|---|
 | `threads/<ulid>.jsonl` | conversation transcript |
-| `threads/<ulid>.lock` | live writer lock (empty advisory sidecar) |
+| `threads/<ulid>.lock` | live writer lock (OS advisory lock + v1 holder JSON: pid/proc_start/thread/session/token; removed on holder drop or startup orphan sweep) |
 | `threads/thread-names.json` | session display names |
 | `usage/<thread>.json` | core session usage sidecar (requests, input/output/reasoning/cache tokens, latency, compaction count/sizes, last model); resumed with the thread |
 | `audit/audit.jsonl` | append-only private audit of `write`/`edit`/`bash` calls (redacted args, outcome, denial/failure reason, duration) |

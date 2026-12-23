@@ -112,7 +112,15 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def footer(rows):
-    words = ("Ready", "Thinking", "Running", "Waiting", "Interrupted", "Error")
+    words = (
+        "Ready",
+        "Thinking",
+        "Running",
+        "Waiting",
+        "Compacting",
+        "Interrupted",
+        "Error",
+    )
     for i in range(len(rows) - 2, -1, -1):
         if "Thinking:" in rows[i] and any(word in rows[i] for word in words):
             if rows[i + 1].startswith(">"):
@@ -125,7 +133,15 @@ def status_count(rows):
         1 for row in rows
         if "Thinking:" in row and any(
             f"\u25cf {word}" in row
-            for word in ("Ready", "Thinking", "Running", "Waiting", "Interrupted", "Error")
+            for word in (
+                "Ready",
+                "Thinking",
+                "Running",
+                "Waiting",
+                "Compacting",
+                "Interrupted",
+                "Error",
+            )
         )
     )
 
