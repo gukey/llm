@@ -81,6 +81,8 @@ impl From<TurnUsage> for crate::core::http::Usage {
             output: u.output,
             cached: u.cached,
             cached_write: u.cached_write,
+            reasoning: None,
+            cache_reported: u.cached > 0 || u.cached_write > 0,
         }
     }
 }
@@ -309,6 +311,14 @@ impl Store {
         Ok(Store {
             dir: path.to_path_buf(),
         })
+    }
+
+    /// The directory holding this store's thread files. The `usage` sidecars
+    /// are derived from it so a store rooted in a scratch/custom directory
+    /// keeps its accounting beside its own data rather than in the shared
+    /// user directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// Claim exclusive writer ownership of `id`. Returns a loud error when

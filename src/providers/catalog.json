@@ -1476,5 +1476,95 @@
       "mistral-medium",
       "mistral-large"
     ]
-  }
+  },
+  "context_windows": [
+    {
+      "model_prefix": "claude-",
+      "window": 200000
+    },
+    {
+      "model_prefix": "gpt-4o",
+      "window": 128000
+    },
+    {
+      "model_prefix": "gpt-4.1",
+      "window": 1047576
+    },
+    {
+      "model_prefix": "gpt-5",
+      "window": 400000
+    },
+    {
+      "model_prefix": "o1",
+      "window": 200000
+    },
+    {
+      "model_prefix": "o3",
+      "window": 200000
+    },
+    {
+      "model_prefix": "o4",
+      "window": 200000
+    },
+    {
+      "model_prefix": "gemini-2",
+      "window": 1048576
+    },
+    {
+      "model_prefix": "gemini-3",
+      "window": 1048576
+    },
+    {
+      "model_prefix": "gemini-1.5-pro",
+      "window": 2097152
+    },
+    {
+      "model_prefix": "gemini",
+      "window": 1048576
+    },
+    {
+      "model_prefix": "deepseek-",
+      "window": 131072
+    },
+    {
+      "model_prefix": "kimi-k2",
+      "window": 262144
+    },
+    {
+      "model_prefix": "kimi",
+      "window": 131072
+    },
+    {
+      "model_prefix": "moonshot",
+      "window": 131072
+    },
+    {
+      "model_prefix": "qwen",
+      "window": 131072
+    },
+    {
+      "model_prefix": "glm-4",
+      "window": 131072
+    },
+    {
+      "model_prefix": "glm-5",
+      "window": 131072
+    },
+    {
+      "model_prefix": "minimax",
+      "window": 204800
+    },
+    {
+      "model_prefix": "grok",
+      "window": 131072
+    },
+    {
+      "model_prefix": "sonar",
+      "window": 127072
+    },
+    {
+      "model_prefix": "deepseek",
+      "window": 131072
+    }
+  ]
 }

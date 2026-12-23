@@ -523,6 +523,8 @@ mod tests {
             output: 5,
             cached: 96,
             cached_write: 3,
+            reasoning: None,
+            cache_reported: true,
         };
         assert_eq!(
             cache_label(mixed).as_deref(),
@@ -540,6 +542,8 @@ mod tests {
             output: 1,
             cached: 0,
             cached_write: 40,
+            reasoning: None,
+            cache_reported: true,
         };
         assert_eq!(
             cache_label(writes_only).as_deref(),
@@ -552,7 +556,9 @@ mod tests {
                 input: 10,
                 output: 1,
                 cached: 0,
-                cached_write: 0
+                cached_write: 0,
+                reasoning: None,
+                cache_reported: false,
             }),
             None
         );

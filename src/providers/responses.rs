@@ -523,6 +523,8 @@ impl ResponseStream {
                     }
                 }
                 if let Some(u) = resp.get("usage").filter(|u| u.is_object()) {
+                    let cache_reported = u["input_tokens_details"]["cached_tokens"].is_u64()
+                        || u["input_tokens_details"]["cache_write_tokens"].is_u64();
                     *usage = Some(Usage {
                         input: u["input_tokens"].as_u64().unwrap_or(0),
                         output: u["output_tokens"].as_u64().unwrap_or(0),
@@ -532,6 +534,10 @@ impl ResponseStream {
                         cached_write: u["input_tokens_details"]["cache_write_tokens"]
                             .as_u64()
                             .unwrap_or(0),
+                        reasoning: u["output_tokens_details"]["reasoning_tokens"]
+                            .as_u64()
+                            .or_else(|| u["reasoning_tokens"].as_u64()),
+                        cache_reported,
                     });
                 }
                 let status = resp["status"]
@@ -949,7 +955,9 @@ mod tests {
                 input: 100,
                 output: 20,
                 cached: 40,
-                cached_write: 0
+                cached_write: 0,
+                reasoning: None,
+                cache_reported: true,
             }
         );
         assert_eq!(stop, StopReason::Stop);

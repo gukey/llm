@@ -77,21 +77,28 @@ impl CompactBuffer {
     }
 }
 
-/// Default percentage of the window kept as room for the next reply and the
-/// summarizer request.
-pub const RESERVE_SHARE_PERCENT: u64 = 15;
-/// Default minimum reserve for windows at least twice this size.
-pub const RESERVE_MIN_WINDOW: u64 = 32_768;
-/// Default minimum reserve for larger windows (below 32k the 15% share is
-/// used by itself, matching the shared OpenCode/DSH-shaped policy).
-pub const RESERVE_TOKENS: u64 = 16_384;
+/// Default percentage of the window kept as room for the next reply, tool
+/// calls and any follow-up work: 20% means automatic compaction fires when
+/// occupancy reaches 80% of the window.
+pub const RESERVE_SHARE_PERCENT: u64 = 20;
+/// The conservative window assumed when a model's real capacity is unknown
+/// (no per-model `context_window`, no provider metadata, no catalog entry).
+/// Compaction then triggers at 80% of this smaller assumed window and the
+/// stats mark the window as an estimate instead of silently disabling the
+/// gate.
+pub const ASSUMED_CONTEXT_WINDOW: u64 = 64_000;
 
 fn default_reserve(window: u64) -> u64 {
-    let share = window.saturating_mul(RESERVE_SHARE_PERCENT) / 100;
-    if window >= RESERVE_MIN_WINDOW {
-        share.max(RESERVE_TOKENS)
-    } else {
-        share
+    window.saturating_mul(RESERVE_SHARE_PERCENT) / 100
+}
+
+/// The window compaction is priced against together with where it came from:
+/// `configured` (per-model option or provider metadata) or `assumed` (the
+/// conservative fallback for a model whose capacity is unknown).
+pub fn effective_window(window: Option<u64>) -> (u64, &'static str) {
+    match window {
+        Some(window) if window > 0 => (window, "configured"),
+        _ => (ASSUMED_CONTEXT_WINDOW, "assumed"),
     }
 }
 
@@ -108,7 +115,7 @@ pub struct CompactConfig {
     /// The tail compaction keeps (20k by default).
     pub keep_recent_tokens: u64,
     /// `agent.compact_buffer`: percentage or token buffer below the window;
-    /// `None` uses the default 15% / 16k policy.
+    /// `None` uses the default 20% reserve (the 80% trigger).
     pub buffer: Option<CompactBuffer>,
     /// Precompute the built-in summary shortly before the trigger while the
     /// main request keeps going (`agent.background_compaction`). Off by
@@ -327,22 +334,21 @@ pub fn should_compact(estimate: u64, trigger: u64) -> bool {
     trigger > 0 && estimate >= trigger
 }
 
-/// The auto-compaction trigger. Unconfigured (`None`) with a known window
-/// means `window - reserve` — auto-compaction is on by default, anchored to
-/// the window, never to a running count. The default reserve is 15% of the
-/// window, at least 16k for windows >= 32k; `agent.compact_buffer` overrides
-/// it with a token count or percentage. An unknown window (or one whose
-/// reserve leaves no room) turns it off: no invented fallback threshold. An
-/// explicit `Some(0)` also turns it off. A configured trigger can only
-/// tighten below the ceiling.
+/// The auto-compaction trigger. Unconfigured (`None`) means `window - reserve`
+/// — auto-compaction is on by default, anchored to the window, never to a
+/// running count. The default reserve is 20% of the window, so compaction
+/// fires at 80% occupancy; `agent.compact_buffer` overrides it with a token
+/// count or percentage. A model whose real window is unknown is priced
+/// against the conservative [`ASSUMED_CONTEXT_WINDOW`] and marked as an
+/// estimate in the stats instead of silently leaving the gate off. An explicit
+/// `Some(0)` turns compaction off. A configured trigger can only tighten below
+/// the ceiling.
 pub fn effective_trigger(
     configured: Option<u64>,
     buffer: Option<CompactBuffer>,
     window: Option<u64>,
 ) -> u64 {
-    let Some(window) = window else {
-        return 0;
-    };
+    let (window, _) = effective_window(window);
     let reserve = match buffer {
         Some(buffer) => buffer.reserve(window),
         None => default_reserve(window),
@@ -468,6 +474,23 @@ impl BackgroundSummary {
         }
     }
 
+    /// Wait (bounded) for an in-flight pre-summary. The compaction trigger can
+    /// arrive while the worker is still streaming; waiting for that call is
+    /// cheaper and more truthful than abandoning it and paying for a second
+    /// synchronous summarizer (which also loses the first call's usage).
+    pub fn wait_take(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Option<Result<(String, Option<Usage>), String>> {
+        match self.receiver.recv_timeout(timeout) {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some(Err(
+                "background summarizer exited without a result".to_string(),
+            )),
+        }
+    }
+
     pub fn cut(&self) -> usize {
         self.cut
     }
@@ -517,7 +540,7 @@ const SECTIONS: &str = "## Goal\n\
                          [What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\
                          \n\
                          ## Constraints & Preferences\n\
-                         - [Any constraints, preferences, or requirements mentioned by user]\n\
+                         - [Every constraint, limit, preference or later supplement the user stated, verbatim where possible]\n\
                          - [Or \"(none)\" if none were mentioned]\n\
                          \n\
                          ## Progress\n\
@@ -530,6 +553,9 @@ const SECTIONS: &str = "## Goal\n\
                          ### Blocked\n\
                          - [Issues preventing progress, if any]\n\
                          \n\
+                         ## Modified Files\n\
+                         - [Path]: [what changed and where the key code sits]\n\
+                         \n\
                          ## Key Decisions\n\
                          - **[Decision]**: [Brief rationale]\n\
                          \n\
@@ -537,11 +563,12 @@ const SECTIONS: &str = "## Goal\n\
                          1. [Ordered list of what should happen next]\n\
                          \n\
                          ## Critical Context\n\
-                         - [Any data, examples, or references needed to continue]\n\
+                         - [Current errors, test results, unresolved questions, project paths, key configuration and environment facts]\n\
                          - [Or \"(none)\" if not applicable]\n\
                          \n\
-                         Keep each section concise. Preserve exact file paths, function names, and \
-                         error messages.";
+                         Keep each section concise. Preserve exact file paths, function names, error messages, \
+                         pending tasks and confirmed decisions so the work can continue without repeating \
+                         anything already done.";
 
 const TEMPLATE: &str = "The messages above are a conversation to summarize. Create a structured \
                         context checkpoint summary that another LLM will use to continue the work.\n\
@@ -963,6 +990,268 @@ pub(crate) fn prune_stale_tool_results_covered(
     prune_matching(history, STALE_PRUNE_THRESHOLD_CHARS, stale_up_to, covered)
 }
 
+/// Content shorter than this is too cheap to be worth replacing with a
+/// marker: duplicate folding only touches results where it really saves
+/// tokens.
+pub const DEDUPE_MIN_CHARS: usize = 512;
+
+/// Layer 1 of compaction: collapse repeated, redundant historical tool
+/// outputs. An earlier result whose content is byte-identical to a later one
+/// becomes a short note naming the later copy, so the model can still find
+/// what it read without paying for the same dump twice. Idempotent: folded
+/// copies are short markers and never re-qualify.
+pub(crate) fn dedupe_tool_results_covered(history: &mut [Msg], covered: usize) -> PrunedResults {
+    let mut out = PrunedResults {
+        count: 0,
+        freed_tokens: 0,
+        covered_freed_tokens: 0,
+    };
+    // scan from the newest result backwards: the latest copy is the one that
+    // stays verbatim, everything older that repeats it is folded
+    let mut seen: std::collections::HashMap<[u8; 32], usize> = std::collections::HashMap::new();
+    for index in (0..history.len()).rev() {
+        let (name, len, digest) = {
+            let Msg::ToolResult { name, content, .. } = &history[index] else {
+                continue;
+            };
+            let len = content.chars().count();
+            if len < DEDUPE_MIN_CHARS {
+                continue;
+            }
+            (
+                name.clone(),
+                len,
+                crate::core::sha256::digest(content.as_bytes()),
+            )
+        };
+        match seen.get(&digest) {
+            Some(&newer) => {
+                let newer_name = match &history[newer] {
+                    Msg::ToolResult { name, .. } => name.clone(),
+                    _ => name,
+                };
+                let marker = format!(
+                    "[duplicate tool result omitted: identical to the later {newer_name} result at message {newer} ({len} chars)]"
+                );
+                let freed = history[index]
+                    .result_text()
+                    .map(|content| text_tokens(content).saturating_sub(text_tokens(&marker)))
+                    .unwrap_or(0);
+                let Msg::ToolResult { content, .. } = &mut history[index] else {
+                    continue;
+                };
+                *content = marker;
+                out.count += 1;
+                out.freed_tokens = out.freed_tokens.saturating_add(freed);
+                if index < covered {
+                    out.covered_freed_tokens = out.covered_freed_tokens.saturating_add(freed);
+                }
+            }
+            None => {
+                seen.insert(digest, index);
+            }
+        }
+    }
+    out
+}
+
+trait MsgName {
+    fn result_text(&self) -> Option<&str>;
+}
+
+impl MsgName for Msg {
+    fn result_text(&self) -> Option<&str> {
+        match self {
+            Msg::ToolResult { content, .. } => Some(content),
+            _ => None,
+        }
+    }
+}
+
+/// One truncated single-line excerpt of a user message for the deterministic
+/// anchor block.
+fn excerpt(text: &str, max_chars: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max_chars {
+        return flat;
+    }
+    let cut: String = flat.chars().take(max_chars).collect();
+    format!("{cut}…")
+}
+
+const ANCHOR_HEADING: &str = "## 任务锚点（核心程序自动保留，不可丢失）";
+
+#[derive(Default)]
+struct Anchors {
+    goal: Option<String>,
+    supplements: Vec<String>,
+    modified: Vec<String>,
+    failures: Vec<String>,
+}
+
+/// Read the anchor block a previous fold appended at the end of its summary.
+/// Repeated folds carry it forward instead of losing the original goal and
+/// the earlier supplements with the dropped messages.
+fn carried_anchors(prefix: &[Msg]) -> Anchors {
+    let Some(Msg::Summary { text }) = prefix.first() else {
+        return Anchors::default();
+    };
+    let Some(start) = text.rfind(ANCHOR_HEADING) else {
+        return Anchors::default();
+    };
+    let mut anchors = Anchors::default();
+    let mut section = "";
+    for line in text[start..].lines() {
+        if let Some(rest) = line.strip_prefix("- 用户原始任务目标: ") {
+            anchors.goal = Some(rest.to_string());
+            section = "goal";
+        } else if line.starts_with("- 用户后续补充要求/限制") {
+            section = "supplements";
+        } else if let Some(rest) = line.strip_prefix("- 已修改的文件: ") {
+            anchors.modified = rest
+                .split(", ")
+                .filter(|path| !path.trim().is_empty())
+                .map(str::to_string)
+                .collect();
+            section = "modified";
+        } else if line.starts_with("- 最近的错误/失败结果") {
+            section = "failures";
+        } else if let Some(item) = line.strip_prefix("  - ") {
+            let item = item.to_string();
+            let target = match section {
+                "supplements" => &mut anchors.supplements,
+                "failures" => &mut anchors.failures,
+                _ => continue,
+            };
+            if !target.contains(&item) {
+                target.push(item);
+            }
+        }
+    }
+    anchors
+}
+
+fn push_unique(list: &mut Vec<String>, item: String) {
+    if !item.is_empty() && !list.contains(&item) {
+        list.push(item);
+    }
+}
+
+/// Core-generated anchors that must survive any compaction, independent of
+/// what the summarizer model chose to write: the original task goal, every
+/// user supplement/constraint, the files the run actually modified, and the
+/// most recent tool failures. Appended verbatim to the structured summary so a
+/// folded session cannot forget why it is working or what it already changed.
+/// The previous summary's anchor block is carried forward, so a second or
+/// third fold never depends on the summarizer copying it by chance.
+pub(crate) fn build_anchors(prefix: &[Msg]) -> String {
+    let mut anchors = carried_anchors(prefix);
+    let mut succeeded: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for msg in prefix {
+        if let Msg::ToolResult {
+            call_id,
+            error: None,
+            ..
+        } = msg
+        {
+            succeeded.insert(call_id.as_str());
+        }
+    }
+    for msg in prefix {
+        match msg {
+            Msg::User { text, .. } => {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                if anchors.goal.is_none() {
+                    anchors.goal = Some(excerpt(text, 600));
+                } else {
+                    push_unique(&mut anchors.supplements, excerpt(text, 240));
+                }
+            }
+            Msg::Assistant { tool_calls, .. } => {
+                for call in tool_calls {
+                    // Only a write/edit whose tool result succeeded counts as
+                    // modified; a denied or failed call changed nothing.
+                    if matches!(call.name.as_str(), "write" | "edit")
+                        && succeeded.contains(call.id.as_str())
+                        && let Some(path) = call.arguments["path"].as_str()
+                    {
+                        push_unique(&mut anchors.modified, path.to_string());
+                    }
+                }
+            }
+            Msg::ToolResult {
+                name,
+                content,
+                error: Some(_),
+                ..
+            } => {
+                let line = content.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                push_unique(
+                    &mut anchors.failures,
+                    format!("{name}: {}", excerpt(line, 160)),
+                );
+            }
+            _ => {}
+        }
+    }
+    if anchors.goal.is_none()
+        && anchors.supplements.is_empty()
+        && anchors.modified.is_empty()
+        && anchors.failures.is_empty()
+    {
+        return String::new();
+    }
+    let mut out = String::new();
+    out.push_str(ANCHOR_HEADING);
+    out.push('\n');
+    if let Some(goal) = &anchors.goal {
+        out.push_str(&format!("- 用户原始任务目标: {goal}\n"));
+    }
+    if !anchors.supplements.is_empty() {
+        out.push_str("- 用户后续补充要求/限制（按时间顺序）:\n");
+        let mut budget = 4000usize;
+        let selected: Vec<&String> = anchors
+            .supplements
+            .iter()
+            .rev()
+            .take(16)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        for item in selected {
+            if item.chars().count() > budget {
+                break;
+            }
+            budget -= item.chars().count();
+            out.push_str(&format!("  - {item}\n"));
+        }
+    }
+    if !anchors.modified.is_empty() {
+        out.push_str(&format!(
+            "- 已修改的文件: {}\n",
+            anchors.modified.join(", ")
+        ));
+    }
+    if !anchors.failures.is_empty() {
+        out.push_str("- 最近的错误/失败结果:\n");
+        for item in anchors
+            .failures
+            .iter()
+            .rev()
+            .take(5)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            out.push_str(&format!("  - {item}\n"));
+        }
+    }
+    out.trim_end().to_string()
+}
+
 fn prune_matching(
     history: &mut [Msg],
     threshold: usize,
@@ -1233,6 +1522,8 @@ mod tests {
                     output: 50,
                     cached: 0,
                     cached_write: 0,
+                    reasoning: None,
+                    cache_reported: false,
                 },
             )),
         );
@@ -1252,6 +1543,8 @@ mod tests {
                 output: 20,
                 cached: 0,
                 cached_write: 0,
+                reasoning: None,
+                cache_reported: false,
             },
         ));
         assert_eq!(
@@ -1338,6 +1631,8 @@ mod tests {
             output: 3,
             cached: 0,
             cached_write: 0,
+            reasoning: None,
+            cache_reported: false,
         };
         let history = vec![Msg::user("hello"), Msg::assistant("world")];
         let (tx, receiver) = std::sync::mpsc::channel();
@@ -1435,17 +1730,17 @@ mod tests {
         assert!(!should_compact(u64::MAX, 0));
     }
 
-    /// A known window anchors the trigger at `window - reserve`; an unknown
-    /// one leaves nothing to anchor to, so auto-compaction is off unless the
-    /// config says otherwise. A configured value can only tighten.
+    /// A known window anchors the trigger at `window - reserve` (20% reserve
+    /// → the 80% occupancy trigger); a model whose window is unknown is priced
+    /// against the conservative assumed window instead of disabling the gate.
+    /// A configured value can only tighten.
     #[test]
     fn a_known_window_anchors_the_trigger() {
-        // unconfigured + known window: default 15% reserve, at least 16k
+        // unconfigured + known window: default 20% reserve → fires at 80%
         let w = Some(200_000u64);
-        assert_eq!(effective_trigger(None, None, w), 200_000 - 30_000);
-        assert_eq!(effective_trigger(None, None, Some(1_000_000)), 850_000);
-        // under 32k the 15% share applies without the 16k floor
-        assert_eq!(effective_trigger(None, None, Some(8_000)), 6_800);
+        assert_eq!(effective_trigger(None, None, w), 160_000);
+        assert_eq!(effective_trigger(None, None, Some(1_000_000)), 800_000);
+        assert_eq!(effective_trigger(None, None, Some(8_000)), 6_400);
         // explicit compact_buffer overrides the default reserve
         assert_eq!(
             effective_trigger(None, Some(CompactBuffer::Percent(2_000)), w),
@@ -1458,20 +1753,23 @@ mod tests {
         // a token buffer at least as large as the window falls back to default
         assert_eq!(
             effective_trigger(None, Some(CompactBuffer::Tokens(300_000)), w),
-            170_000
+            160_000
         );
-        // unconfigured + unknown window: never auto-compact — no invented
-        // fallback threshold
-        assert_eq!(effective_trigger(None, None, None), 0);
+        // unknown window: the conservative assumed window applies (80% of it)
+        assert_eq!(
+            effective_trigger(None, None, None),
+            ASSUMED_CONTEXT_WINDOW * 80 / 100
+        );
         // explicit off stays off even with a known window
         assert_eq!(effective_trigger(Some(0), None, w), 0);
         assert_eq!(effective_trigger(Some(0), None, None), 0);
         // a configured value can only tighten below `window - reserve`
         assert_eq!(effective_trigger(Some(150_000), None, w), 150_000);
         assert_eq!(effective_trigger(Some(20_000), None, w), 20_000);
-        assert_eq!(effective_trigger(Some(250_000), None, w), 170_000);
-        // configured + unknown window: nothing anchors the number to, off
-        assert_eq!(effective_trigger(Some(64_000), None, None), 0);
+        assert_eq!(effective_trigger(Some(250_000), None, w), 160_000);
+        // configured + unknown window: tightening cap over the assumed window
+        assert_eq!(effective_trigger(Some(40_000), None, None), 40_000);
+        assert_eq!(effective_trigger(Some(64_000), None, None), 51_200);
         // a configured trigger stays a tightening cap under a tiny window
         assert_eq!(effective_trigger(Some(4_000), None, Some(8_000)), 4_000);
     }
@@ -2046,5 +2344,126 @@ mod tests {
             "json tokens: serialize+scan p50={:?}; direct p50={:?}",
             serialized[7], direct[7]
         );
+    }
+
+    fn assistant_with(calls: Vec<crate::providers::ToolCall>) -> Msg {
+        Msg::Assistant {
+            text: String::new(),
+            tool_calls: calls,
+            reasoning: None,
+            reasoning_meta: None,
+            effort: None,
+        }
+    }
+
+    fn call(id: &str, name: &str, path: &str) -> crate::providers::ToolCall {
+        crate::providers::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: json!({"path": path}),
+        }
+    }
+
+    fn result(
+        id: &str,
+        name: &str,
+        content: &str,
+        error: Option<crate::providers::ToolError>,
+    ) -> Msg {
+        Msg::ToolResult {
+            call_id: id.into(),
+            name: name.into(),
+            content: content.into(),
+            error,
+            attachments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn anchors_keep_goal_supplements_successful_files_and_errors_across_folds() {
+        use crate::providers::ToolError;
+        let prefix = vec![
+            user("build feature X"),
+            assistant_with(vec![
+                call("w1", "write", "src/a.rs"),
+                call("w2", "edit", "src/b.rs"),
+                call("w3", "write", "src/c.rs"),
+            ]),
+            result("w1", "write", "wrote", None),
+            result("w2", "edit", "permission denied", Some(ToolError::Denied)),
+            result("w3", "write", "disk full", Some(ToolError::Failed)),
+            user("also keep the API stable"),
+        ];
+        let first = build_anchors(&prefix);
+        assert!(first.contains("build feature X"), "{first}");
+        assert!(first.contains("also keep the API stable"), "{first}");
+        assert!(first.contains("src/a.rs"), "{first}");
+        assert!(
+            !first.contains("src/b.rs"),
+            "denied edit is not a modification: {first}"
+        );
+        assert!(
+            !first.contains("src/c.rs"),
+            "failed write is not a modification: {first}"
+        );
+        assert!(first.contains("permission denied"), "{first}");
+        assert!(first.contains("disk full"), "{first}");
+
+        // A second fold sees the old summary, not the original messages:
+        // the anchor block must be carried forward and merged with new input.
+        let folded = vec![
+            Msg::Summary {
+                text: format!("summarizer text\n\n{first}"),
+            },
+            user("new constraint: tests must pass"),
+            assistant_with(vec![call("w4", "edit", "src/d.rs")]),
+            result("w4", "edit", "ok", None),
+        ];
+        let second = build_anchors(&folded);
+        assert!(second.contains("build feature X"), "{second}");
+        assert!(second.contains("also keep the API stable"), "{second}");
+        assert!(
+            second.contains("new constraint: tests must pass"),
+            "{second}"
+        );
+        assert!(second.contains("src/a.rs"), "{second}");
+        assert!(second.contains("src/d.rs"), "{second}");
+        assert_eq!(
+            second.matches(ANCHOR_HEADING).count(),
+            1,
+            "the anchor heading is not duplicated:\n{second}"
+        );
+    }
+
+    #[test]
+    fn duplicate_tool_outputs_fold_into_a_marker_for_the_latest_copy() {
+        let big = "same output ".repeat(120);
+        let mut history = vec![
+            user("first"),
+            result("c1", "read", &big, None),
+            user("again"),
+            result("c2", "read", &big, None),
+        ];
+        let folded = dedupe_tool_results_covered(&mut history, 0);
+        assert_eq!(folded.count, 1);
+        let Msg::ToolResult { content, .. } = &history[1] else {
+            panic!("first result stays a result");
+        };
+        assert!(
+            content.contains("duplicate tool result omitted"),
+            "{content}"
+        );
+        let Msg::ToolResult { content, .. } = &history[3] else {
+            panic!("latest result stays a result");
+        };
+        assert_eq!(content, &big, "the latest copy is kept verbatim");
+        // idempotent: a second pass changes nothing
+        assert_eq!(dedupe_tool_results_covered(&mut history, 0).count, 0);
+        // short results are too cheap to fold
+        let mut short = vec![
+            result("a", "read", "tiny", None),
+            result("b", "read", "tiny", None),
+        ];
+        assert_eq!(dedupe_tool_results_covered(&mut short, 0).count, 0);
     }
 }

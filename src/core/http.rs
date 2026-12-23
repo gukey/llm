@@ -176,6 +176,16 @@ pub struct Usage {
     /// kept apart from `cached` because it is what a later event carrying only
     /// `input_tokens` has to fold back in, and because a write is not a read.
     pub cached_write: u64,
+    /// Reasoning/thinking tokens the wire reports separately (OpenAI
+    /// `completion_tokens_details.reasoning_tokens`, Responses
+    /// `output_tokens_details.reasoning_tokens`, DeepSeek
+    /// `completion_tokens_details.reasoning_tokens`). A subset of `output`.
+    /// `None` means the provider does not report the split — never 0 invented.
+    pub reasoning: Option<u64>,
+    /// Whether the wire reported any cache accounting at all. `false` means
+    /// the cache split is unsupported/unknown, not "zero hit": the two are
+    /// rendered differently.
+    pub cache_reported: bool,
 }
 
 impl Usage {
@@ -206,6 +216,12 @@ impl Usage {
         self.output += other.output;
         self.cached_write += other.cached_write;
         self.cached += other.cached;
+        self.cache_reported |= other.cache_reported;
+        self.reasoning = match (self.reasoning, other.reasoning) {
+            (Some(a), Some(b)) => Some(a + b),
+            (None, b) => b,
+            (a, None) => a,
+        };
     }
 }
 
@@ -477,15 +493,22 @@ fn next_delay(retry: &mut Retry, e: &HttpError) -> Option<Duration> {
         // newline, and an append would glue the notice onto its frame
         // (theme::cursor() empties out when stderr is not a terminal, so a
         // piped stream never sees the escape)
-        eprintln!(
-            "{}{}{}retrying in {}s ({}){}",
-            crate::theme::cursor().clear_line,
+        let notice = format!(
+            "{}{}retrying in {}s ({}){}",
             crate::theme::err().dim,
             crate::theme::NOTICE,
             delay.as_secs_f32().ceil() as u64,
             e.class().label(),
             crate::theme::err().reset
         );
+        if crate::term::live::is_active() {
+            // The inline footer must be erased before the notice and repainted
+            // after it; publishing it as a bare line would sit on the footer's
+            // row and desynchronize the live composer's cursor state.
+            crate::term::live::write_stderr(&format!("{notice}\n"));
+        } else {
+            eprintln!("{}{notice}", crate::theme::cursor().clear_line);
+        }
     }
     Some(delay)
 }
@@ -1198,12 +1221,16 @@ mod tests {
             output: 20,
             cached: 60,
             cached_write: 30,
+            reasoning: None,
+            cache_reported: false,
         });
         total.add(Usage {
             input: 50,
             output: 5,
             cached: 0,
             cached_write: 0,
+            reasoning: None,
+            cache_reported: false,
         });
         assert_eq!(total.input, 150);
         assert_eq!(total.output, 25);
@@ -1359,6 +1386,7 @@ mod tests {
             while matches!(wait.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
                 match listener.accept() {
                     Ok((mut connection, _)) => {
+                        connection.set_nonblocking(false).unwrap();
                         crate::core::testutil::read_request(&mut connection);
                         connection.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\ndata: [DONE]\n\n").unwrap();
                         hits += 1;

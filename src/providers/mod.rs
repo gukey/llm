@@ -234,6 +234,11 @@ fn resolve_model_tail(
     }
     model.options = options;
     model.context_window = ResolvedModel::take_context_window(&mut model.options)?;
+    // auto-detection: a model the catalog knows gets its real capacity when
+    // the user (or provider metadata) did not record one explicitly
+    if model.context_window.is_none() {
+        model.context_window = catalog::context_window_for(&model.model_id);
+    }
     Ok(model)
 }
 

@@ -199,11 +199,18 @@ pub(crate) fn event_json(u: &AgentUpdate) -> serde_json::Value {
         AgentUpdate::TurnEnd { usage } => {
             serde_json::json!({"type": "turn_end", "usage": usage_json(usage.as_ref())})
         }
-        AgentUpdate::Compacted { removed, usage } => {
+        AgentUpdate::Compacted {
+            removed,
+            usage,
+            before_tokens,
+            after_tokens,
+        } => {
             serde_json::json!({
                 "type": "compacted",
                 "removed": removed,
-                "usage": usage_json(usage.as_ref())
+                "usage": usage_json(usage.as_ref()),
+                "before_tokens": before_tokens,
+                "after_tokens": after_tokens
             })
         }
         AgentUpdate::Compacting => serde_json::json!({"type": "compacting"}),

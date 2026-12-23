@@ -210,6 +210,20 @@ fn parse_usage(value: &Value) -> Result<Usage, String> {
         output: number("output")?,
         cached: number("cached")?,
         cached_write: number("cached_write")?,
+        // plugin frames may add the separate reasoning count; absent means
+        // the provider does not report it (never invented as 0)
+        reasoning: match value.get("reasoning") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64().ok_or_else(|| {
+                "provider usage field 'reasoning' must be a non-negative integer".to_string()
+            })?),
+        },
+        cache_reported: value.get("cached").is_some()
+            || value.get("cached_write").is_some()
+            || value
+                .get("cache_reported")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
     })
 }
 

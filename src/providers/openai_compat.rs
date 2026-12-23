@@ -286,6 +286,15 @@ pub(crate) fn split_glued_reasoning(previous: &str, delta: &str) -> bool {
 /// OpenRouter-compatible gateways (OpenAI never sends it). `None` when the
 /// object carries no complete usage — a delta chunk.
 pub(crate) fn wire_usage(u: &Value) -> Option<Usage> {
+    let cache_reported = u["prompt_cache_hit_tokens"].is_u64()
+        || u["prompt_cache_miss_tokens"].is_u64()
+        || u["prompt_tokens_details"]["cached_tokens"].is_u64()
+        || u["prompt_tokens_details"]["cache_write_tokens"].is_u64()
+        || u["cached_tokens"].is_u64();
+    let reasoning = u["completion_tokens_details"]["reasoning_tokens"]
+        .as_u64()
+        .or_else(|| u["output_tokens_details"]["reasoning_tokens"].as_u64())
+        .or_else(|| u["reasoning_tokens"].as_u64());
     Some(Usage {
         input: u["prompt_tokens"].as_u64()?,
         output: u["completion_tokens"].as_u64()?,
@@ -293,6 +302,8 @@ pub(crate) fn wire_usage(u: &Value) -> Option<Usage> {
         cached_write: u["prompt_tokens_details"]["cache_write_tokens"]
             .as_u64()
             .unwrap_or(0),
+        reasoning,
+        cache_reported,
     })
 }
 
@@ -1090,6 +1101,8 @@ mod tests {
                 output: 5,
                 cached: 0,
                 cached_write: 0,
+                reasoning: None,
+                cache_reported: false,
             })
         );
         let calls = acc.finish();
@@ -1129,6 +1142,8 @@ mod tests {
                 output: 4,
                 cached: 0,
                 cached_write: 0,
+                reasoning: None,
+                cache_reported: false,
             })
         );
         assert_eq!(stop_seen, Some(StopReason::ToolUse));
@@ -1190,7 +1205,9 @@ mod tests {
                 input: 200,
                 output: 10,
                 cached: 40,
-                cached_write: 60
+                cached_write: 60,
+                reasoning: None,
+                cache_reported: true,
             }
         );
         // the non-streaming path reads the same field
@@ -1223,7 +1240,9 @@ mod tests {
                 input: 80,
                 output: 20,
                 cached: 70,
-                cached_write: 0
+                cached_write: 0,
+                reasoning: None,
+                cache_reported: true,
             }
         );
         // a chunk carrying no usage at all leaves the previous counts alone
@@ -1245,6 +1264,8 @@ mod tests {
                 output: 0,
                 cached: 150,
                 cached_write: 50,
+                reasoning: None,
+                cache_reported: false,
             }
             .cache_percent(),
             75

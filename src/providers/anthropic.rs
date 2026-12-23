@@ -359,6 +359,9 @@ fn apply_usage(u: &Value, usage: &mut Option<Usage>) {
         cur.cached = r;
         cur.cached_write = w;
     }
+    if read.is_some() || write.is_some() {
+        cur.cache_reported = true;
+    }
     if let Some(c) = output {
         cur.output = c;
     }
@@ -1213,6 +1216,8 @@ mod tests {
                 output: 8,
                 cached: 0,
                 cached_write: 0,
+                reasoning: None,
+                cache_reported: false,
             })
         );
         let calls = acc.finish();
@@ -1292,6 +1297,8 @@ mod tests {
                 output: 2,
                 cached: 0,
                 cached_write: 0,
+                reasoning: None,
+                cache_reported: false,
             })
         );
         assert_eq!(stop_seen, Some(StopReason::ToolUse));

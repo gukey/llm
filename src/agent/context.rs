@@ -15,11 +15,18 @@ pub struct Breakdown {
 #[derive(Debug, Serialize)]
 pub struct ContextStats {
     pub tokens: u64,
+    /// Always present: a model whose real window is unknown is priced against
+    /// the conservative assumed window (see `window_source`).
     pub window: Option<u64>,
     pub percent: Option<f64>,
     pub remaining: Option<u64>,
     pub compact_at: Option<u64>,
+    /// `provider_calibrated` when a provider usage sample anchors the total,
+    /// `estimated` when it is the local heuristic
     pub source: &'static str,
+    /// Where `window` came from: `configured` (per-model option or provider
+    /// metadata) or `assumed` (the conservative fallback estimate)
+    pub window_source: &'static str,
     /// Always heuristic, not a decomposition of the provider's usage report.
     pub breakdown: Breakdown,
     /// The heuristic does not price image, document or audio payloads.
@@ -139,20 +146,20 @@ fn measure_parts(
             .saturating_add(trailing),
         None => breakdown.system + breakdown.tools + breakdown.messages,
     };
-    let trigger = config.effective_trigger(window);
+    let (window, window_source) = compact::effective_window(window);
+    let trigger = config.effective_trigger(Some(window));
     ContextStats {
         tokens,
-        window,
-        percent: window
-            .filter(|w| *w > 0)
-            .map(|w| tokens as f64 / w as f64 * 100.0),
-        remaining: window.map(|w| w.saturating_sub(tokens)),
+        window: Some(window),
+        percent: Some(tokens as f64 / window as f64 * 100.0),
+        remaining: Some(window.saturating_sub(tokens)),
         compact_at: (trigger > 0).then_some(trigger),
         source: if marker.is_some() {
             "provider_calibrated"
         } else {
             "estimated"
         },
+        window_source,
         breakdown,
         unpriced_attachments,
     }
@@ -195,7 +202,8 @@ mod tests {
             stats.tokens,
             stats.breakdown.system + stats.breakdown.tools + stats.breakdown.messages
         );
-        assert_eq!(stats.compact_at, Some(100_000 - compact::RESERVE_TOKENS));
+        assert_eq!(stats.compact_at, Some(80_000));
+        assert_eq!(stats.window_source, "configured");
         assert_eq!(stats.remaining, Some(100_000 - stats.tokens));
         assert_eq!(stats.source, "estimated");
     }
@@ -207,6 +215,8 @@ mod tests {
             output: 30,
             cached: 900,
             cached_write: 80,
+            reasoning: None,
+            cache_reported: false,
         };
         let history = [Msg::user("covered"), Msg::user("new tool result")];
         let stats = measure(
@@ -244,12 +254,17 @@ mod tests {
     }
 
     #[test]
-    fn unknown_window_never_invents_a_capacity_or_trigger() {
+    fn unknown_window_uses_the_conservative_assumed_window_and_marks_it() {
         let stats = measure(None, &[], &[], None, None, &CompactConfig::default());
-        assert_eq!(stats.window, None);
-        assert_eq!(stats.percent, None);
-        assert_eq!(stats.remaining, None);
-        assert_eq!(stats.compact_at, None);
+        assert_eq!(stats.window, Some(compact::ASSUMED_CONTEXT_WINDOW));
+        assert_eq!(stats.window_source, "assumed");
+        assert_eq!(stats.percent, Some(0.0));
+        assert_eq!(stats.remaining, Some(compact::ASSUMED_CONTEXT_WINDOW));
+        // 80% trigger over the assumed window, still marked as an estimate
+        assert_eq!(
+            stats.compact_at,
+            Some(compact::ASSUMED_CONTEXT_WINDOW * 80 / 100)
+        );
     }
 
     #[test]
@@ -303,6 +318,8 @@ mod tests {
                 output: 0,
                 cached: 0,
                 cached_write: 0,
+                reasoning: None,
+                cache_reported: false,
             },
         ));
         let mut samples = Vec::new();

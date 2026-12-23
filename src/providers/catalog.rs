@@ -46,11 +46,22 @@ struct ImageHeuristics {
 }
 
 #[derive(Deserialize)]
+struct ContextWindow {
+    model_prefix: String,
+    window: u64,
+}
+
+#[derive(Deserialize)]
 struct RawCatalog {
     base_url_rewrites: Vec<Rewrite>,
     models_url_overrides: Vec<ModelsUrlOverride>,
     profiles: Vec<Profile>,
     image_heuristics: ImageHeuristics,
+    /// Known model context windows, matched by lowercase model-id prefix, so a
+    /// model whose provider publishes no window still gets a real capacity
+    /// instead of the conservative assumed fallback.
+    #[serde(default)]
+    context_windows: Vec<ContextWindow>,
 }
 
 struct Catalog {
@@ -58,6 +69,7 @@ struct Catalog {
     models_url_overrides: Vec<ModelsUrlOverride>,
     profiles: Vec<Profile>,
     image_heuristics: ImageHeuristics,
+    context_windows: Vec<ContextWindow>,
 }
 
 fn value_text(value: &Value) -> String {
@@ -124,8 +136,21 @@ static DATA: LazyLock<Catalog> = LazyLock::new(|| {
         models_url_overrides: raw.models_url_overrides,
         profiles: raw.profiles,
         image_heuristics: raw.image_heuristics,
+        context_windows: raw.context_windows,
     }
 });
+
+/// The catalog's known context window for a model id, matched by the longest
+/// matching prefix (case-insensitive). `None` when the model is unknown here:
+/// callers fall back to the conservative assumed window.
+pub fn context_window_for(model_id: &str) -> Option<u64> {
+    let id = model_id.to_ascii_lowercase();
+    DATA.context_windows
+        .iter()
+        .filter(|entry| id.starts_with(&entry.model_prefix.to_ascii_lowercase()))
+        .max_by_key(|entry| entry.model_prefix.len())
+        .map(|entry| entry.window)
+}
 
 /// Generic default options/headers for a `(kind, base_url, model_id)` from the
 /// data profiles: later matching profiles override earlier entries. Header
