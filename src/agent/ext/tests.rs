@@ -703,6 +703,8 @@ fn a_model_request_reply_is_newline_terminated_on_a_real_pipe() {
                 output: 2,
                 cached: 1,
                 cached_write: 0,
+                reasoning: None,
+                cache_reported: true,
             };
             on_event(crate::core::http::Event::Delta("pong".into()));
             on_event(crate::core::http::Event::Usage(usage));
@@ -1350,10 +1352,16 @@ fn a_gate_rewrite_that_breaks_the_schema_is_denied_before_the_prompt() {
         prompted += 1;
         crate::agent::ApprovalResponse::Allow
     };
-    let refused =
-        crate::agent::gate_call(&mut call, &tools, Path::new("."), &mut on_approval, &host)
-            .err()
-            .expect("the invalid rewrite must be refused");
+    let refused = crate::agent::gate_call(
+        &mut call,
+        &tools,
+        Path::new("."),
+        &mut on_approval,
+        &host,
+        crate::agent::permission::PermissionMode::Full,
+    )
+    .err()
+    .expect("the invalid rewrite must be refused");
     assert_eq!(refused.kind, crate::providers::ToolError::Denied);
     assert!(
         refused.message.contains("invalid rewritten arguments"),
@@ -1394,9 +1402,15 @@ fn an_ask_rewrite_reaches_the_prompt_and_the_execution_arguments() {
         ));
         crate::agent::ApprovalResponse::Allow
     };
-    let cleared =
-        crate::agent::gate_call(&mut call, &tools, Path::new("."), &mut on_approval, &host)
-            .unwrap_or_else(|refusal| panic!("the valid rewrite is cleared: {}", refusal.message));
+    let cleared = crate::agent::gate_call(
+        &mut call,
+        &tools,
+        Path::new("."),
+        &mut on_approval,
+        &host,
+        crate::agent::permission::PermissionMode::Full,
+    )
+    .unwrap_or_else(|refusal| panic!("the valid rewrite is cleared: {}", refusal.message));
     assert_eq!(
         seen,
         vec![(
@@ -4759,6 +4773,8 @@ fn gated_backend() -> (Arc<GateBackend>, Gate, Gate) {
                 output: 3,
                 cached: 2,
                 cached_write: 0,
+                reasoning: None,
+                cache_reported: true,
             },
         }),
         started,

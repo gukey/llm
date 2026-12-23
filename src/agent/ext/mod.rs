@@ -38,6 +38,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::approval::Tier;
+#[cfg(test)]
+#[allow(unused_imports)] // used by Unix-only test modules
+use super::tools::MAX_BYTES;
 use super::tools::{Tool, ToolOutput};
 use proto::{lossy_lines, reader_loop, writer_loop};
 use script::ScriptTool;

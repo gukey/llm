@@ -2884,6 +2884,7 @@ fn a_delegated_target_prompts_with_its_own_identity() {
             ApprovalResponse::Deny
         },
         &host,
+        crate::agent::permission::PermissionMode::Full,
     );
     let error = result.err().expect("the target ask must not be bypassed");
     assert!(
@@ -2938,6 +2939,7 @@ done
         &dir,
         &mut |_| panic!("a deny must not prompt"),
         &host,
+        crate::agent::permission::PermissionMode::Full,
     );
     let error = result.err().expect("the target deny must be honoured");
     assert!(
