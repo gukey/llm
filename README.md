@@ -1,6 +1,6 @@
 # Yak 自维护增强版
 
-基于原作者 [imjiaoyuan/yak v0.7.0](https://github.com/imjiaoyuan/yak) 开发。本分支是 `gukey/llm` 的独立维护分支，加入了思考强度快捷选择、任务运行期间实时追加指令，以及二进制内置并默认启用的 `providers` 与 `export` 插件。
+基于原作者 [imjiaoyuan/yak v0.7.0](https://github.com/imjiaoyuan/yak) 开发。本分支是 `gukey/llm` 的独立维护分支，加入了思考强度快捷选择、任务运行期间实时追加指令，以及二进制内置并默认启用的 `providers` 与 `export` 插件；修订 7 进一步加入上下文自动压缩与持久化、会话 Token/缓存/费用统计、进程内多 Agent 协同、默认完整授权与可选权限模式及操作审计。
 
 - [main 分支](https://github.com/gukey/llm/tree/main)：同步原作者代码。
 - [llm-yak 分支](https://github.com/gukey/llm/tree/llm-yak)：自维护增强版完整源码。
@@ -8,11 +8,11 @@
 
 ## Windows 下载
 
-**[直接下载 yak.exe（v0.7.0 增强版修订 6）](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.0-6/yak.exe)**
+**[下载 yak.exe（v0.7.0 增强版修订 7，验收后发布）](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.0-7/yak.exe)**
 
-[版本发布说明和 SHA-256 校验文件](https://github.com/gukey/llm/releases/tag/llm-yak-v0.7.0-6)。
+[版本更新说明](docs/版本更新说明-v0.7.0-7.md)；发布后的校验文件与安装包位于 `llm-yak-v0.7.0-7` 发行页。上一稳定版仍可从 `llm-yak-v0.7.0-6` 获取。
 
-下载后，在 CMD 或 PowerShell 中运行 `yak.exe` 即可进入交互模式；`yak --version` 会显示增强版版本号（如 `0.7.0-6`，即上游基线 `0.7.0` + 增强修订号 `6`）。已有配置、会话及插件可以继续使用，插件仍需遵循上游版本的迁移说明。
+下载后，在 CMD 或 PowerShell 中运行 `yak.exe` 即可进入交互模式；`yak --version` 会显示增强版版本号（`0.7.0-7`，即上游基线 `0.7.0` + 增强修订号 `7`）。已有配置、会话及插件可以继续使用，插件仍需遵循上游版本的迁移说明。
 
 增强版更新请使用 `install-llm-yak.ps1`（默认只从本仓库的 `llm-yak-v*` 发行获取，不会用原作者官方版本覆盖增强版）：
 
@@ -76,10 +76,55 @@ RPC 客户端可以通过 `steer` 追加指令，使用 `task_id` 和 `message_i
 
 *实际 Windows 原生控制台运行截图。工具执行期间可在底部选择模型支持的思考强度。*
 
+## 功能三：上下文自动管理与压缩
+
+- **80% 自动触发**：根据模型窗口动态计算可用容量；默认在上下文占用达到窗口 80%（预留 20%）时触发压缩。`agent.compact_buffer` 可改预留（Token 数或百分比），`agent.compact_at_tokens` 可收紧阈值或设 `0` 关闭。
+- **容量识别与保守估算**：依次使用模型级 `context_window`、Provider 选项、内置已知模型目录、Provider 插件 `model_info`（`codex` 以元数据为准）、`agent.context_window`；都没有时按保守的 **64K** 估算窗口工作，并在 `/context` 与底部状态栏用 `~` 明确标出估算。
+- **分层压缩**：先折叠重复工具输出、裁剪超长过期结果、降级旧附件（不调用模型、幂等）；仍超限时再对较早对话做结构化摘要，保留最近约 20K Token 的完整尾部与当前任务上下文。切点只落在安全回合边界，绝不拆散工具调用与工具结果。
+- **核心任务锚点**：无论摘要模型怎么写，核心都会确定性保留并跨多次压缩累积：原始任务目标、后续用户补充/限制、实际成功修改的文件、最近失败/错误；扩展替换摘要时同样附加。
+- **自动恢复**：每次请求前检查，恢复超窗历史也会先压缩；Provider 返回上下文超限（含静默 usage 溢出）时强制压缩并重试当前任务；压缩失败保留原始历史并明确提示。
+- **持久化与可恢复**：自动/手动压缩都会立即把“摘要 + 保留尾部”作为 Summary 开头的回合追加写入线程文件；原始回合仍完整保留在更早的 append-only 记录中。重启或 `/resume` 从摘要继续，不重放已折叠旧回合、不重复压缩。压缩就绪时若后台预摘要仍在运行，会等待并复用该次调用，避免重复付费。
+- **命令**：`/compact [说明]` 立即压缩（可指定要保留的重点）；`/context` 查看当前占用、阈值、容量来源与估算组成。自动压缩仅显示一行：`上下文压缩完成：108.6K → 32.4K，释放 70.2%`。
+
+详见[增强功能使用说明：上下文管理](docs/增强功能使用说明.md#2-上下文管理)。
+
+## 功能四：Token、缓存命中与费用统计
+
+- **统一用量模块**：适配 Anthropic、OpenAI Chat/兼容接口、Responses 与 Provider 插件 usage 帧；统一映射输入、输出、推理、缓存读取、缓存写入与未命中 Token，避免重复计数。
+- **未知不填零**：Provider 未报告推理 Token 显示“未知”，未报告缓存统计显示“不支持”；缓存写入未报告时显示“未知/未报告”，本地估算与 API 实际用量明确区分。
+- **缓存命中率**：按供应商实际字段归一为 `缓存读取 / 输入 Token`；未命中 = 输入 − 缓存读取 − 缓存写入（仅在报告缓存统计时计算）。
+- **会话累计与费用**：按会话持久化在 `usage/<thread>.json`，重启继续累计；`agent.pricing` 支持单表或按模型配置输入/输出/缓存读取/缓存写入单价，未配置时显示未知。
+- **简洁展示**：底部状态栏仅保留 `上下文 ~32.4K/128K · 缓存 92% · Token 186K` 一行核心信息；新增 `/usage` 查看当前模型、累计请求/Token/推理/缓存读写/命中率/未命中/耗时/费用/压缩次数与前后变化。
+- **缓存友好**：系统提示、工具定义及顺序、项目规则保持稳定；缓存锚点/Anthropic 显式断点/`prompt_cache_key`/`cache_ttl` 继续生效；低压力时不改写历史；先做免费裁剪再决定是否摘要，避免频繁压缩导致缓存反复失效。
+
+详见[增强功能使用说明：Token、缓存与费用统计](docs/增强功能使用说明.md#3-token缓存与费用统计)。
+
+## 功能五：轻量级多 Agent 协同
+
+- **主 Agent + 子 Agent**：内置 `subagents` 工具在同一 `yak` 进程的 Rust 工作线程中运行子 Agent，复用同一 Agent 循环、工具和 Provider 适配器；子 Agent 拥有独立上下文，只把最多约 4000 字符的最终摘要返回主会话。简单任务由主 Agent 直接完成，不强制拆分。
+- **调度**：支持串行、并行、`depends_on` 依赖图、单任务超时、取消、失败重试、结果汇总、批次 `token_budget` 与并发上限；默认并发 3、硬上限 8、默认禁止嵌套（`allow_nesting: true` 时也只多一层）。Ctrl+C 取消整个批次。
+- **模型分配**：任务级 `model` > `agent.subagents.models[类型]` > 继承主会话模型；支持内置与 Provider 插件提供的模型类型。默认继承主会话 Provider 配置，不绑定任何厂商。
+- **文件修改冲突控制**：重叠 `write_scope` 的任务串行；`write`/`edit` 按文件占用登记，两个子 Agent 同时写同一文件会被拒绝；可用 `worktree: true` 在独立 Git 工作区/分支隔离开发。`bash` 写入不纳入占用表，会写文件的并行 shell 任务应使用独立 worktree 或互不重叠的范围。
+- **任务追加与 `/next`**：运行中 Enter 补充仍进入当前主任务；`subagents` 批次返回后的下一个安全边界会处理补充并重新评估后续工作；`/next` 保持独立排队。主 Agent 在批次返回（所有子任务到达终态）后才继续最终回答。
+- **界面与恢复**：子任务以 `Agent 1`、`Agent 2`… lane 显示阶段/状态，默认不展开完整输出；`/agents` 查看最近一批任务状态、耗时、Token、目标与结果摘要；任务板持久化到 `agents/<thread>.json`，重启把未完成的 running/pending 标记为 cancelled。
+
+详见[增强功能使用说明：多 Agent 协同](docs/增强功能使用说明.md#4-多-agent-协同)。
+
+## 功能六：默认完整授权、可选权限模式与操作审计
+
+- **默认 `full` 完整授权**：普通读写、命令执行、编译测试、Git 与已配置工具无需逐条审批；不绕过 OS/账户权限、Provider 认证或外部工具自身授权。
+- **可选模式**：`confirm` 对写文件与执行命令确认；`readonly` 只读分析，拒绝写/执行；`/permission` 查看与切换，写入 `config.json` 的 `agent.permission` 并持久化。子 Agent 严格继承主 Agent 的权限上限，`confirm` 子 Agent 无交互确认入口时直接拒绝需要确认的操作；`readonly` 子 Agent 保持只读。
+- **目标校验不打断开发**：所有模式下直接拒绝明显误操作（不弹审批）：写入根目录/盘符根/目录/受保护系统目录（含 `..` 穿越），以及 `rm -rf /`、`~/*`、`$HOME`、盘符根、`Remove-Item -Recurse C:\`、`format`、`mkfs`、`dd of=/dev/...`、`shutdown`/`reboot`/`Stop-Computer` 等不可逆形态；普通 `/tmp/build` 清理不受影响。
+- **可追溯审计**：`write`/`edit`/`bash` 每次调用（含失败与被拒原因）写入私有追加式 `audit/audit.jsonl`，记录时间、工具、层级、cwd、预览、脱敏截断参数、结果、原因与耗时；配置中的 API Key、auth token、常见 Token 形状与 Authorization/x-api-key 等标记自动脱敏；`/permission` 显示审计路径与最近 5 条记录。
+- **已有 gate 插件继续有效**：`approval` 与 `blacklist` 扩展仍是独立的安全层；扩展 `deny` 优先，扩展 `ask` 与核心 `confirm` 合并为一次确认，扩展 `allow` 不能绕过核心 `readonly`/`confirm`。
+
+详见[增强功能使用说明：权限模式与审计](docs/增强功能使用说明.md#5-权限模式安全校验与审计)。
+
 ## 源码与测试
 
 - 基于上游 v0.7.0 源码，保留原有同步 Agent Loop、插件机制和依赖。
-- Rust 单元及集成测试、完整项目 E2E、RPC 追加指令、Windows 原生控制台和 ConPTY 交互、思考强度选择测试通过。短窗口内连续输出 35 行模型内容及 40 行工具日志后，状态行、输入栏和未提交草稿保持正常。
+- 当前增强修订 **7**：新增上下文压缩持久化与锚点、统一 Token/缓存统计、进程内多 Agent、权限模式与审计；详见[版本更新说明](docs/版本更新说明-v0.7.0-7.md)、[测试与回归验证报告](docs/测试报告-v0.7.0-7.md)和[性能对比报告](docs/性能对比-v0.7.0-7.md)。
+- Rust 单元及集成测试、完整项目 E2E、RPC 追加指令、Windows 原生控制台和 ConPTY 交互、思考强度选择测试通过（本轮最终：`cargo test` 739 通过 / 0 失败 / 9 ignored；16 个 Python/原生控制台套件 15 通过、1 个按平台跳过、0 失败）。短窗口内连续输出 35 行模型内容及 40 行工具日志后，状态行、输入栏和未提交草稿保持正常。
 - 回归覆盖自然连续布局（空白会话、短对话、流式逐行推进、到达底部后的滚动、多行输入、窗口缩放、执行期间缩放与手动上滚）、六种状态及配色、无快捷提示的极简底部、重复打开思考强度选择器、旧选择器未关闭时重新补全，以及任务结束后在连续多轮对话中再次补全并生效。
 - 对话级思考强度持久化覆盖：运行中调整、空闲调整、退出后恢复会话沿用原强度，以及全局默认变化时新对话仍使用全局默认。
 - Windows x64 Release 可执行文件已编译。
@@ -207,7 +252,7 @@ yak -a https://example.com/page "summarise this"
 
 The front page ends here. Everything else lives in [`docs/usage.md`](docs/usage.md):
 
-- [The interactive session](docs/usage.md#the-interactive-session): slash commands, tab completion, `!cmd`, interrupting a running task; [inspect context occupancy](docs/usage.md#inspect-context-occupancy) with `/status`
+- [The interactive session](docs/usage.md#the-interactive-session): slash commands, tab completion, `!cmd`, interrupting a running task; [inspect context occupancy](docs/usage.md#inspect-context-occupancy) with `/context` (the optional `status` example still supplies `/status`)
 - [Approvals and the blacklist](docs/usage.md#approvals-and-the-blacklist): the two gate plugins, their modes and rule files
 - [Tools](docs/usage.md#tools): the surviving built-ins and the example-extension tools migrated off the registry
 - [Attachments](docs/usage.md#attachments): files, URLs, stdin, clipboard pastes

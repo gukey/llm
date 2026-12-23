@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Contributor rules and navigation for `yak`, a single-binary, plugin-based LLM harness in Rust: one synchronous agent loop, four built-in tools, an interactive REPL, append-only thread files and out-of-process extensions. Optional surfaces ship in `extensions/`; the core knows their protocol, not their implementation.
+Contributor rules and navigation for `yak`, a single-binary, plugin-based LLM harness in Rust: one synchronous agent loop, four built-in file/shell tools plus the in-process `subagents` coordinator, an interactive REPL, append-only thread files and out-of-process extensions. Optional surfaces ship in `extensions/`; the core knows their protocol, not their implementation.
 
 ## Read on demand
 
@@ -74,7 +74,7 @@ All paths below are relative to `src/`. `core/` takes only what two or more comm
 | `providers/` | generic Anthropic/OpenAI Chat/Responses adapters, data catalog, unified `Msg`/`ToolDef`/`ToolCall` |
 | `core/http.rs` | sync HTTP/SSE, retries and error taxonomy |
 | `core/` | config, threads, event journals, attachments, text, Markdown, paths, private files, tmp |
-| `agent/` | loop, REPL, approval ask UI, compaction, context, names, settings, system prompt |
+| `agent/` | loop, REPL, approval ask UI, compaction (layers, anchors, persistence), context, names, settings, system prompt; `multi.rs` (in-process `subagents` coordinator), `permission.rs` (full/confirm/readonly + target sanity), `audit.rs` (private JSONL trail), `usage.rs` (per-session token/cache/cost accounting) |
 | `agent/session/` | shared task execution across terminal/JSON/RPC, round persistence, replay, attachment budgets and session state |
 | `agent/ext/` | extension discovery, manifests, script tools, resident lifecycle/protocol, required-plugin readiness, the lazy catalog behind `extension_search`/`extension_call`, event hooks, request context, model requests and provider plugins |
 | `agent/tools/` | built-in `read`/`write`/`edit`/`bash`, registry and shared execution helpers |
@@ -116,6 +116,9 @@ The state root is `user_dir()` (`~/.yak` on every platform), relocated by `YAK_U
 | `threads/<ulid>.jsonl` | conversation transcript |
 | `threads/<ulid>.lock` | live writer lock (empty advisory sidecar) |
 | `threads/thread-names.json` | session display names |
+| `usage/<thread>.json` | core session usage sidecar (requests, input/output/reasoning/cache tokens, latency, compaction count/sizes, last model); resumed with the thread |
+| `audit/audit.jsonl` | append-only private audit of `write`/`edit`/`bash` calls (redacted args, outcome, denial/failure reason, duration) |
+| `agents/<thread>.json` | latest sub-agent batch board behind `/agents`; pending/running rows become cancelled after a restart |
 | `events/<ulid>.jsonl` | RPC event journal for replay |
 | `config.json`, `auth.json` | settings and OAuth credentials |
 | `history.jsonl` | REPL history |
