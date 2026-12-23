@@ -1239,7 +1239,9 @@ fn repl_command(
         "/compact" => {
             let focus = (!arg.is_empty()).then_some(arg);
             if let Err(e) = session.compact_manual_with_input(focus, Some(live_input)) {
-                if e.contains("interrupted") {
+                if e == crate::agent::COMPACTION_NO_BENEFIT_NOTICE {
+                    eprintln!("{e}");
+                } else if e.contains("interrupted") {
                     eprintln!("{}", crate::agent::session::compaction_cancelled_notice());
                 } else {
                     eprintln!("{}", crate::agent::session::compaction_failure_notice(&e));
@@ -1317,7 +1319,9 @@ fn repl_command(
                             if let Err(e) = session
                                 .compact_manual_with_input(focus.as_deref(), Some(live_input))
                             {
-                                if e.contains("interrupted") {
+                                if e == crate::agent::COMPACTION_NO_BENEFIT_NOTICE {
+                                    eprintln!("{e}");
+                                } else if e.contains("interrupted") {
                                     eprintln!(
                                         "{}",
                                         crate::agent::session::compaction_cancelled_notice()

@@ -1461,7 +1461,11 @@ fn maybe_compact_with_estimate(
                 }
             }
             // The history is untouched either way: the run continues, but a
-            // session that keeps growing past the trigger has to say why
+            // session that keeps growing past the trigger has to say why.
+            // A non-reducing fold paid for a summary that was deliberately
+            // discarded: bill it, report once, and stop automatic retries for
+            // this run instead of buying the same non-beneficial summary again.
+            Err(reason) if is_no_benefit_reason(&reason) => sink.no_benefit(reason),
             Err(reason) => sink.stalled(reason),
         }
     } else if !compact::should_compact(estimate, trigger) {
@@ -1497,11 +1501,18 @@ pub struct CompactRetry {
     warned: bool,
     failures: u8,
     remaining: u8,
+    /// A fold produced no net reduction for this run: retrying the same
+    /// automatic summarizer would only buy another paid summary, so remain
+    /// inert until a new run starts (manual /compact and overflow recovery
+    /// have their own explicit paths).
+    no_benefit: bool,
 }
 
 impl CompactRetry {
     fn ready(&mut self) -> bool {
-        if self.remaining == 0 {
+        if self.no_benefit {
+            false
+        } else if self.remaining == 0 {
             true
         } else {
             self.remaining -= 1;
@@ -1517,6 +1528,7 @@ impl CompactRetry {
     fn succeeded(&mut self) {
         self.failures = 0;
         self.remaining = 0;
+        self.no_benefit = false;
     }
 }
 
@@ -1543,6 +1555,19 @@ impl StallSink<'_> {
             return;
         }
         self.retry.failed();
+        if !self.retry.warned {
+            self.retry.warned = true;
+            (self.on_update)(AgentUpdate::CompactStalled { reason });
+        }
+    }
+
+    /// A summary was produced and billed but did not shrink the context.
+    /// Report the reason once and stop automatic retries for this run.
+    fn no_benefit(&mut self, reason: String) {
+        if crate::core::http::interrupted() {
+            return;
+        }
+        self.retry.no_benefit = true;
         if !self.retry.warned {
             self.retry.warned = true;
             (self.on_update)(AgentUpdate::CompactStalled { reason });
@@ -1661,7 +1686,7 @@ fn compact_now(
                 preserved.push(anchors);
             }
             let summary = compact::append_preserved(summary, &preserved);
-            apply_replacement(
+            return apply_replacement(
                 history,
                 cut,
                 summary,
@@ -1671,7 +1696,6 @@ fn compact_now(
                 on_update,
                 ch.skip_round,
             );
-            return Ok(());
         }
     }
     let Some(mut cut) = cut else {
@@ -1758,11 +1782,18 @@ fn compact_now(
     let before_tokens =
         compact::estimate_request_tokens(history, after.usage_marker, None, request_overhead);
     let summary = compact::append_preserved(summary, &preserved);
+    let after_tokens = folded_request_tokens(history, cut, &summary, request_overhead);
+    if after_tokens >= before_tokens {
+        // The summarizer spent real API usage, so book it as an unapplied
+        // summary, then refuse to replace the history: a "successful" fold
+        // that is equal or larger is not a successful fold.
+        emit_unapplied_usage(summary_usage, on_update);
+        return Err(no_benefit_reason(before_tokens, after_tokens));
+    }
     let tail = history.split_off(cut);
     history.clear();
     history.push(Msg::Summary { text: summary });
     history.extend(tail);
-    let after_tokens = compact::estimate_request_tokens(history, None, None, request_overhead);
     on_update(AgentUpdate::Compacted {
         removed: cut,
         usage: summary_usage,
@@ -1793,14 +1824,21 @@ fn apply_replacement(
     after: &mut AfterTurn,
     on_update: &mut dyn FnMut(AgentUpdate),
     skip_round: &mut bool,
-) {
+) -> Result<(), String> {
     let before_tokens =
         compact::estimate_request_tokens(history, after.usage_marker, None, request_overhead);
+    let after_tokens = folded_request_tokens(history, cut, &summary, request_overhead);
+    if after_tokens >= before_tokens {
+        // The extension supplied the text (no model call of its own, but a
+        // background summary may have been spent); bill any usage and keep
+        // the original history.
+        emit_unapplied_usage(usage, on_update);
+        return Err(no_benefit_reason(before_tokens, after_tokens));
+    }
     let tail = history.split_off(cut);
     history.clear();
     history.push(Msg::Summary { text: summary });
     history.extend(tail);
-    let after_tokens = compact::estimate_request_tokens(history, None, None, request_overhead);
     *skip_round = true;
     on_update(AgentUpdate::Compacted {
         removed: cut,
@@ -1811,6 +1849,7 @@ fn apply_replacement(
     after.usage_marker = None;
     after.cache_stable = None;
     after.compacted = true;
+    Ok(())
 }
 
 /// Add one usage report onto an optional accumulator.
@@ -1822,6 +1861,33 @@ fn merge_usage(total: &mut Option<Usage>, usage: Option<Usage>) {
         Some(existing) => existing.add(usage),
         None => *total = Some(usage),
     }
+}
+
+/// User-facing manual `/compact` result when the summary would not reduce the
+/// request estimate. The original history stays untouched; any summarizer
+/// usage was already emitted as a billing-only `Compacted`.
+pub const COMPACTION_NO_BENEFIT_NOTICE: &str = "当前上下文无需压缩";
+
+const NO_BENEFIT_PREFIX: &str = "压缩无收益：";
+
+fn no_benefit_reason(before: u64, after: u64) -> String {
+    format!("{NO_BENEFIT_PREFIX}压缩前 {before} → 压缩后 {after} Token，未减少上下文")
+}
+
+fn is_no_benefit_reason(reason: &str) -> bool {
+    reason.starts_with(NO_BENEFIT_PREFIX)
+}
+
+/// Estimate the request after replacing `history[..cut]` by a summary,
+/// without touching the live history. Keeping the candidate computation
+/// separate is what lets every fold reject a non-reducing summary first.
+fn folded_request_tokens(history: &[Msg], cut: usize, summary: &str, request_overhead: u64) -> u64 {
+    let mut candidate = Vec::with_capacity(history.len().saturating_sub(cut) + 1);
+    candidate.push(Msg::Summary {
+        text: summary.to_string(),
+    });
+    candidate.extend_from_slice(&history[cut..]);
+    compact::estimate_request_tokens(&candidate, None, None, request_overhead)
 }
 
 /// Record usage from a finished background summary that was never applied.
@@ -1882,7 +1948,7 @@ pub fn compact_manual_with_overhead(
     let before = history.len();
     let mut background = compact::BackgroundSummary::new();
     (on_update)(AgentUpdate::Compacting);
-    compact_now(
+    if let Err(reason) = compact_now(
         model,
         history,
         cfg,
@@ -1892,7 +1958,12 @@ pub fn compact_manual_with_overhead(
         on_update,
         &mut ch,
         &mut background,
-    )?;
+    ) {
+        if is_no_benefit_reason(&reason) {
+            return Err(COMPACTION_NO_BENEFIT_NOTICE.to_string());
+        }
+        return Err(reason);
+    }
     if !after.compacted {
         return Err("nothing to compact (already compacted or no foldable history)".to_string());
     }
@@ -1963,7 +2034,11 @@ fn force_compact(
             if let Some(unanswered) = held_unanswered {
                 history.push(unanswered);
             }
-            sink.stalled(reason);
+            if is_no_benefit_reason(&reason) {
+                sink.no_benefit(reason);
+            } else {
+                sink.stalled(reason);
+            }
             false
         }
     }

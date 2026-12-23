@@ -990,7 +990,10 @@ fn a_refused_prompt_forces_a_compaction_and_the_round_is_retried() {
             tools: &tools,
             prompt: "go",
             attachments: vec![],
-            seed: vec![Msg::user("the long task"), Msg::user("more")],
+            seed: vec![
+                Msg::user(format!("the long task {}", "x".repeat(20_000))),
+                Msg::user("more"),
+            ],
             opts: &opts,
         },
         deny_callbacks(),
@@ -1061,7 +1064,10 @@ fn a_known_window_compacts_before_the_first_request() {
             tools: &tools,
             prompt: "go",
             attachments: vec![],
-            seed: vec![Msg::user("the task"), Msg::user("x".repeat(20_000))],
+            seed: vec![
+                Msg::user(format!("the task {}", "x".repeat(20_000))),
+                Msg::user("recent note"),
+            ],
             opts: &opts,
         },
         deny_callbacks(),
@@ -1130,7 +1136,10 @@ fn automatic_compaction_persists_a_summary_first_snapshot() {
             tools: &tools,
             prompt: "go",
             attachments: vec![],
-            seed: vec![Msg::user("the task"), Msg::user("x".repeat(20_000))],
+            seed: vec![
+                Msg::user(format!("the task {}", "x".repeat(20_000))),
+                Msg::user("recent note"),
+            ],
             opts: &opts,
         },
         RunCallbacks {
@@ -1289,7 +1298,10 @@ fn background_compaction_summary_is_reused_when_due() {
             tools: &tools,
             prompt: "go",
             attachments: vec![],
-            seed: vec![Msg::user("old task"), Msg::user("x".repeat(33_600))],
+            seed: vec![
+                Msg::user(format!("old task {}", "x".repeat(33_600))),
+                Msg::user("recent note"),
+            ],
             opts: &opts,
         },
         deny_callbacks(),
@@ -1959,7 +1971,10 @@ fn manual_compaction_folds_the_seed_with_the_focus() {
         buffer: None,
         background: false,
     };
-    let mut history = vec![Msg::user("the task"), Msg::user("x".repeat(20))];
+    let mut history = vec![
+        Msg::user(format!("the task {}", "x".repeat(4_000))),
+        Msg::user("x".repeat(20)),
+    ];
     let mut updates = Vec::new();
     {
         let mut push = |u: AgentUpdate| updates.push(u);
@@ -2062,8 +2077,8 @@ fn manual_compaction_folds_a_history_smaller_than_the_recent_tail_budget() {
         background: false,
     };
     let mut history = vec![
-        Msg::user("the task"),
-        Msg::assistant("done"),
+        Msg::user("the task details ".repeat(200)),
+        Msg::assistant("done with extensive details ".repeat(200)),
         Msg::user("follow-up"),
     ];
     let removed = crate::agent::compact_manual(
@@ -4175,8 +4190,10 @@ fn non_reducing_successful_fold_does_not_reset_cooldown() {
         move |_model, input, on_event| {
             assert!(is_summary_call(input));
             summary_calls.fetch_add(1, Ordering::SeqCst);
-            let huge = "s".repeat(12_000);
-            for event in summary_done(compact_usage(100, 50), &huge) {
+            // Smaller than the dropped prefix (so the fold is applied) but the
+            // kept tail plus this summary still exceeds the 1k trigger.
+            let verbose = "summary ".repeat(100);
+            for event in summary_done(compact_usage(100, 50), &verbose) {
                 on_event(event);
             }
             Ok(())
@@ -4188,8 +4205,9 @@ fn non_reducing_successful_fold_does_not_reset_cooldown() {
         buffer: None,
         background: false,
     };
-    // The kept tail plus the oversized summary still exceed the 1k trigger.
-    let mut history = vec![Msg::user("x".repeat(400)), Msg::user("y".repeat(4_000))];
+    // The fold reduces the request (big prefix -> short summary) yet the kept
+    // tail plus the summary still exceeds the 1k trigger.
+    let mut history = vec![Msg::user("x".repeat(8_000)), Msg::user("y".repeat(4_000))];
     let mut retry = CompactRetry::default();
     let mut no_skip = false;
     let mut background = compact::BackgroundSummary::new();
@@ -4441,5 +4459,241 @@ fn empty_extension_summary_falls_back_to_builtin_fold() {
         matches!(history.first(), Some(Msg::Summary { text }) if text.contains("BUILTIN SUMMARY")),
         "the built-in summary replaced the prefix: {:?}",
         history.first()
+    );
+}
+
+/// A long summary that does not shrink the request must never replace the
+/// history from a manual `/compact`; its API usage is still booked once and
+/// the user gets the dedicated "no need" message.
+#[test]
+fn manual_compaction_without_reduction_keeps_history_and_bills_summary_usage() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let summary_calls = Arc::new(AtomicUsize::new(0));
+    let calls = summary_calls.clone();
+    let model = scripted_model(None, move |_model, input, on_event| {
+        assert!(
+            is_summary_call(input),
+            "manual compaction calls the summarizer"
+        );
+        calls.fetch_add(1, Ordering::SeqCst);
+        let verbose = "这是一个故意冗长且不会减少上下文的摘要 ".repeat(300);
+        for event in summary_done(compact_usage(50, 400), &verbose) {
+            on_event(event);
+        }
+        Ok(())
+    });
+    let cfg = compact::CompactConfig {
+        trigger_tokens: None,
+        keep_recent_tokens: 0,
+        buffer: None,
+        background: false,
+    };
+    let original = vec![Msg::user("a"), Msg::user("b")];
+    let mut history = original.clone();
+    let mut updates = Vec::new();
+    let err =
+        crate::agent::compact_manual(&model, &mut history, &cfg, None, &test_opts(), &mut |u| {
+            updates.push(u)
+        })
+        .expect_err("a verbose summary is not a useful compact");
+    assert_eq!(err, crate::agent::COMPACTION_NO_BENEFIT_NOTICE);
+    assert_eq!(history, original, "the original history stays unchanged");
+    assert_eq!(summary_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        updates.iter().any(|u| matches!(
+            u,
+            AgentUpdate::Compacted {
+                removed: 0,
+                usage: Some(usage),
+                ..
+            } if usage.input == 50 && usage.output == 400
+        )),
+        "the summary API usage is still booked when the result is rejected"
+    );
+}
+
+/// An automatic fold that would be equal or larger is rejected before the
+/// rewrite, the paid summary is booked once, and the run disables further
+/// automatic compaction attempts instead of summarising the same context
+/// repeatedly.
+#[test]
+fn automatic_compaction_without_reduction_keeps_history_bills_once_and_stops_retrying() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let summary_calls = Arc::new(AtomicUsize::new(0));
+    let main_calls = Arc::new(AtomicUsize::new(0));
+    let summaries = summary_calls.clone();
+    let mains = main_calls.clone();
+    let model = scripted_model(Some(100), move |_model, input, on_event| {
+        if is_summary_call(input) {
+            summaries.fetch_add(1, Ordering::SeqCst);
+            let verbose = "这是一个故意冗长且不会减少上下文的自动摘要 ".repeat(400);
+            for event in summary_done(compact_usage(50, 400), &verbose) {
+                on_event(event);
+            }
+        } else {
+            mains.fetch_add(1, Ordering::SeqCst);
+            on_event(crate::core::http::Event::Delta("ok".into()));
+            on_event(crate::core::http::Event::Done {
+                usage: Some(compact_usage(10, 1)),
+                stop: crate::core::http::StopReason::Stop,
+            });
+        }
+        Ok(())
+    });
+    let mut opts = test_opts();
+    opts.compact = Some(compact::CompactConfig {
+        trigger_tokens: None,
+        keep_recent_tokens: 0,
+        buffer: None,
+        background: false,
+    });
+    let tools: Vec<Box<dyn tools::Tool>> = vec![];
+    let mut updates = Vec::new();
+    let mut on_update = |u: AgentUpdate| updates.push(u);
+    let outcome = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &tools,
+            prompt: "go",
+            attachments: vec![],
+            seed: vec![
+                Msg::user(format!("context seed {}", "x".repeat(4_000))),
+                Msg::user("recent note"),
+            ],
+            opts: &opts,
+        },
+        RunCallbacks {
+            on_update: &mut on_update,
+            on_round_start: &mut || {},
+            on_round_end: &mut |_, _| {},
+            on_approval: &mut |_| ApprovalResponse::Deny,
+            steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
+        },
+    )
+    .expect("the non-beneficial fold is skipped without failing the task");
+    assert_eq!(outcome.final_text, "ok");
+    assert_eq!(main_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        summary_calls.load(Ordering::SeqCst),
+        1,
+        "a non-reducing automatic fold must not be retried in the same run"
+    );
+    assert!(
+        matches!(outcome.history.first(), Some(Msg::User { text, .. }) if text.starts_with("context seed")),
+        "the original prefix must not be replaced"
+    );
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|u| matches!(
+                u,
+                AgentUpdate::Compacted {
+                    removed: 0,
+                    usage: Some(usage),
+                    ..
+                } if usage.input == 50 && usage.output == 400
+            ))
+            .count(),
+        1,
+        "the rejected summary's usage is booked exactly once"
+    );
+    let stalls: Vec<_> = updates
+        .iter()
+        .filter_map(|u| match u {
+            AgentUpdate::CompactStalled { reason } => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stalls.len(), 1, "the reason is reported once per run");
+    assert!(stalls[0].contains("压缩无收益"), "{}", stalls[0]);
+}
+
+/// Silent overflow asks for a forced fold; when that fold has no benefit the
+/// original history is restored, the reason is reported once and the run stops
+/// instead of retrying forever.
+#[test]
+fn overflow_without_a_beneficial_fold_reports_reason_and_does_not_retry_forever() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let summary_calls = Arc::new(AtomicUsize::new(0));
+    let main_calls = Arc::new(AtomicUsize::new(0));
+    let summaries = summary_calls.clone();
+    let mains = main_calls.clone();
+    let model = scripted_model(Some(100), move |_model, input, on_event| {
+        if is_summary_call(input) {
+            summaries.fetch_add(1, Ordering::SeqCst);
+            let verbose = "这是一个故意冗长且不能解决溢出的摘要 ".repeat(500);
+            for event in summary_done(compact_usage(50, 400), &verbose) {
+                on_event(event);
+            }
+        } else {
+            mains.fetch_add(1, Ordering::SeqCst);
+            on_event(crate::core::http::Event::Delta("done".into()));
+            on_event(crate::core::http::Event::Done {
+                usage: Some(compact_usage(500, 5)),
+                stop: crate::core::http::StopReason::Stop,
+            });
+        }
+        Ok(())
+    });
+    let mut opts = test_opts();
+    opts.compact = Some(compact::CompactConfig {
+        trigger_tokens: Some(64_000),
+        keep_recent_tokens: 0,
+        buffer: None,
+        background: false,
+    });
+    let tools: Vec<Box<dyn tools::Tool>> = vec![];
+    let mut updates = Vec::new();
+    let mut on_update = |u: AgentUpdate| updates.push(u);
+    let outcome = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &tools,
+            prompt: "go",
+            attachments: vec![],
+            seed: vec![Msg::user("small task"), Msg::user("more")],
+            opts: &opts,
+        },
+        RunCallbacks {
+            on_update: &mut on_update,
+            on_round_start: &mut || {},
+            on_round_end: &mut |_, _| {},
+            on_approval: &mut |_| ApprovalResponse::Deny,
+            steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
+        },
+    )
+    .expect("overflow recovery gives up loudly instead of spinning");
+    assert_eq!(outcome.final_text, "done");
+    assert_eq!(main_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        summary_calls.load(Ordering::SeqCst),
+        1,
+        "a non-reducing overflow fold is attempted once, not in a loop"
+    );
+    assert!(
+        matches!(outcome.history.first(), Some(Msg::User { text, .. }) if text == "small task")
+    );
+    assert!(updates.iter().any(|u| matches!(
+        u,
+        AgentUpdate::Compacted {
+            removed: 0,
+            usage: Some(usage),
+            ..
+        } if usage.input == 50 && usage.output == 400
+    )));
+    assert!(
+        updates.iter().any(|u| matches!(
+            u,
+            AgentUpdate::CompactStalled { reason } if reason.contains("压缩无收益")
+        )),
+        "the overflow fold reports why it could not help"
     );
 }
