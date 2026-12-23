@@ -266,13 +266,15 @@ fn tight_session(seed: Vec<Msg>) -> Session {
         context_marker: None,
         branch_parent: None,
         thinking: None,
-        extensions: test_extensions().clone(),
+        extensions: crate::agent::ext::Extensions::empty(),
         usage: crate::core::http::Usage::default(),
         last_usage: None,
         json: false,
         unattended_allow: false,
         persist_error: None,
         last_turn: None,
+        permission: crate::agent::permission::PermissionMode::Full,
+        usage_stats: Default::default(),
     }
 }
 
@@ -626,6 +628,8 @@ impl crate::providers::ProviderBackend for HelperAccountingBackend {
                 output: 0,
                 cached: 0,
                 cached_write: 0,
+                reasoning: None,
+                cache_reported: false,
             }));
             on_event(Event::Usage(self.helper_usage));
             on_event(Event::Delta("helper answer".into()));
@@ -777,12 +781,16 @@ fn helper_usage_is_billed_once_and_enforced_by_max_tokens() {
         output: 10,
         cached: 5,
         cached_write: 2,
+        reasoning: None,
+        cache_reported: false,
     };
     let main_usage = crate::core::http::Usage {
         input: 20,
         output: 5,
         cached: 3,
         cached_write: 1,
+        reasoning: None,
+        cache_reported: false,
     };
     let backend = std::sync::Arc::new(HelperAccountingBackend {
         helper_usage,
@@ -873,12 +881,16 @@ fn failed_helper_partial_usage_is_billed_once() {
         output: 4,
         cached: 2,
         cached_write: 1,
+        reasoning: None,
+        cache_reported: false,
     };
     let main_usage = crate::core::http::Usage {
         input: 20,
         output: 5,
         cached: 3,
         cached_write: 0,
+        reasoning: None,
+        cache_reported: false,
     };
     let backend = std::sync::Arc::new(HelperAccountingBackend {
         helper_usage,
@@ -975,12 +987,16 @@ fn late_idle_helper_completion_is_billed_once_at_the_next_boundary() {
         output: 7,
         cached: 4,
         cached_write: 3,
+        reasoning: None,
+        cache_reported: false,
     };
     let main_usage = crate::core::http::Usage {
         input: 11,
         output: 2,
         cached: 1,
         cached_write: 0,
+        reasoning: None,
+        cache_reported: false,
     };
     let backend = std::sync::Arc::new(HelperAccountingBackend {
         helper_usage,
@@ -1153,12 +1169,16 @@ fn manual_compaction_helper_usage_is_billed_persisted_and_resumed_once() {
         output: 6,
         cached: 4,
         cached_write: 2,
+        reasoning: None,
+        cache_reported: false,
     };
     let main_usage = crate::core::http::Usage {
         input: 99,
         output: 99,
         cached: 0,
         cached_write: 0,
+        reasoning: None,
+        cache_reported: false,
     };
     let backend = std::sync::Arc::new(HelperAccountingBackend {
         helper_usage,
@@ -1241,12 +1261,16 @@ fn manual_compaction_failed_helper_and_fallback_usage_are_both_billed_once() {
         output: 3,
         cached: 2,
         cached_write: 1,
+        reasoning: None,
+        cache_reported: false,
     };
     let main_usage = crate::core::http::Usage {
         input: 20,
         output: 5,
         cached: 3,
         cached_write: 0,
+        reasoning: None,
+        cache_reported: false,
     };
     let backend = std::sync::Arc::new(HelperAccountingBackend {
         helper_usage,
@@ -1374,7 +1398,7 @@ fn a_multi_round_task_persists_one_line_per_round_and_resumes_whole() {
         seed: Vec::new(),
         branch_parent: None,
         thinking: None,
-        extensions: test_extensions().clone(),
+        extensions: crate::agent::ext::Extensions::empty(),
         usage: crate::core::http::Usage::default(),
         last_usage: None,
         // the --json driver: identical loop and persistence, without the
@@ -1383,6 +1407,8 @@ fn a_multi_round_task_persists_one_line_per_round_and_resumes_whole() {
         unattended_allow: false,
         persist_error: None,
         last_turn: None,
+        permission: crate::agent::permission::PermissionMode::Full,
+        usage_stats: Default::default(),
     };
     let (_outcome, _) = session
         .run_task("list the files", vec![])
@@ -1511,6 +1537,8 @@ done
         unattended_allow: false,
         persist_error: None,
         last_turn: None,
+        permission: crate::agent::permission::PermissionMode::Full,
+        usage_stats: Default::default(),
     };
     session.tools = crate::agent::tools::builtin_tools();
     session
@@ -1895,13 +1923,15 @@ fn a_failed_round_persists_its_tool_rounds() {
         seed: Vec::new(),
         branch_parent: None,
         thinking: None,
-        extensions: test_extensions().clone(),
+        extensions: crate::agent::ext::Extensions::empty(),
         usage: crate::core::http::Usage::default(),
         last_usage: None,
         json: false,
         unattended_allow: false,
         persist_error: None,
         last_turn: None,
+        permission: crate::agent::permission::PermissionMode::Full,
+        usage_stats: Default::default(),
         context_marker: None,
     };
     let history = vec![
@@ -1977,13 +2007,15 @@ fn a_persist_failure_is_kept_visible() {
         seed: Vec::new(),
         branch_parent: None,
         thinking: None,
-        extensions: test_extensions().clone(),
+        extensions: crate::agent::ext::Extensions::empty(),
         usage: crate::core::http::Usage::default(),
         last_usage: None,
         json: false,
         unattended_allow: false,
         persist_error: None,
         last_turn: None,
+        permission: crate::agent::permission::PermissionMode::Full,
+        usage_stats: Default::default(),
         context_marker: None,
     };
     // a store whose directory vanishes after opening: append_turn cannot
@@ -2306,6 +2338,8 @@ fn a_replayed_thread_sums_the_usage_it_holds() {
             output: 15,
             cached: 125,
             cached_write: 20,
+            reasoning: None,
+            cache_reported: true,
         }
     );
     assert_eq!(rebuilt.usage.cache_percent(), 83);
@@ -2565,6 +2599,8 @@ fn json_events_name_every_update() {
                     output: 2,
                     cached: 8,
                     cached_write: 1,
+                    reasoning: None,
+                    cache_reported: false,
                 }),
             },
             json!({"type": "turn_end", "usage":
@@ -2580,8 +2616,11 @@ fn json_events_name_every_update() {
             AgentUpdate::Compacted {
                 removed: 12,
                 usage: None,
+                before_tokens: 0,
+                after_tokens: 0,
             },
-            json!({"type": "compacted", "removed": 12, "usage": null}),
+            json!({"type": "compacted", "removed": 12, "usage": null,
+                    "before_tokens": 0, "after_tokens": 0}),
         ),
         (
             AgentUpdate::Compacted {
@@ -2591,10 +2630,15 @@ fn json_events_name_every_update() {
                     output: 2,
                     cached: 8,
                     cached_write: 1,
+                    reasoning: None,
+                    cache_reported: false,
                 }),
+                before_tokens: 0,
+                after_tokens: 0,
             },
             json!({"type": "compacted", "removed": 3, "usage":
-                    {"input": 10, "output": 2, "cached": 8, "cached_write": 1}}),
+                    {"input": 10, "output": 2, "cached": 8, "cached_write": 1},
+                    "before_tokens": 0, "after_tokens": 0}),
         ),
         (
             AgentUpdate::CompactStalled {
@@ -2784,6 +2828,7 @@ fn the_agent_options_carry_the_configured_run_caps() {
         "cache-key",
         None,
         None,
+        crate::agent::permission::PermissionMode::Full,
     );
     assert_eq!(opts.max_rounds, Some(7));
     assert_eq!(opts.max_tokens, Some(9_000));

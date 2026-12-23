@@ -44,6 +44,9 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
     let root = crate::core::config::read_root_or_die();
     let settings = crate::agent::settings::from_value(&root);
     settings.validate()?;
+    let permission = crate::agent::permission::PermissionMode::from_config(&root)?;
+    // validate agent.subagents at load: a wrong value fails loudly here
+    crate::agent::multi::SubAgentConfig::from_root(&root)?;
     let config = crate::core::config::from_root(&root);
 
     // attachments: -a path|URL|- ride the first task
@@ -254,6 +257,11 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
     extensions.set_required()?;
     if let Some(model) = model.as_mut() {
         extensions.attach_model_provider(model)?;
+        // manual capacity override (agent.context_window) when neither the
+        // per-model option, provider metadata nor the catalog knows it
+        if model.context_window.is_none() {
+            model.context_window = settings.context_window;
+        }
         if requested_thinking
             .as_deref()
             .is_some_and(|level| !matches!(level, "off" | "default"))
@@ -285,6 +293,11 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         conv_system.as_deref(),
         &extensions.system_sections(),
     );
+    let usage_dir = crate::agent::usage::dir_for_store(store.as_ref());
+    let usage_stats = conversation_id
+        .as_deref()
+        .map(|cid| crate::agent::usage::load_in(&usage_dir, cid))
+        .unwrap_or_default();
 
     let mut session = crate::agent::session::Session {
         max_request_bytes,
@@ -320,6 +333,8 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         json: matches!(mode, Mode::Json | Mode::Rpc),
         persist_error: None,
         last_turn: None,
+        permission,
+        usage_stats,
     };
 
     // a resumed or forked conversation has a writer identity now: claim it

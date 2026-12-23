@@ -1,5 +1,4 @@
 use super::*;
-use crate::agent::ext::Extensions;
 use serde_json::json;
 
 /// A continuation names the anchor for its first request; an anchor the
@@ -115,6 +114,8 @@ fn a_stalled_compaction_is_reported_once() {
             output: 0,
             cached: 0,
             cached_write: 0,
+            reasoning: None,
+            cache_reported: false,
         },
     ));
     let mut history = vec![Msg::user("the task"), Msg::user("more")];
@@ -218,6 +219,7 @@ fn a_capped_keep_window_still_notifies_the_compaction_extension() {
     let mut after = AfterTurn {
         usage_marker: None,
         cache_stable: Some(2),
+        compacted: false,
     };
     let mut skip_round = false;
     compact_now(
@@ -225,6 +227,7 @@ fn a_capped_keep_window_still_notifies_the_compaction_extension() {
         &mut history,
         &cfg,
         1_000,
+        0,
         &mut after,
         &mut |_| {},
         &mut CompactHooks {
@@ -268,6 +271,7 @@ fn forced_compaction_bypasses_and_resets_the_automatic_cooldown() {
             buffer: None,
             background: false,
         },
+        0,
         &mut marker,
         &mut cache,
         &mut StallSink::new(&mut retry, &mut update),
@@ -317,6 +321,7 @@ fn compaction_preservation_observes_the_actual_builtin_cut() {
     let mut after = AfterTurn {
         usage_marker: None,
         cache_stable: None,
+        compacted: false,
     };
     let mut skip = false;
     compact_now(
@@ -324,6 +329,7 @@ fn compaction_preservation_observes_the_actual_builtin_cut() {
         &mut history,
         &cfg,
         1_000,
+        0,
         &mut after,
         &mut |_| {},
         &mut CompactHooks {
@@ -379,6 +385,7 @@ fn test_opts() -> AgentOptions<'static> {
         cache_key: None,
         cache_anchor: None,
         cache_ttl: None,
+        permission: crate::agent::permission::PermissionMode::Full,
     }
 }
 
@@ -1025,7 +1032,7 @@ fn a_known_window_compacts_before_the_first_request() {
             );
             let _ = c.write_all(
                 format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
                     body.len()
                 )
                 .as_bytes(),
@@ -1070,6 +1077,89 @@ fn a_known_window_compacts_before_the_first_request() {
     assert_eq!(outcome.final_text, "ok");
 }
 
+/// An automatic pre-request fold must be persisted as a summary-first turn of
+/// its own, before the following round writes its new messages; otherwise a
+/// resumed thread replays the dropped turns and loses the summary.
+#[test]
+fn automatic_compaction_persists_a_summary_first_snapshot() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits2 = hits.clone();
+    let server = std::thread::spawn(move || {
+        use std::io::Write as _;
+        for conn in listener.incoming().flatten() {
+            let n = hits2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut c = conn;
+            read_request(&mut c);
+            let content = if n == 0 { "compressed" } else { "ok" };
+            let body = format!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{content}\"}}}}]}}\n\n\
+                 data: [DONE]\n\n"
+            );
+            let _ = c.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    let mut model = mock_model(port);
+    model.context_window = Some(5_000);
+    let tools: Vec<Box<dyn tools::Tool>> = vec![];
+    let mut opts = test_opts();
+    opts.compact = Some(compact::CompactConfig {
+        trigger_tokens: Some(64_000),
+        keep_recent_tokens: 0,
+        buffer: None,
+        background: false,
+    });
+    let mut rounds: Vec<Vec<Msg>> = Vec::new();
+    let mut on_round_end = |messages: &[Msg], _: Option<Usage>| {
+        rounds.push(messages.to_vec());
+    };
+    let mut on_update = |_| {};
+    let outcome = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &tools,
+            prompt: "go",
+            attachments: vec![],
+            seed: vec![Msg::user("the task"), Msg::user("x".repeat(20_000))],
+            opts: &opts,
+        },
+        RunCallbacks {
+            on_update: &mut on_update,
+            on_round_start: &mut || {},
+            on_round_end: &mut on_round_end,
+            on_approval: &mut |_| ApprovalResponse::Deny,
+            steer: &mut |_| SteerResult::Empty,
+            take_effort: None,
+        },
+    )
+    .expect("the pre-request compaction must succeed");
+    drop(server);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let snapshot = rounds.first().expect("the fold snaphot is persisted first");
+    assert!(
+        matches!(snapshot.first(), Some(Msg::Summary { .. })),
+        "the first persisted turn after a fold opens with the summary: {:?}",
+        snapshot.first()
+    );
+    assert!(
+        rounds.iter().any(|turn| turn
+            .iter()
+            .any(|m| matches!(m, Msg::Assistant { text, .. } if text == "ok"))),
+        "the following answer round is persisted too"
+    );
+    assert!(
+        matches!(outcome.history.first(), Some(Msg::Summary { .. })),
+        "the in-memory history keeps the same summary at its head"
+    );
+}
+
 /// Background pre-summary starts before the trigger and is reused at the
 /// compaction check, so the next model round does not wait for another
 /// summarizer request.
@@ -1098,6 +1188,9 @@ fn background_compaction_summary_is_reused_when_due() {
                 }
                 Err(_) => break,
             };
+            // Windows accepted sockets can inherit non-blocking mode from
+            // the listener; the request reader below expects blocking reads.
+            c.set_nonblocking(false).unwrap();
             let summaries = summaries2.clone();
             let mains = mains2.clone();
             let summaries_done = summaries_done2.clone();
@@ -1178,7 +1271,7 @@ fn background_compaction_summary_is_reused_when_due() {
         }
     });
     let mut model = mock_model(port);
-    model.context_window = Some(10_000);
+    model.context_window = Some(10_625);
     let tools: Vec<Box<dyn tools::Tool>> = vec![Box::new(CapProbeTool)];
     let mut opts = test_opts();
     opts.compact = Some(compact::CompactConfig {
@@ -1209,7 +1302,7 @@ fn background_compaction_summary_is_reused_when_due() {
     );
     assert_eq!(mains.load(Ordering::SeqCst), 2);
     assert!(
-        matches!(outcome.history.first(), Some(Msg::Summary { text }) if text == "SUMMARY"),
+        matches!(outcome.history.first(), Some(Msg::Summary { text }) if text.starts_with("SUMMARY")),
         "{:?}",
         outcome.history.first()
     );
@@ -1565,6 +1658,8 @@ fn the_usage_marker_total_reaches_the_compaction_gate() {
             output: 0,
             cached: 0,
             cached_write: 0,
+            reasoning: None,
+            cache_reported: false,
         },
     ));
     let used = compact::estimate_tokens(&history, marker);
@@ -1924,6 +2019,105 @@ fn manual_compaction_refuses_an_already_compacted_seed() {
         err,
         "no turn boundary can be dropped without orphaning a tool result"
     );
+}
+
+/// One summarizer request, answering with a fixed summary; the caller joins
+/// the handle after the fold.
+fn one_shot_summary_server(summary: &'static str) -> (u16, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        use std::io::Write as _;
+        let (mut c, _) = listener.accept().unwrap();
+        read_request(&mut c);
+        let chunk = json!({"choices":[{"index":0,"delta":{"content": summary}}]});
+        let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        let _ = c.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        );
+    });
+    (port, handle)
+}
+
+/// The default recent-tail budget is 20k tokens. A small session must still
+/// fold on `/compact` (or overflow) by relaxing the keep threshold, instead of
+/// failing with "no turn boundary".
+#[test]
+fn manual_compaction_folds_a_history_smaller_than_the_recent_tail_budget() {
+    let (port, server) = one_shot_summary_server("short summary");
+    let cfg = compact::CompactConfig {
+        trigger_tokens: None,
+        keep_recent_tokens: 20_000,
+        buffer: None,
+        background: false,
+    };
+    let mut history = vec![
+        Msg::user("the task"),
+        Msg::assistant("done"),
+        Msg::user("follow-up"),
+    ];
+    let removed = crate::agent::compact_manual(
+        &mock_model(port),
+        &mut history,
+        &cfg,
+        None,
+        &test_opts(),
+        &mut |_| {},
+    )
+    .expect("a small history still folds");
+    server.join().unwrap();
+    assert!(removed >= 1);
+    assert!(
+        matches!(history.first(), Some(Msg::Summary { text }) if text.contains("short summary")),
+        "{:?}",
+        history.first()
+    );
+    assert!(
+        matches!(history.last(), Some(Msg::User { text, .. }) if text == "follow-up"),
+        "the latest request stays as the kept tail"
+    );
+}
+
+/// `[old Summary, huge user message, small assistant]`: the strict keep-budget
+/// cut lands at index 1 (dropping only the old summary), but a deeper safe cut
+/// exists. The fold must use it rather than stall as "already compacted".
+#[test]
+fn compaction_uses_a_deeper_cut_when_the_strict_cut_would_only_drop_the_old_summary() {
+    let (port, server) = one_shot_summary_server("deeper summary");
+    let cfg = compact::CompactConfig {
+        trigger_tokens: None,
+        keep_recent_tokens: 20_000,
+        buffer: None,
+        background: false,
+    };
+    let mut history = vec![
+        Msg::Summary {
+            text: "old summary".to_string(),
+        },
+        Msg::user("x".repeat(100_000)),
+        Msg::assistant("ok"),
+    ];
+    crate::agent::compact_manual(
+        &mock_model(port),
+        &mut history,
+        &cfg,
+        None,
+        &test_opts(),
+        &mut |_| {},
+    )
+    .expect("a deeper safe cut exists and is used");
+    server.join().unwrap();
+    assert!(
+        matches!(history.first(), Some(Msg::Summary { text }) if text.contains("deeper summary")),
+        "{:?}",
+        history.first()
+    );
+    assert_eq!(history.len(), 2, "the new summary plus the assistant tail");
+    assert!(matches!(&history[1], Msg::Assistant { text, .. } if text == "ok"));
 }
 
 /// The extension `compact` event carries the manual reason and the
@@ -2978,6 +3172,7 @@ fn applied_background_compaction_records_summary_usage_once() {
                 }
                 Err(_) => break,
             };
+            c.set_nonblocking(false).unwrap();
             let summaries = summaries2.clone();
             let mains = mains2.clone();
             let summaries_done = summaries_done2.clone();
@@ -3063,7 +3258,7 @@ fn applied_background_compaction_records_summary_usage_once() {
         }
     });
     let mut model = mock_model(port);
-    model.context_window = Some(10_000);
+    model.context_window = Some(10_625);
     let tools: Vec<Box<dyn tools::Tool>> = vec![Box::new(CapProbeTool)];
     let mut opts = test_opts();
     opts.compact = Some(compact::CompactConfig {
@@ -3112,6 +3307,8 @@ fn applied_background_compaction_records_summary_usage_once() {
             output: 30,
             cached: 0,
             cached_write: 0,
+            reasoning: None,
+            cache_reported: false,
         }],
         "the applied background summary's usage is recorded exactly once"
     );
@@ -3145,6 +3342,7 @@ fn unusable_background_summary_usage_survives_a_failing_fallback() {
                 }
                 Err(_) => break,
             };
+            c.set_nonblocking(false).unwrap();
             let summaries = summaries2.clone();
             let mains = mains2.clone();
             let summaries_done = summaries_done2.clone();
@@ -3241,7 +3439,7 @@ fn unusable_background_summary_usage_survives_a_failing_fallback() {
         }
     });
     let mut model = mock_model(port);
-    model.context_window = Some(10_000);
+    model.context_window = Some(10_625);
     let tools: Vec<Box<dyn tools::Tool>> = vec![Box::new(CapProbeTool)];
     let mut opts = test_opts();
     opts.compact = Some(compact::CompactConfig {
@@ -3296,6 +3494,8 @@ fn unusable_background_summary_usage_survives_a_failing_fallback() {
             output: 30,
             cached: 0,
             cached_write: 0,
+            reasoning: None,
+            cache_reported: false,
         }],
         "the spent background summary is recorded exactly once despite the failure"
     );
@@ -3328,6 +3528,7 @@ fn finished_unapplied_background_summary_usage_is_drained_at_run_end() {
                 }
                 Err(_) => break,
             };
+            c.set_nonblocking(false).unwrap();
             let summaries = summaries2.clone();
             let mains = mains2.clone();
             let done = done2.clone();
@@ -3394,7 +3595,7 @@ fn finished_unapplied_background_summary_usage_is_drained_at_run_end() {
         }
     });
     let mut model = mock_model(port);
-    model.context_window = Some(10_000);
+    model.context_window = Some(10_625);
     let tools: Vec<Box<dyn tools::Tool>> = vec![];
     let mut opts = test_opts();
     opts.compact = Some(compact::CompactConfig {
@@ -3436,7 +3637,7 @@ fn finished_unapplied_background_summary_usage_is_drained_at_run_end() {
     let compactions: Vec<_> = updates
         .iter()
         .filter_map(|update| match update {
-            AgentUpdate::Compacted { removed, usage } => Some((*removed, *usage)),
+            AgentUpdate::Compacted { removed, usage, .. } => Some((*removed, *usage)),
             _ => None,
         })
         .collect();
@@ -3449,6 +3650,8 @@ fn finished_unapplied_background_summary_usage_is_drained_at_run_end() {
                 output: 11,
                 cached: 0,
                 cached_write: 0,
+                reasoning: None,
+                cache_reported: false,
             })
         )],
         "the unapplied background summary's usage is recorded once at run end"

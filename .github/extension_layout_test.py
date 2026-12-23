@@ -41,7 +41,14 @@ class ExtensionLayoutTests(unittest.TestCase):
                     target = root / symlink
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.symlink_to(directory, target_is_directory=True)
-            with patch.object(Path, "home", return_value=root):
+            # On Windows the default temp dir lives under the user's home, so
+            # nearest_dir_up(cwd, ...) would climb into the operator's real
+            # ~/.agents/skills and ~/.yak/skills. This test exercises the user
+            # namespace roots; isolate it from project/home discovery.
+            with patch.object(Path, "home", return_value=root), patch.dict(
+                module["discover"].__globals__,
+                {"nearest_dir_up": lambda _cwd, _rel: None},
+            ):
                 skills = module["discover"](str(root), root, {"figure"})
             self.assertEqual({skill["name"] for skill in skills}, {"custom", "paper", "legacy"})
 

@@ -35,6 +35,11 @@ pub struct AgentSettings {
     /// hard cap on the cumulative input+output tokens one run may spend
     /// (`agent.max_tokens`); None = no token budget
     pub max_tokens: Option<u64>,
+    /// manual context window in tokens (`agent.context_window`), used when
+    /// neither the per-model option nor provider metadata nor the catalog
+    /// knows the model's capacity; absent falls back to the conservative
+    /// assumed window
+    pub context_window: Option<u64>,
     /// configuration problems collected while parsing, reported by
     /// `validate` so a wrong type or a zero cap fails loudly at load instead
     /// of silently falling back to the default
@@ -169,6 +174,7 @@ pub(crate) fn from_value(value: &serde_json::Value) -> AgentSettings {
             }
         });
     s.max_tokens = positive_cap(agent, "max_tokens", &mut s.problems);
+    s.context_window = positive_cap(agent, "context_window", &mut s.problems);
     s
 }
 

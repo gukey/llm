@@ -33,14 +33,15 @@ fn scratch_home(tag: &str) -> PathBuf {
 }
 
 fn run(home: &Path, args: &[&str]) -> (String, String, i32) {
-    let out = Command::new(env!("CARGO_BIN_EXE_yak"))
+    let exe = env!("CARGO_BIN_EXE_yak");
+    let out = Command::new(exe)
         .args(args)
         .env("YAK_USER_PATH", home)
         .env_remove("YAK_MODEL")
         .current_dir(home)
         .stdin(Stdio::null())
         .output()
-        .expect("run yak");
+        .unwrap_or_else(|e| panic!("run yak ({exe}) in {}: {e}", home.display()));
     (
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),

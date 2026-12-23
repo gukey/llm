@@ -66,6 +66,7 @@ fn agent_opts<'a>(
     cache_key: &'a str,
     cache_anchor: Option<usize>,
     cache_ttl: Option<crate::providers::CacheTtl>,
+    permission: crate::agent::permission::PermissionMode,
 ) -> AgentOptions<'a> {
     AgentOptions {
         max_request_bytes,
@@ -80,6 +81,7 @@ fn agent_opts<'a>(
         cache_key: Some(cache_key),
         cache_anchor,
         cache_ttl,
+        permission,
     }
 }
 
@@ -173,6 +175,28 @@ pub struct Session {
     /// the last persisted round's turn id: context frames carry it so a
     /// resident can name the exact turn it saw (`agent_end`'s review target)
     pub last_turn: Option<String>,
+    /// core permission mode (`/permission`, persisted as `agent.permission`)
+    pub permission: crate::agent::permission::PermissionMode,
+    /// cumulative token/cache/latency/cost totals for this conversation,
+    /// persisted beside the thread (`usage/<thread>.json`) and shown by
+    /// `/usage` and the status row
+    pub usage_stats: crate::agent::usage::SessionUsage,
+}
+
+/// One concise status line for a completed context fold:
+/// `上下文压缩完成：108.6K → 32.4K，释放 70.2%`
+pub fn compaction_notice(before: u64, after: u64) -> String {
+    let freed = if before > 0 {
+        (before.saturating_sub(after) as f64) * 100.0 / before as f64
+    } else {
+        0.0
+    };
+    format!(
+        "上下文压缩完成：{} → {}，释放 {:.1}%",
+        crate::agent::usage::format_tokens(before),
+        crate::agent::usage::format_tokens(after),
+        freed
+    )
 }
 
 fn combined_round_usage(
@@ -222,6 +246,8 @@ impl Session {
             overhead,
         );
         if crate::agent::compact::should_compact(estimate, trigger) {
+            let deduped = crate::agent::compact::dedupe_tool_results_covered(&mut self.seed, 0);
+            let _ = deduped;
             crate::agent::compact::prune_tool_results(&mut self.seed);
             self.context_marker = None;
         }
@@ -251,6 +277,16 @@ impl Session {
         // A new conversation starts from the configured default, not the
         // thinking level another conversation happened to use.
         self.thinking = self.configured_default_thinking();
+        self.usage_stats = crate::agent::usage::SessionUsage::default();
+        // A cleared conversation starts with no sub-agent history; reset the
+        // thread-less board and repoint the coordinator.
+        {
+            let board = crate::agent::multi::board_for(None);
+            let mut board = crate::core::sync::lock(&board);
+            board.tasks.clear();
+            board.updated = crate::core::db::now_turn_datetime();
+        }
+        self.sync_subagent_context();
         self.refresh_extension_context();
     }
 
@@ -303,6 +339,27 @@ impl Session {
         Ok(())
     }
 
+    /// The concise bottom-row metrics line (context occupancy, normalized
+    /// cache hit rate, cumulative tokens). Unknown fields are omitted by the
+    /// usage renderer instead of shown as zero.
+    pub fn status_metrics(&self) -> String {
+        crate::agent::usage::status_line(&self.usage_stats, &self.context_stats())
+    }
+
+    /// Where this conversation's usage sidecar lives. Derived from the
+    /// thread store so a scratch/custom store never writes accounting into
+    /// the shared user directory.
+    fn usage_dir(&self) -> std::path::PathBuf {
+        crate::agent::usage::dir_for_store(self.store.as_ref())
+    }
+
+    /// Publish [`Self::status_metrics`] to the live input footer.
+    pub fn publish_status_metrics(&self, input: Option<&crate::term::lineedit::LiveInput>) {
+        if let Some(input) = input {
+            input.set_metrics(self.status_metrics());
+        }
+    }
+
     /// One occupancy projection for terminal extensions and RPC clients.
     pub fn context_stats(&self) -> crate::agent::context::ContextStats {
         crate::agent::context::measure_registry(
@@ -341,6 +398,8 @@ impl Session {
                 "cached": self.usage.cached,
                 "cached_write": self.usage.cached_write,
             },
+            "usage_stats": serde_json::to_value(&self.usage_stats).unwrap_or(serde_json::Value::Null),
+            "permission": self.permission.as_str(),
             "last_usage": self.last_usage.map(|usage| serde_json::json!({
                 "input": usage.input,
                 "output": usage.output,
@@ -396,6 +455,18 @@ impl Session {
                 None => self.configured_default_thinking(),
             },
         };
+        self.usage_stats = crate::agent::usage::load_in(&self.usage_dir(), cid);
+        if self.usage_stats.input == 0 && self.usage_stats.requests == 0 {
+            // no sidecar yet (a thread from an older build): seed the totals
+            // from the transcript's own usage rather than showing zeros
+            self.usage_stats.input = rebuilt.usage.input;
+            self.usage_stats.output = rebuilt.usage.output;
+            self.usage_stats.cached = rebuilt.usage.cached;
+            self.usage_stats.cached_write = rebuilt.usage.cached_write;
+            self.usage_stats.cache_reported =
+                rebuilt.usage.cached > 0 || rebuilt.usage.cached_write > 0;
+            self.usage_stats.cache_write_seen = rebuilt.usage.cached_write > 0;
+        }
         self.conversation_id = Some(cid.to_string());
         if !keep_lock {
             self.thread_lock = next_lock;
@@ -403,6 +474,7 @@ impl Session {
         self.branch_parent = None;
         self.last_usage = None;
         self.context_marker = None;
+        self.sync_subagent_context();
         self.refresh_extension_context();
         Ok(())
     }
@@ -412,6 +484,15 @@ impl Session {
     pub fn switch_model(&mut self, qualified: &str) -> Result<(), String> {
         let mut model = crate::providers::resolve_model_by_id(qualified)?;
         self.extensions.attach_model_provider(&mut model)?;
+        // The manual capacity override (`agent.context_window`) fills only
+        // what the per-model option, provider metadata and catalog did not
+        // know; switching models must reapply it or the new model would fall
+        // back to the conservative assumed window.
+        if model.context_window.is_none() {
+            model.context_window =
+                crate::agent::settings::from_value(&crate::core::config::read_root_or_die())
+                    .context_window;
+        }
         self.model = Some(model.clone());
         // `model_request` frames from a `model: true` extension run on the
         // session's own model: attach it the moment it exists
@@ -426,10 +507,98 @@ impl Session {
     /// rebuilt default set cannot broaden the session.
     pub fn rebuild_tools(&mut self) {
         let mut tools = crate::agent::tools::builtin_tools();
+        // the in-process sub-agent coordinator is a built-in surface: it needs
+        // no extra runtime and ships in the single binary
+        tools.push(Box::new(crate::agent::multi::SubAgentTool::new()));
         self.extensions.mount_tools(&mut tools);
         self.tools = tools;
         self.apply_tool_filter();
         self.context_marker = None;
+        self.sync_subagent_context();
+    }
+
+    /// Publish the current session snapshot (model, budgets, permission
+    /// ceiling, thread board) to the `subagent` coordinator. Called at every
+    /// task boundary and after tool-registry rebuilds.
+    pub fn sync_subagent_context(&self) {
+        let root = crate::core::config::read_root_or_die();
+        let config = crate::agent::multi::SubAgentConfig::from_root(&root).unwrap_or_default();
+        let context_window = crate::agent::settings::from_value(&root).context_window;
+        // Resolve and provider-attach the configured per-agent-type models on
+        // the session thread. Worker threads must not clone the extension
+        // host (its Drop shuts the shared plugin connections down).
+        let mut resolved_models = std::collections::HashMap::new();
+        for query in config.models.values() {
+            if resolved_models.contains_key(query) {
+                continue;
+            }
+            if let Ok(mut model) = crate::providers::resolve_model_by_id(query) {
+                let _ = self.extensions.attach_model_provider(&mut model);
+                if model.context_window.is_none() {
+                    model.context_window = context_window;
+                }
+                resolved_models.insert(query.clone(), model);
+            }
+        }
+        let board = match self.conversation_id.as_deref() {
+            Some(cid) => {
+                let target = crate::agent::multi::board_for(Some(cid));
+                // A fresh session's first task runs before a thread id exists:
+                // its batches were recorded on the thread-less board. Adopt
+                // them once under the real conversation id (and persist them)
+                // so `/agents` and restart recovery keep that history.
+                {
+                    let target_empty = crate::core::sync::lock(&target).tasks.is_empty();
+                    if target_empty {
+                        let temp = crate::agent::multi::board_for(None);
+                        let mut target = crate::core::sync::lock(&target);
+                        let mut temp = crate::core::sync::lock(&temp);
+                        if !temp.tasks.is_empty() {
+                            target.thread = Some(cid.to_string());
+                            target.set_tasks(temp.tasks.clone());
+                            temp.tasks.clear();
+                            crate::agent::multi::save_board(cid, &target);
+                        }
+                    }
+                }
+                target
+            }
+            None => crate::agent::multi::board_for(None),
+        };
+        let ctx = crate::agent::multi::AgentContext {
+            model: self.model.clone(),
+            resolved_models,
+            context_window,
+            cwd: self.cwd.clone(),
+            system: self.system.clone(),
+            max_request_bytes: self.max_request_bytes,
+            max_rounds: self.max_rounds,
+            max_tokens: self.max_tokens,
+            stream: self.stream,
+            compact: self.compact.clone(),
+            cache_ttl: self.cache_ttl,
+            thinking: self.thinking.clone(),
+            permission: self.permission,
+            thread: self.conversation_id.clone(),
+            config,
+            board,
+            depth: 0,
+        };
+        for tool in &self.tools {
+            tool.set_agent_context(ctx.clone());
+        }
+    }
+
+    /// The sub-agent task board for `/agents`: the in-memory board of this
+    /// session, restored from `agents/<thread>.json` when the process was
+    /// restarted.
+    pub fn agent_board(&self) -> std::sync::Arc<std::sync::Mutex<crate::agent::multi::AgentBoard>> {
+        for tool in &self.tools {
+            if let Some(board) = tool.agent_board() {
+                return board;
+            }
+        }
+        crate::agent::multi::board_for(self.conversation_id.as_deref())
     }
 
     /// Reapply the resolved `--tools` selection: retain only the stored
@@ -508,6 +677,7 @@ impl Session {
             input.cloned(),
         ));
         view.borrow_mut().terminal_md(2);
+        self.publish_status_metrics(input);
         let task_start = std::time::Instant::now();
         // an approval prompt already echoed the command; the matching
         // ToolStart must not print it a second time
@@ -693,12 +863,30 @@ impl Session {
                     // summarizer's output is folded silently
                     view.borrow_mut().relabel("compacting context");
                 }
-                AgentUpdate::Compacted { removed, usage } => {
+                AgentUpdate::Compacted {
+                    removed,
+                    usage,
+                    before_tokens,
+                    after_tokens,
+                } => {
                     view.borrow_mut().add_usage(usage);
                     if removed > 0 {
-                        // settle the streaming partial line; auto-compaction is
-                        // silent on the terminal
+                        // settle the streaming partial line and print one
+                        // concise status line — never a long compaction log
                         view.borrow_mut().pause();
+                        if before_tokens > 0 {
+                            let p = crate::theme::err();
+                            let line = format!(
+                                "{}{}{}\n",
+                                p.dim,
+                                crate::agent::session::compaction_notice(
+                                    before_tokens,
+                                    after_tokens
+                                ),
+                                p.reset
+                            );
+                            crate::term::live::write_stderr(&line);
+                        }
                         // the next model round is awaited right after: spin, or
                         // the post-fold prefill reads as a hang
                         view.borrow_mut().resume_wait();
@@ -892,6 +1080,7 @@ impl Session {
         }
         // The input thread can observe one last key after core cleanup.
         crate::core::http::clear_interrupt();
+        self.publish_status_metrics(input);
         match result {
             Ok(outcome) => {
                 // one footer per completed task: totals across rounds and
@@ -938,6 +1127,7 @@ impl Session {
             &self.cache_key,
             self.cache_anchor(),
             self.cache_ttl,
+            self.permission,
         );
         let model_id = model.model_id.clone();
         let view = std::cell::RefCell::new(crate::term::render::TaskView::new(2, &model_id, true));
@@ -951,6 +1141,7 @@ impl Session {
             thinking: self.thinking.as_deref(),
         };
         let manual_billing = std::cell::Cell::new(crate::core::http::Usage::default());
+        let manual_sizes = std::cell::Cell::new(None::<(u64, u64)>);
         let mut on_update = |u: AgentUpdate| {
             if let AgentUpdate::TurnEnd { usage: Some(usage) }
             | AgentUpdate::Compacted {
@@ -965,37 +1156,58 @@ impl Session {
                 AgentUpdate::Compacting => {
                     view.borrow_mut().relabel("compacting context");
                 }
-                AgentUpdate::Compacted { .. } => {
+                AgentUpdate::Compacted {
+                    before_tokens,
+                    after_tokens,
+                    ..
+                } => {
                     view.borrow_mut().pause();
+                    manual_sizes.set(Some((before_tokens, after_tokens)));
                 }
                 AgentUpdate::CompactStalled { reason } => {
                     view.borrow_mut().pause();
                     let p = crate::theme::err();
-                    eprintln!(
-                        "{}! compaction stalled: {reason} — the context stays over the window{}",
+                    let line = format!(
+                        "{}! compaction stalled: {reason} — the context stays over the window{}\n",
                         p.red, p.reset
                     );
+                    crate::term::live::write_stderr(&line);
                 }
                 _ => {}
             }
         };
         self.context_marker = None;
-        let result = crate::agent::compact_manual(
+        let qualified_model = model.qualified_id();
+        let request_overhead =
+            crate::agent::context::request_overhead_registry(self.system.as_deref(), &self.tools);
+        let result = crate::agent::compact_manual_with_overhead(
             model,
             &mut self.seed,
             &self.compact,
             focus,
             &opts,
+            request_overhead,
             &mut on_update,
         );
         view.borrow_mut().abort();
         crate::core::http::clear_interrupt();
+        let usage_dir = self.usage_dir();
         let mut billed = manual_billing.get();
         let helper_usage = self.extensions.take_model_request_usage();
         if helper_usage != crate::core::http::Usage::default() {
             billed.add(helper_usage);
         }
         let manual_usage = (billed != crate::core::http::Usage::default()).then_some(billed);
+        // A manual fold that found nothing to compact (or an extension
+        // replacement with no model call) is not a model request. Only charge
+        // a request when a summarizer/helper actually reported usage.
+        if manual_usage.is_some() {
+            self.usage_stats.add_request(
+                manual_usage,
+                started.elapsed().as_millis() as u64,
+                Some(&qualified_model),
+            );
+        }
         if let Some(usage) = manual_usage {
             self.usage.add(usage);
             self.last_usage = Some(usage);
@@ -1034,11 +1246,32 @@ impl Session {
                 &mut self.thread_lock,
                 &mut self.persist_error,
             );
-            let p = crate::theme::err();
-            eprintln!(
-                "{}compacted — {} messages folded into a summary{}",
-                p.dim, removed, p.reset
-            );
+            if let Some((before, after)) = manual_sizes.get() {
+                self.usage_stats.record_compaction(before, after);
+                let p = crate::theme::err();
+                // `/compact` runs while the idle composer/footer is painted:
+                // a bare stderr write would overwrite it (the same reason the
+                // automatic notice goes through the live writer).
+                crate::term::live::write_stderr(&format!(
+                    "{}{}{}\n",
+                    p.dim,
+                    compaction_notice(before, after),
+                    p.reset
+                ));
+            } else {
+                let p = crate::theme::err();
+                crate::term::live::write_stderr(&format!(
+                    "{}compacted — {} messages folded into a summary{}\n",
+                    p.dim, removed, p.reset
+                ));
+            }
+            if let Some(cid) = self.conversation_id.clone()
+                && let Err(e) = crate::agent::usage::save_in(&usage_dir, &cid, &self.usage_stats)
+            {
+                crate::term::live::write_stderr(&format!(
+                    "Warning: could not save usage stats: {e}\n"
+                ));
+            }
         });
         if result.is_err()
             && let Some(usage) = manual_usage
@@ -1061,6 +1294,13 @@ impl Session {
                 &mut self.thread_lock,
                 &mut self.persist_error,
             );
+            if let Some(cid) = self.conversation_id.clone()
+                && let Err(e) = crate::agent::usage::save_in(&usage_dir, &cid, &self.usage_stats)
+            {
+                crate::term::live::write_stderr(&format!(
+                    "Warning: could not save usage stats: {e}\n"
+                ));
+            }
         }
         self.refresh_extension_context();
         result
@@ -1245,6 +1485,7 @@ impl Session {
                 text: String::new(),
             });
         }
+        self.sync_subagent_context();
         let Some(model) = self.model.as_ref() else {
             return Err(TaskFailure {
                 message: "No model configured. Use /model to pick one.".into(),
@@ -1264,6 +1505,7 @@ impl Session {
             &self.cache_key,
             self.cache_anchor(),
             self.cache_ttl,
+            self.permission,
         );
         let RunCallbacks {
             on_update,
@@ -1303,18 +1545,49 @@ impl Session {
         };
         on_session(self.conversation_id.as_deref());
         self.refresh_extension_context();
+        let stats_model = model.qualified_id();
         let mut record_update = |update: AgentUpdate| {
             match &update {
                 AgentUpdate::ReasoningDelta(text) => round_reasoning.borrow_mut().push_str(text),
-                AgentUpdate::TurnEnd { usage: Some(usage) }
-                | AgentUpdate::Compacted {
-                    usage: Some(usage), ..
+                AgentUpdate::TurnEnd { usage } => {
+                    let latency = round_started.get().elapsed().as_millis() as u64;
+                    round_started.set(std::time::Instant::now());
+                    self.usage_stats
+                        .add_request(*usage, latency, Some(&stats_model));
+                    if let Some(usage) = usage {
+                        total.add(*usage);
+                        last_usage = Some(*usage);
+                        let mut pending = pending_billing.get();
+                        pending.add(*usage);
+                        pending_billing.set(pending);
+                    }
+                }
+                AgentUpdate::Compacted {
+                    usage,
+                    before_tokens,
+                    after_tokens,
+                    ..
                 } => {
-                    total.add(*usage);
-                    last_usage = Some(*usage);
-                    let mut pending = pending_billing.get();
-                    pending.add(*usage);
-                    pending_billing.set(pending);
+                    // Extension replacement folds make no model call; a
+                    // usage-less Compacted is not a request either. Count it
+                    // only when a summarizer/helper call reported usage.
+                    if usage.is_some() {
+                        let latency = round_started.get().elapsed().as_millis() as u64;
+                        round_started.set(std::time::Instant::now());
+                        self.usage_stats
+                            .add_request(*usage, latency, Some(&stats_model));
+                    }
+                    if *before_tokens > 0 {
+                        self.usage_stats
+                            .record_compaction(*before_tokens, *after_tokens);
+                    }
+                    if let Some(usage) = usage {
+                        total.add(*usage);
+                        last_usage = Some(*usage);
+                        let mut pending = pending_billing.get();
+                        pending.add(*usage);
+                        pending_billing.set(pending);
+                    }
                 }
                 _ => {}
             }
@@ -1385,6 +1658,10 @@ impl Session {
             },
         );
         crate::core::http::clear_interrupt();
+        // release the per-round closures' borrows of `self` before updating
+        // session-level state below
+        drop(on_round_end);
+        drop(record_update);
         // a helper round that finished after the loop's last drain still bills
         // to this task: its usage joins the leftover below, never the next task
         let late_helper = self.extensions.take_model_request_usage();
@@ -1404,6 +1681,19 @@ impl Session {
         }
         self.usage.add(total);
         self.last_usage = last_usage;
+        // persist the per-session usage totals beside the thread so a restart
+        // continues the same counters
+        if let Err(e) = self
+            .conversation_id
+            .as_ref()
+            .map(|cid| crate::agent::usage::save_in(&self.usage_dir(), cid, &self.usage_stats))
+            .unwrap_or(Ok(()))
+        {
+            crate::term::live::write_stderr(&format!("Warning: could not save usage stats: {e}\n"));
+        }
+        // the thread id may only exist now (first persisted round): republish
+        // the agent context so the board is persisted under the real id
+        self.sync_subagent_context();
         match result {
             Ok(mut outcome) => {
                 let leftover = pending_billing.take();

@@ -3,16 +3,20 @@
 //! `ToolCall`) lives in `providers` — see `providers/mod.rs`.
 
 pub mod approval;
+pub mod audit;
 pub mod compact;
 pub mod context;
 pub mod ext;
+pub mod multi;
 pub mod names;
+pub mod permission;
 pub mod repl;
 pub mod session;
 pub mod settings;
 pub mod system_prompt;
 pub mod thread_prefs;
 pub mod tools;
+pub mod usage;
 
 use crate::agent::ext::Extensions;
 use crate::core::http::{StopReason, Usage};
@@ -64,10 +68,14 @@ pub enum AgentUpdate {
     /// wait surfaces instead of reading as a hung terminal
     Compacting,
     /// history prefix was replaced by a compaction summary; `usage` is the
-    /// summarizer's own model call when one ran
+    /// summarizer's own model call when one ran. `before_tokens`/`after_tokens`
+    /// are the local estimates on either side of the fold (the concise
+    /// status notice `108.6K → 32.4K` is computed from them).
     Compacted {
         removed: usize,
         usage: Option<Usage>,
+        before_tokens: u64,
+        after_tokens: u64,
     },
     /// compaction was due and could not be applied: the session keeps growing
     /// over the window, and that must not happen silently
@@ -158,6 +166,10 @@ pub struct AgentOptions<'a> {
     /// how long the provider should hold its cache entry, for the wires that
     /// take one (`agent.cache_ttl`); None leaves the provider's own default
     pub cache_ttl: Option<crate::providers::CacheTtl>,
+    /// core permission mode (`agent.permission`, `/permission`): `full` (the
+    /// default) runs every call without asking, `confirm` asks for writes and
+    /// execution, `readonly` refuses them. Sub-agents inherit this ceiling.
+    pub permission: crate::agent::permission::PermissionMode,
 }
 
 pub struct AgentOutcome {
@@ -308,6 +320,7 @@ fn usable_anchor(anchor: Option<usize>, history_len: usize) -> Option<usize> {
 /// budget hits. Tool errors become error results (data, not failure); only
 /// provider errors abort with Err, carrying the partial history so the
 /// session survives without a defensive clone.
+#[allow(clippy::result_large_err)] // AgentFailure carries partial history by design
 pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutcome, AgentFailure> {
     let RunRequest {
         model,
@@ -597,8 +610,23 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                 &mut ch,
                 &mut background_summary,
             );
+            let rebuilt = after.compacted;
             usage_marker = after.usage_marker;
             cache_stable = after.cache_stable;
+            // A built-in fold rebuilt the in-memory prefix. Persist the
+            // summary-first snapshot as its own turn right now: the round that
+            // follows only appends its new messages, and without this snapshot
+            // a restart would replay the old turns in full and lose the fold.
+            // (The extension-replacement path persists the whole rebuilt
+            // history below via `skip_round`.)
+            if rebuilt && !skip_round {
+                on_round_end(&history, None);
+                // The snapshot consumed the turn id allocated at the top of
+                // this iteration; the request that follows is a new stored
+                // turn and must stamp its events with that new id (RPC's
+                // event stream and `get_messages` have to agree).
+                on_round_start();
+            }
         }
         drain_model_request_usage(opts.hooks, on_update, &mut run_tokens, &last_usage, turn);
         // a replacement compaction already ended the task: the summary is the
@@ -708,6 +736,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                     model,
                     &mut history,
                     cfg,
+                    request_overhead,
                     &mut usage_marker,
                     &mut cache_stable,
                     &mut sink,
@@ -716,6 +745,9 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                 ) {
                     overflow_compactions += 1;
                     reuse_request_context = true;
+                    if !skip_round {
+                        on_round_end(&history, None);
+                    }
                     continue;
                 }
             }
@@ -889,6 +921,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                     model,
                     &mut history,
                     cfg,
+                    request_overhead,
                     &mut usage_marker,
                     &mut cache_stable,
                     &mut sink,
@@ -896,6 +929,9 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                     &mut background_summary,
                 ) {
                     overflow_compactions += 1;
+                    if !skip_round {
+                        on_round_end(&history, None);
+                    }
                     continue;
                 }
             }
@@ -1062,6 +1098,8 @@ fn drain_background_usage(
         on_update(AgentUpdate::Compacted {
             removed: 0,
             usage: Some(usage),
+            before_tokens: 0,
+            after_tokens: 0,
         });
     }
 }
@@ -1243,6 +1281,9 @@ fn price_and_rewrite(
         let trimmed = compact::trim_old_attachments(history);
         changed |= trimmed;
         let covered = usage_marker.as_ref().map_or(0, |(covered, _)| *covered);
+        // Only project huge stale results down here. Duplicate-result folding
+        // is deliberately deferred to the actual compaction trigger: doing it
+        // at half trigger would rewrite the cached prefix on every round.
         // the pass is idempotent, so its notice fires at most once per result
         let stale = if covered == 0 {
             compact::prune_stale_tool_results(history)
@@ -1283,6 +1324,9 @@ struct AfterTurn {
     usage_marker: Option<(usize, Usage)>,
     /// stable cache prefix, or None once the rebuild rewrote below the summary
     cache_stable: Option<usize>,
+    /// a fold actually rewrote the history (so the rebuilt prefix must be
+    /// persisted as its own summary-first turn before the next request)
+    compacted: bool,
 }
 
 /// Compact when the estimate says the window is under pressure: prune
@@ -1335,6 +1379,7 @@ fn maybe_compact_with_estimate(
     let mut after = AfterTurn {
         usage_marker,
         cache_stable,
+        compacted: false,
     };
     let Some(cfg) = cfg else {
         return after;
@@ -1355,6 +1400,15 @@ fn maybe_compact_with_estimate(
         // it would report the identical number; subtract what the projection
         // frees, crediting only the covered-prefix part to the marker.
         let covered = usage_marker.as_ref().map_or(0, |(covered, _)| *covered);
+        let deduped = compact::dedupe_tool_results_covered(history, covered);
+        if deduped.count > 0 {
+            estimate = estimate.saturating_sub(deduped.freed_tokens);
+            credit_covered_freed(&mut after.usage_marker, deduped.covered_freed_tokens);
+            after.cache_stable = None;
+            if let Some(bg) = background.as_mut() {
+                bg.note_history_changed();
+            }
+        }
         let pruned = compact::prune_tool_results_covered(history, covered);
         if pruned.count > 0 {
             estimate = estimate.saturating_sub(pruned.freed_tokens);
@@ -1379,6 +1433,7 @@ fn maybe_compact_with_estimate(
             history,
             cfg,
             trigger,
+            request_overhead,
             &mut after,
             &mut *sink.on_update,
             ch,
@@ -1500,6 +1555,7 @@ fn compact_now(
     history: &mut Vec<Msg>,
     cfg: &compact::CompactConfig,
     trigger: u64,
+    request_overhead: u64,
     after: &mut AfterTurn,
     on_update: &mut dyn FnMut(AgentUpdate),
     ch: &mut CompactHooks<'_>,
@@ -1512,7 +1568,31 @@ fn compact_now(
     // built-in cut; a replacement may explicitly choose a different window.
     let hooks = ch.hooks;
     let keep = cfg.effective_keep_recent(trigger);
-    let cut = compact::find_cut(history, keep);
+    // An ordinary manual fold (or an overflow fold under a short history) may
+    // carry less than the default recent-tail budget. Keep as much as asked
+    // when possible, but never let the retained-tail threshold make the fold
+    // impossible: fall back to the latest safe turn boundary.
+    let mut cut = compact::find_cut(history, keep);
+    if cut == Some(1) && matches!(history.first(), Some(Msg::Summary { .. })) {
+        // A strict cut at 1 would fold only the previous summary. Before
+        // giving up, relax the retention budget: `[Summary, huge user msg,
+        // assistant]` can still be folded through the later boundary.
+        cut = compact::find_cut(history, 0).filter(|index| *index > 1);
+    }
+    let cut = cut.or_else(|| compact::find_cut(history, 0));
+    // A history that already starts with a summary and has nothing else to
+    // fold (cut == 1 drops only the old summary) must not be re-summarized
+    // in a loop: skip silently unless the kept tail is what needs the fold
+    // (then find_cut lands deeper).
+    if cut == Some(1) && matches!(history.first(), Some(Msg::Summary { .. })) {
+        if let Some(bg) = background.as_mut()
+            && let Some(Ok((_summary, usage))) = bg.try_take()
+        {
+            emit_unapplied_usage(usage, on_update);
+        }
+        *background = None;
+        return Err("already compacted; the remaining tail cannot be reduced further".to_string());
+    }
     let mut preserved = Vec::new();
     if hooks.subscribes("compact")
         && let Some(cut) = cut
@@ -1555,12 +1635,17 @@ fn compact_now(
             let cut = ext_keep
                 .and_then(|k| compact::find_cut(history, u64::from(k)))
                 .unwrap_or(cut);
+            let anchors = compact::build_anchors(&history[..cut]);
+            if !anchors.is_empty() {
+                preserved.push(anchors);
+            }
             let summary = compact::append_preserved(summary, &preserved);
             apply_replacement(
                 history,
                 cut,
                 summary,
                 usage,
+                request_overhead,
                 after,
                 on_update,
                 ch.skip_round,
@@ -1583,18 +1668,22 @@ fn compact_now(
             .as_mut()
             .is_some_and(|bg| bg.matches_cached(history));
     let prepared = if background_matches {
-        match background.as_mut() {
-            Some(bg) => match bg.try_take() {
-                Some(Ok((summary, usage))) if !summary.trim().is_empty() && bg.cut() > 0 => {
-                    Some((bg.cut(), summary, usage))
-                }
-                Some(Ok((_summary, usage))) => {
-                    merge_usage(&mut summary_usage, usage);
-                    None
-                }
-                _ => None,
-            },
-            None => None,
+        let bg_cut = background.as_ref().map(|bg| bg.cut()).unwrap_or(0);
+        let taken = if let Some(bg) = background.as_mut() {
+            bg.try_take()
+                .or_else(|| bg.wait_take(std::time::Duration::from_secs(600)))
+        } else {
+            None
+        };
+        match taken {
+            Some(Ok((summary, usage))) if !summary.trim().is_empty() && bg_cut > 0 => {
+                Some((bg_cut, summary, usage))
+            }
+            Some(Ok((_summary, usage))) => {
+                merge_usage(&mut summary_usage, usage);
+                None
+            }
+            _ => None,
         }
     } else {
         None
@@ -1629,20 +1718,33 @@ fn compact_now(
         emit_unapplied_usage(summary_usage, on_update);
         return Err("the summarizer returned nothing".to_string());
     }
+    // Core-generated anchors (goal, user supplements, modified files, recent
+    // errors) ride verbatim after the model's summary, so the fold can never
+    // lose them regardless of what the summarizer wrote.
+    let anchors = compact::build_anchors(&history[..cut]);
+    if !anchors.is_empty() {
+        preserved.push(anchors);
+    }
+    let before_tokens =
+        compact::estimate_request_tokens(history, after.usage_marker, None, request_overhead);
     let summary = compact::append_preserved(summary, &preserved);
     let tail = history.split_off(cut);
     history.clear();
     history.push(Msg::Summary { text: summary });
     history.extend(tail);
+    let after_tokens = compact::estimate_request_tokens(history, None, None, request_overhead);
     on_update(AgentUpdate::Compacted {
         removed: cut,
         usage: summary_usage,
+        before_tokens,
+        after_tokens,
     });
     // the rebuild moved every index: the marker's covered length no longer
     // names anything real, so drop it until the next usage report
     // re-establishes one, and treat the prefix below the summary as rewritten
     after.usage_marker = None;
     after.cache_stable = None;
+    after.compacted = true;
     Ok(())
 }
 
@@ -1651,26 +1753,34 @@ fn compact_now(
 /// set only by an extension replacement — the summary there is a verdict, not
 /// a recap, so the loop ends without another model round (the built-in
 /// summary always continues: its whole job is to keep the task going).
+#[allow(clippy::too_many_arguments)]
 fn apply_replacement(
     history: &mut Vec<Msg>,
     cut: usize,
     summary: String,
     usage: Option<Usage>,
+    request_overhead: u64,
     after: &mut AfterTurn,
     on_update: &mut dyn FnMut(AgentUpdate),
     skip_round: &mut bool,
 ) {
+    let before_tokens =
+        compact::estimate_request_tokens(history, after.usage_marker, None, request_overhead);
     let tail = history.split_off(cut);
     history.clear();
     history.push(Msg::Summary { text: summary });
     history.extend(tail);
+    let after_tokens = compact::estimate_request_tokens(history, None, None, request_overhead);
     *skip_round = true;
     on_update(AgentUpdate::Compacted {
         removed: cut,
         usage,
+        before_tokens,
+        after_tokens,
     });
     after.usage_marker = None;
     after.cache_stable = None;
+    after.compacted = true;
 }
 
 /// Add one usage report onto an optional accumulator.
@@ -1690,6 +1800,8 @@ fn emit_unapplied_usage(usage: Option<Usage>, on_update: &mut dyn FnMut(AgentUpd
         on_update(AgentUpdate::Compacted {
             removed: 0,
             usage: Some(usage),
+            before_tokens: 0,
+            after_tokens: 0,
         });
     }
 }
@@ -1699,12 +1811,29 @@ fn emit_unapplied_usage(usage: Option<Usage>, on_update: &mut dyn FnMut(AgentUpd
 /// window's. `focus` rides into the summarizer prompt and into the extension
 /// `compact` event (as `instructions`), so a replacement compaction sees it
 /// too. Returns how many messages the fold removed.
+#[cfg(test)]
 pub fn compact_manual(
     model: &crate::providers::ResolvedModel,
     history: &mut Vec<Msg>,
     cfg: &compact::CompactConfig,
     focus: Option<&str>,
     opts: &AgentOptions<'_>,
+    on_update: &mut dyn FnMut(AgentUpdate),
+) -> Result<usize, String> {
+    compact_manual_with_overhead(model, history, cfg, focus, opts, 0, on_update)
+}
+
+/// Like [`compact_manual`], with the request's fixed system/tool-schema
+/// occupancy included in the before/after token figures. The interactive
+/// session passes its measured overhead; callers without tool schemas pass 0.
+#[allow(clippy::too_many_arguments)]
+pub fn compact_manual_with_overhead(
+    model: &crate::providers::ResolvedModel,
+    history: &mut Vec<Msg>,
+    cfg: &compact::CompactConfig,
+    focus: Option<&str>,
+    opts: &AgentOptions<'_>,
+    request_overhead: u64,
     on_update: &mut dyn FnMut(AgentUpdate),
 ) -> Result<usize, String> {
     let trigger = cfg.effective_trigger(model.context_window);
@@ -1718,6 +1847,7 @@ pub fn compact_manual(
     let mut after = AfterTurn {
         usage_marker: None,
         cache_stable: None,
+        compacted: false,
     };
     let before = history.len();
     let mut background = None;
@@ -1726,11 +1856,15 @@ pub fn compact_manual(
         history,
         cfg,
         trigger,
+        request_overhead,
         &mut after,
         on_update,
         &mut ch,
         &mut background,
     )?;
+    if !after.compacted {
+        return Err("nothing to compact (already compacted or no foldable history)".to_string());
+    }
     // a replacement ends the task in the run loop; here it is just the
     // verdict the user asked for — the count is what changed either way
     Ok(before - history.len() + 1)
@@ -1746,6 +1880,7 @@ fn force_compact(
     model: &crate::providers::ResolvedModel,
     history: &mut Vec<Msg>,
     cfg: &compact::CompactConfig,
+    request_overhead: u64,
     usage_marker: &mut Option<(usize, Usage)>,
     cache_stable: &mut Option<usize>,
     sink: &mut StallSink<'_>,
@@ -1755,6 +1890,7 @@ fn force_compact(
     let mut after = AfterTurn {
         usage_marker: *usage_marker,
         cache_stable: *cache_stable,
+        compacted: false,
     };
     (*sink.on_update)(AgentUpdate::Compacting);
     match compact_now(
@@ -1762,6 +1898,7 @@ fn force_compact(
         history,
         cfg,
         cfg.effective_trigger(model.context_window),
+        request_overhead,
         &mut after,
         &mut *sink.on_update,
         ch,
@@ -1838,7 +1975,14 @@ fn run_tool_calls(
     if readonly_batch && !crate::core::http::interrupted() {
         let mut prepared: Vec<(ToolCall, Result<ClearedCall, CallRefusal>)> = Vec::new();
         for mut call in tool_calls {
-            let mut ctx = call_ctx(tools, &opts.cwd, on_approval, on_update, opts.hooks);
+            let mut ctx = call_ctx(
+                tools,
+                &opts.cwd,
+                on_approval,
+                on_update,
+                opts.hooks,
+                opts.permission,
+            );
             let cleared = prepare_call(&mut call, &mut ctx);
             prepared.push((call, cleared));
         }
@@ -1886,7 +2030,14 @@ fn run_tool_calls(
                 Err(denied) => denied.into(),
                 Ok(_) => out,
             };
-            let mut ctx = call_ctx(tools, &opts.cwd, on_approval, on_update, opts.hooks);
+            let mut ctx = call_ctx(
+                tools,
+                &opts.cwd,
+                on_approval,
+                on_update,
+                opts.hooks,
+                opts.permission,
+            );
             finish_call(&call, out, &mut ctx, history, batch_took);
         }
     } else {
@@ -1910,7 +2061,14 @@ fn run_tool_calls(
             // the measured span of this call's execution; a denial measures
             // zero (nothing ran)
             let mut took = None;
-            let mut ctx = call_ctx(tools, &opts.cwd, on_approval, on_update, opts.hooks);
+            let mut ctx = call_ctx(
+                tools,
+                &opts.cwd,
+                on_approval,
+                on_update,
+                opts.hooks,
+                opts.permission,
+            );
             let out = match prepare_call(&mut call, &mut ctx) {
                 Err(denied) => denied.into(),
                 Ok(cleared) => {
@@ -1928,7 +2086,14 @@ fn run_tool_calls(
                     out
                 }
             };
-            let mut ctx = call_ctx(tools, &opts.cwd, on_approval, on_update, opts.hooks);
+            let mut ctx = call_ctx(
+                tools,
+                &opts.cwd,
+                on_approval,
+                on_update,
+                opts.hooks,
+                opts.permission,
+            );
             finish_call(
                 &call,
                 out,
@@ -2035,6 +2200,7 @@ fn gate_call<'a>(
     cwd: &std::path::Path,
     on_approval: &mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
     hooks: &crate::agent::ext::Extensions,
+    permission: crate::agent::permission::PermissionMode,
 ) -> Result<ClearedCall<'a>, CallRefusal> {
     let denial = |message: String| CallRefusal {
         kind: crate::providers::ToolError::Denied,
@@ -2049,6 +2215,24 @@ fn gate_call<'a>(
     if let Err(e) = tools::validate(&tool.parameters(), &mut call.arguments) {
         return Err(denial(format!("invalid arguments: {e}")));
     }
+
+    // core target sanity check: an irreversible operation aimed at a root,
+    // a system directory or a whole-device command is refused with a clear
+    // reason in advance (never an approval prompt)
+    if let Err(reason) = crate::agent::permission::validate_target(&call.name, &call.arguments, cwd)
+    {
+        return Err(denial(reason));
+    }
+    // core permission mode (full by default: nothing is asked); confirm
+    // asks for writes/exec, readonly refuses them
+    let core_ask: Option<(String, Option<String>)> =
+        match crate::agent::permission::verdict(permission, &call.name, tier_name(tool.tier())) {
+            crate::agent::permission::Verdict::Allow => None,
+            crate::agent::permission::Verdict::Deny(reason) => {
+                return Err(denial(reason));
+            }
+            crate::agent::permission::Verdict::Ask(reason) => Some((reason, None)),
+        };
 
     // the approval gate: an extension (the `approval` example) may deny,
     // ask, or allow; with no gate subscriber every call just runs. A gate
@@ -2133,7 +2317,7 @@ fn gate_call<'a>(
     // One prompt, merged: a target ask wins because it names the tool the
     // user is really allowing; otherwise the outer ask surfaces as usual.
     let ask = target_ask.or_else(|| {
-        outer_ask.map(|(reason, pattern)| {
+        outer_ask.or(core_ask).map(|(reason, pattern)| {
             (
                 reason,
                 pattern,
@@ -2206,6 +2390,7 @@ struct CallCtx<'a, 'b> {
     on_approval: &'b mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
     on_update: &'b mut dyn FnMut(AgentUpdate),
     hooks: &'b crate::agent::ext::Extensions,
+    permission: crate::agent::permission::PermissionMode,
 }
 
 /// Borrow one round's helpers as a carrier. `tools` keeps its own lifetime so
@@ -2216,6 +2401,7 @@ fn call_ctx<'a, 'b>(
     on_approval: &'b mut dyn FnMut(ApprovalRequest) -> ApprovalResponse,
     on_update: &'b mut dyn FnMut(AgentUpdate),
     hooks: &'b crate::agent::ext::Extensions,
+    permission: crate::agent::permission::PermissionMode,
 ) -> CallCtx<'a, 'b> {
     CallCtx {
         tools,
@@ -2223,6 +2409,7 @@ fn call_ctx<'a, 'b>(
         on_approval,
         on_update,
         hooks,
+        permission,
     }
 }
 
@@ -2246,7 +2433,7 @@ fn prepare_call<'a>(
     if let Some(tool) = tools.iter().find(|t| t.name() == call.name) {
         call.arguments = tool.prepare_arguments(&call.arguments);
     }
-    let cleared = gate_call(call, tools, cwd, on_approval, hooks)?;
+    let cleared = gate_call(call, tools, cwd, on_approval, hooks, ctx.permission)?;
     on_update(AgentUpdate::ToolStart {
         call_id: call.id.clone(),
         name: call.name.clone(),
@@ -2268,6 +2455,32 @@ fn finish_call(
 ) {
     let hooks = ctx.hooks;
     let on_update = &mut *ctx.on_update;
+    // audit trail: every command execution and file modification (and every
+    // failure with its reason) is recorded, redacted and appended privately
+    let tier = ctx
+        .tools
+        .iter()
+        .find(|t| t.name() == call.name)
+        .map(|t| tier_name(t.tier()))
+        .unwrap_or("unknown");
+    if matches!(tier, "write" | "exec") {
+        let detail = if out.is_error() {
+            out.content.lines().take(3).collect::<Vec<_>>().join(" | ")
+        } else {
+            String::new()
+        };
+        crate::agent::audit::record(&crate::agent::audit::AuditRecord {
+            tool: &call.name,
+            tier,
+            preview: &tools::args_preview(&call.name, &call.arguments),
+            args: &call.arguments,
+            cwd: ctx.cwd,
+            ok: !out.is_error(),
+            denied: matches!(out.error, Some(crate::providers::ToolError::Denied)),
+            detail: &detail,
+            duration_ms: duration.as_millis() as u64,
+        });
+    }
     // extensions may replace the model-visible result (the enabler for
     // log-reducer/redactor plugins — see `docs/extensions.md`); the rewrite is
     // re-capped and fail-open, so a broken plugin costs its own rewrite and
@@ -2407,6 +2620,8 @@ mod efficiency_tests {
                 output: 50,
                 cached: 0,
                 cached_write: 0,
+                reasoning: None,
+                cache_reported: false,
             },
         ));
         let outcome = price_and_rewrite(
@@ -2461,6 +2676,8 @@ mod efficiency_tests {
                 output: 0,
                 cached: 0,
                 cached_write: 0,
+                reasoning: None,
+                cache_reported: false,
             },
         ));
         let before = compact::estimate_request_tokens(&history, marker, None, 0);
@@ -2508,6 +2725,8 @@ mod efficiency_tests {
                 output: 0,
                 cached: 0,
                 cached_write: 0,
+                reasoning: None,
+                cache_reported: false,
             },
         ));
         let before = compact::estimate_request_tokens(&history, marker, None, 0);

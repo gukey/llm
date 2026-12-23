@@ -2072,7 +2072,7 @@ def check_rpc(binary):
         occupancy = st0["data"]["context"]
         assert occupancy["source"] == "provider_calibrated", occupancy
         assert occupancy["tokens"] == st0["data"]["context_tokens"] == 1020, st0
-        assert occupancy["compact_at"] == 83616, occupancy
+        assert occupancy["compact_at"] == 80000, occupancy  # 20% reserve / 80% trigger
         assert occupancy["remaining"] == 100000 - occupancy["tokens"], occupancy
         send({"id": "g1", "type": "get_state"})
         st = expect(lambda v: v.get("id") == "g1", "get_state")

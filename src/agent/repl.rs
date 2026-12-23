@@ -497,10 +497,15 @@ const SLASH_COMMANDS: &[&str] = &[
     "/resume",
     "/tree",
     "/reload",
+    "/compact",
+    "/context",
+    "/usage",
+    "/permission",
+    "/agents",
 ];
 
 /// The built-in command summary on the ctrl+o help page.
-const HELP_COMMANDS_LINE: &str = "commands   /model /thinking /resume /tree /clear /reload /exit · !cmd runs shell · /help lists all";
+const HELP_COMMANDS_LINE: &str = "commands   /model /thinking /compact /context /usage /permission /agents /resume /tree /clear /reload /exit · !cmd runs shell · /help lists all";
 
 /// Whether the line opens with a path rather than a command name. The first
 /// word carries a second `/` (`/home/me/shot.png`, `/tmp/x`), or it names an
@@ -606,6 +611,11 @@ fn help_lines(commands: &[String], skills: &[crate::agent::ext::SkillMeta]) -> V
         "Esc / Ctrl+C  interrupt the running task",
         "/resume [ID]   load a past session (id/prefix, or pick)",
         "/tree          jump between branches of this session",
+        "/compact [说明] 立即压缩上下文（可附带保留重点）",
+        "/context       查看当前上下文使用量、阈值与容量来源",
+        "/usage         查看当前会话 Token、缓存命中、耗时与费用明细",
+        "/permission [full|confirm|readonly] 查看或切换权限模式（默认 full）",
+        "/agents        查看子 Agent 任务状态、耗时、Token 与结果摘要",
         "/clear         fresh session",
         "/reload        reload skills/extensions",
         "/exit          quit",
@@ -1208,6 +1218,10 @@ fn repl_command(
             match session.extensions.reload(&session.cwd) {
                 Ok(()) => {
                     *settings = crate::agent::settings::load();
+                    // compaction thresholds/background settings are cached in
+                    // the session; apply the reloaded config instead of
+                    // requiring a restart.
+                    session.compact = settings.compact_config();
                     session.rebuild_tools();
                     session.refresh_extension_context();
                     eprintln!(
@@ -1218,6 +1232,49 @@ fn repl_command(
                 }
                 Err(e) => eprintln!("plugin reload failed: {e}"),
             }
+        }
+        "/compact" => {
+            let focus = (!arg.is_empty()).then_some(arg);
+            if let Err(e) = session.compact_manual(focus) {
+                eprintln!("Error: {e}");
+            }
+        }
+        "/context" => {
+            println!("{}", context_report(&session.context_stats()));
+        }
+        "/usage" => {
+            println!("{}", usage_report(session));
+        }
+        "/permission" => {
+            if arg.is_empty() {
+                println!("{}", permission_report(session));
+            } else {
+                match crate::agent::permission::PermissionMode::parse(arg) {
+                    Ok(mode) => {
+                        session.permission = mode;
+                        match crate::agent::permission::try_set(mode) {
+                            Ok(()) => {
+                                session.sync_subagent_context();
+                                session.refresh_extension_context();
+                                eprintln!(
+                                    "{}permission → {}（{}，已保存）{}",
+                                    crate::theme::err().dim,
+                                    mode.as_str(),
+                                    mode.label(),
+                                    crate::theme::err().reset
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!("Warning: 权限模式已切换但保存失败: {e}");
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("Error: {e}"),
+                }
+            }
+        }
+        "/agents" => {
+            println!("{}", agents_report(session));
         }
         "/exit" => return true,
         other => {
@@ -1306,6 +1363,196 @@ fn repl_command(
         }
     }
     false
+}
+
+/// `/context`: occupancy, trigger line, capacity source and heuristic
+/// breakdown for the current session.
+fn context_report(stats: &crate::agent::context::ContextStats) -> String {
+    use crate::agent::usage::format_tokens;
+    let mut out = String::new();
+    let window = stats.window.unwrap_or(0);
+    let source = match stats.window_source {
+        "assumed" => "估算值（模型容量未知，按保守窗口估算）",
+        _ => "已配置/自动识别",
+    };
+    let percent = stats.percent.unwrap_or(0.0);
+    out.push_str(&format!(
+        "上下文使用: {} / {}（{:.1}%）\n",
+        format_tokens(stats.tokens),
+        format_tokens(window),
+        percent
+    ));
+    match stats.compact_at {
+        Some(trigger) if window > 0 => out.push_str(&format!(
+            "自动压缩阈值: {}（{:.1}%）\n",
+            format_tokens(trigger),
+            trigger as f64 / window as f64 * 100.0
+        )),
+        _ => out.push_str("自动压缩阈值: 已关闭（agent.compact_at_tokens=0）\n"),
+    }
+    out.push_str(&format!("容量来源: {source}\n"));
+    out.push_str(&format!(
+        "统计方式: {}\n",
+        if stats.source == "provider_calibrated" {
+            "Provider 实际用量校准 + 尾部估算"
+        } else {
+            "本地估算（未获得 Provider 用量样本）"
+        }
+    ));
+    out.push_str(&format!(
+        "组成估算: system {} · tools {} · messages {}\n",
+        format_tokens(stats.breakdown.system),
+        format_tokens(stats.breakdown.tools),
+        format_tokens(stats.breakdown.messages)
+    ));
+    if stats.unpriced_attachments > 0 {
+        out.push_str(&format!(
+            "未计价附件: {} 个（图片/文档负载不计入本地估算）\n",
+            stats.unpriced_attachments
+        ));
+    }
+    out.push_str("提示: 可用 /compact 手动压缩；容量可在 models.options.context_window、agent.context_window 或 agent.compact_buffer 中配置");
+    out
+}
+
+/// `/usage`: detailed per-session accounting from provider-reported values.
+fn usage_report(session: &Session) -> String {
+    use crate::agent::usage::format_tokens;
+    use crate::term::render::humanize_tokens;
+    let stats = &session.usage_stats;
+    let mut out = String::new();
+    let model = session
+        .model
+        .as_ref()
+        .map(|m| m.qualified_id())
+        .unwrap_or_else(|| "(未配置模型)".to_string());
+    out.push_str(&format!("当前模型: {model}\n"));
+    out.push_str(&format!("累计请求次数: {}\n", stats.requests));
+    out.push_str(&format!(
+        "输入 Token: {}（{}）\n",
+        humanize_tokens(stats.input),
+        stats.input
+    ));
+    out.push_str(&format!(
+        "输出 Token: {}（{}）\n",
+        humanize_tokens(stats.output),
+        stats.output
+    ));
+    match stats.reasoning {
+        Some(n) => out.push_str(&format!("推理 Token: {}（API 报告）\n", humanize_tokens(n))),
+        None => out.push_str("推理 Token: 未知（当前 Provider 未单独报告）\n"),
+    }
+    match stats.cache_hit_percent() {
+        Some(percent) => {
+            let write = if stats.cache_write_seen {
+                humanize_tokens(stats.cached_write)
+            } else {
+                "未知/未报告".to_string()
+            };
+            out.push_str(&format!(
+                "缓存命中率: {percent}%（缓存读取 {} · 缓存写入 {} · 未命中 {}）\n",
+                humanize_tokens(stats.cached),
+                write,
+                humanize_tokens(stats.cache_miss_tokens().unwrap_or(0))
+            ));
+        }
+        None => {
+            out.push_str("缓存命中率: 不支持（当前 Provider 未报告缓存字段）\n");
+        }
+    }
+    out.push_str(&format!(
+        "当前请求耗时: {} ms（累计 {} ms，均值 {} ms）\n",
+        stats.last_latency_ms,
+        stats.latency_ms,
+        stats.latency_ms.checked_div(stats.requests).unwrap_or(0)
+    ));
+    // cost: only when the user configured a price table
+    let root = crate::core::config::read_root_or_die();
+    let pricing = crate::agent::usage::pricing_for_model(&root, &model);
+    match pricing {
+        Some(pricing) => {
+            out.push_str(&format!(
+                "累计费用: ${:.4}（按当前模型单价估算；切换模型后历史 Token 也按此单价计算）\n",
+                pricing.cost(stats)
+            ));
+        }
+        None => out.push_str("累计费用: 未知（未在 agent.pricing 中配置单价）\n"),
+    }
+    out.push_str(&format!(
+        "上下文压缩次数: {}（累计 {} → {}）\n",
+        stats.compaction_count,
+        format_tokens(stats.compaction_before_tokens),
+        format_tokens(stats.compaction_after_tokens)
+    ));
+    out.push_str(
+        "说明: Token/缓存/推理与费用来自 Provider API 实际返回的 usage；耗时为本机实测，压缩前后为本地估算。未返回的字段显示为未知/不支持，不用估算值填充",
+    );
+    out
+}
+
+/// `/permission`: current mode, what it means, and where the audit trail is.
+fn permission_report(session: &Session) -> String {
+    let mode = session.permission;
+    let mut out = String::new();
+    out.push_str(&format!(
+        "当前权限模式: {}（{}）\n",
+        mode.as_str(),
+        mode.label()
+    ));
+    out.push_str("可用模式: full（默认，不逐条审批）· confirm（写文件/执行命令前确认）· readonly（只读分析）\n");
+    out.push_str(
+        "切换: /permission full | confirm | readonly（会持久化到 config.json agent.permission）\n",
+    );
+    out.push_str(&format!(
+        "操作审计日志: {}（命令执行与文件修改记录，密钥已脱敏）\n",
+        crate::agent::audit::audit_path().display()
+    ));
+    let recent = crate::agent::audit::recent(5);
+    if !recent.is_empty() {
+        out.push_str("最近记录:\n");
+        for line in recent {
+            out.push_str(&format!("  {line}\n"));
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// `/agents`: the sub-agent task board of this session (persisted across
+/// restarts under `~/.yak/agents/`).
+fn agents_report(session: &Session) -> String {
+    let board = session.agent_board();
+    let board = crate::core::sync::lock(&board);
+    if board.tasks.is_empty() {
+        return "当前没有子 Agent 任务记录（主 Agent 可通过内置 subagent 工具调度）".to_string();
+    }
+    let mut out = format!("子 Agent 任务（{} 个）:\n", board.tasks.len());
+    for task in &board.tasks {
+        out.push_str(&format!(
+            "- [{}] {} | 类型 {} | 模型 {} | 状态 {} | 耗时 {:.1}s | tokens {} | 尝试 {}\n",
+            task.id,
+            task.name,
+            task.agent,
+            task.model.as_deref().unwrap_or("-"),
+            task.status.as_str(),
+            task.elapsed_ms as f64 / 1000.0,
+            task.tokens,
+            task.attempts
+        ));
+        out.push_str(&format!(
+            "    目标: {}\n",
+            crate::core::text::truncate_chars(&task.goal, 100)
+        ));
+        if !task.result_summary.is_empty() {
+            out.push_str(&format!(
+                "    结果: {}\n",
+                crate::core::text::truncate_chars(&task.result_summary.replace('\n', " "), 160)
+            ));
+        }
+        if let Some(error) = &task.error {
+            out.push_str(&format!("    错误: {error}\n"));
+        }
+    }
+    out.trim_end().to_string()
 }
 
 #[cfg(test)]
@@ -1714,12 +1961,23 @@ mod tests {
             .collect();
         for gone in [
             "memory", "init", "settings", "tools", "ask", "quit", "mcp", "skills", "name",
-            "compact",
         ] {
             assert!(!names.contains(&gone), "{gone} should be gone");
         }
         for kept in [
-            "model", "thinking", "resume", "clear", "reload", "tree", "help", "exit",
+            "model",
+            "thinking",
+            "resume",
+            "clear",
+            "reload",
+            "tree",
+            "help",
+            "exit",
+            "compact",
+            "context",
+            "usage",
+            "permission",
+            "agents",
         ] {
             assert!(names.contains(&kept), "{kept} should be listed");
         }
