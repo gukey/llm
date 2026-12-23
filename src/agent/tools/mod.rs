@@ -795,6 +795,7 @@ mod bash;
 mod edit;
 mod read;
 mod write;
+pub(crate) mod write_gate;
 
 #[cfg(test)]
 mod tests;

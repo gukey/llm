@@ -75,6 +75,10 @@ impl Tool for EditTool {
     }
     fn execute(&self, args: &Value, cwd: &Path, _log: &mut dyn FnMut(ToolProgress)) -> ToolOutput {
         let path = resolve_path(cwd, args["path"].as_str().unwrap_or(""));
+        if crate::core::http::interrupted() {
+            return ToolOutput::err("edit cancelled before execution; no file was modified");
+        }
+        let _workspace_gate = crate::agent::tools::write_gate::shared();
         // concurrent sub-agents never write the same file at once
         if let Err(e) = crate::agent::multi::check_file_claim(cwd, &path) {
             return ToolOutput::err(e);
@@ -101,6 +105,11 @@ impl Tool for EditTool {
         // write the file back the way it reads: its own dominant line ending
         // and its BOM (both restored after working in LF space)
         let final_text = format!("{}{}", plan.bom, restore_line_endings(&merged, plan.ending));
+        // Planning can take a while on a large file; cancellation may have
+        // arrived since the entry check. Do not write in that case.
+        if crate::core::http::interrupted() {
+            return ToolOutput::err("edit cancelled before writing; no change was made");
+        }
         match crate::core::fsx::write_atomic(&path, final_text.as_bytes(), None) {
             Ok(()) => {
                 let mut out = format!(

@@ -55,9 +55,23 @@ impl Tool for WriteTool {
     fn execute(&self, args: &Value, cwd: &Path, _log: &mut dyn FnMut(ToolProgress)) -> ToolOutput {
         let path = resolve_path(cwd, args["path"].as_str().unwrap_or(""));
         let content = args["content"].as_str().unwrap_or("");
+        if crate::core::http::interrupted() {
+            return ToolOutput::err("write cancelled before execution; no file was modified");
+        }
+        // Arbitrary shells take the exclusive side of this gate for their
+        // whole process tree; a path write waits for them and then holds the
+        // shared side until the atomic replace finishes.
+        let _workspace_gate = crate::agent::tools::write_gate::shared();
         // concurrent sub-agents never write the same file at once
         if let Err(e) = crate::agent::multi::check_file_claim(cwd, &path) {
             return ToolOutput::err(e);
+        }
+        // Cancellation can land while waiting for the claim or between planning
+        // and the side effects below; re-check immediately before touching disk.
+        if crate::core::http::interrupted() {
+            return ToolOutput::err(
+                "write cancelled before modifying the file; no change was made",
+            );
         }
         if let Some(parent) = path.parent()
             && let Err(e) = std::fs::create_dir_all(parent)

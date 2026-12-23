@@ -31,6 +31,16 @@ impl Tool for BashTool {
         let command = args["command"].as_str().unwrap_or("");
         // 0 means no timeout: the command runs until it exits
         let timeout = args["timeout"].as_u64().unwrap_or(0);
+        if crate::core::http::interrupted() {
+            return ToolOutput::err("bash command cancelled before execution");
+        }
+        // A shell command may write any path; serialize all arbitrary shells
+        // and path-scoped file writers in this workspace for the command's
+        // entire lifetime (including cancellation/cleanup).
+        let _workspace_gate = crate::agent::tools::write_gate::exclusive();
+        if crate::core::http::interrupted() {
+            return ToolOutput::err("bash command cancelled before execution");
+        }
         let outcome = crate::platform::run_shell_stream(
             command,
             cwd,

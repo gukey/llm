@@ -140,6 +140,10 @@ pub struct SubTask {
 pub enum TaskStatus {
     Pending,
     Running,
+    /// The task stopped producing new work and is waiting for its worker to
+    /// exit and release resources. It is still non-terminal: the worker may
+    /// finish an in-flight write or outlive the grace period.
+    Cancelling,
     Done,
     Failed,
     Timeout,
@@ -152,6 +156,7 @@ impl TaskStatus {
         match self {
             TaskStatus::Pending => "pending",
             TaskStatus::Running => "running",
+            TaskStatus::Cancelling => "cancelling",
             TaskStatus::Done => "done",
             TaskStatus::Failed => "failed",
             TaskStatus::Timeout => "timeout",
@@ -160,7 +165,10 @@ impl TaskStatus {
         }
     }
     pub fn is_terminal(&self) -> bool {
-        !matches!(self, TaskStatus::Pending | TaskStatus::Running)
+        !matches!(
+            self,
+            TaskStatus::Pending | TaskStatus::Running | TaskStatus::Cancelling
+        )
     }
     pub fn is_success(&self) -> bool {
         matches!(self, TaskStatus::Done)
@@ -201,6 +209,11 @@ pub struct AgentBoard {
     pub updated: String,
     #[serde(default)]
     pub tasks: Vec<AgentTaskRecord>,
+    /// Sub-agent request records waiting for the parent session to drain.
+    /// In-memory only: the parent's `usage/<thread>.json` ledger persists
+    /// them exactly once, so the board file never double-counts on reload.
+    #[serde(skip)]
+    pub usage_records: Vec<crate::agent::usage::RequestRecord>,
 }
 
 impl AgentBoard {
@@ -376,25 +389,50 @@ impl Drop for AgentScope {
     }
 }
 
-/// Claim a file for the active sub-agent before it writes. Outside a child
-/// agent (the main agent) this is always allowed. Inside a child, a path
-/// already claimed by a *different* running agent is refused so two agents
-/// never write the same file at once without coordination.
+/// Claim a file for the active sub-agent before it writes. A path already
+/// claimed by a *different* running agent is refused so two agents never write
+/// the same file at once without coordination. Claims are released by the
+/// owning worker's [`ClaimGuard`] only when that thread actually exits, so a
+/// cancelled worker that outlived the batch's grace period still fences its
+/// paths. The main agent has no claim of its own, but is refused for a path
+/// that is currently claimed by a still-live worker for the same reason.
 pub fn check_file_claim(cwd: &std::path::Path, path: &std::path::Path) -> Result<(), String> {
-    let Some(agent) = ACTIVE_AGENT.with(|cell| cell.borrow().clone()) else {
-        return Ok(());
-    };
+    let agent = ACTIVE_AGENT.with(|cell| cell.borrow().clone());
     let normalized = normalize_path(cwd, path);
     let mut claims = crate::core::sync::lock(claim_registry());
     match claims.get(&normalized) {
-        Some(owner) if owner != &agent => Err(format!(
-            "文件 {} 正被 {owner} 占用，不能同时修改；请交由主 Agent 协调或在独立工作区进行",
+        Some(owner) if agent.as_deref() != Some(owner.as_str()) => Err(format!(
+            "文件 {} 正被 {owner} 占用（该 Agent 可能正在退出或清理），不能同时修改；\
+             请等待其退出、交由主 Agent 协调或在独立工作区进行",
             path.display()
         )),
         _ => {
-            claims.insert(normalized, agent);
+            if let Some(agent) = agent {
+                claims.insert(normalized, agent);
+            }
             Ok(())
         }
+    }
+}
+
+/// Releases every file claim owned by one worker when that worker's thread
+/// returns or unwinds. The scheduler must never release a live worker's
+/// claims on its behalf.
+struct ClaimGuard {
+    agent: String,
+}
+
+impl ClaimGuard {
+    fn new(agent: &str) -> ClaimGuard {
+        ClaimGuard {
+            agent: agent.to_string(),
+        }
+    }
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        release_claims(&self.agent);
     }
 }
 
@@ -756,12 +794,74 @@ struct ChildOutcome {
     elapsed_ms: u64,
 }
 
+/// Apply one worker attempt's outcome to its task record. The scheduler has
+/// already consumed the attempt's usage and timing before calling this.
+fn apply_record_outcome(
+    record: &mut AgentTaskRecord,
+    outcome: &ChildOutcome,
+    can_retry: bool,
+    interrupted: bool,
+    cancel_intent: Option<(TaskStatus, String)>,
+) {
+    if record.status.is_terminal() {
+        // A result that arrives after the record already settled is stale:
+        // keep its status and summary.
+        return;
+    }
+    if record.status == TaskStatus::Cancelling {
+        // The worker confirmed it exited. A genuinely completed outcome wins
+        // over the pending cancel decision; otherwise report why it stopped.
+        if outcome.status.is_success() {
+            record.status = TaskStatus::Done;
+            record.result_summary = outcome.summary.clone();
+            record.error = None;
+        } else if let Some((status, error)) = cancel_intent {
+            record.status = status;
+            record.result_summary = outcome.summary.clone();
+            record.error = Some(error);
+        } else {
+            record.status = outcome.status.clone();
+            record.result_summary = outcome.summary.clone();
+            record.error = outcome.error.clone();
+        }
+        return;
+    }
+    if !outcome.status.is_success()
+        && !matches!(outcome.status, TaskStatus::Cancelled | TaskStatus::Timeout)
+        && can_retry
+    {
+        if interrupted {
+            // A retry must never start after cancellation.
+            record.status = TaskStatus::Cancelled;
+            record.result_summary = outcome.summary.clone();
+            record.error = Some("用户中断，已取消".to_string());
+        } else {
+            // bounded retry: go back to pending, the scheduler re-runs it on
+            // the next pass
+            record.status = TaskStatus::Pending;
+            record.error = None;
+        }
+    } else if outcome.status.is_success() {
+        record.status = TaskStatus::Done;
+        record.result_summary = outcome.summary.clone();
+        record.error = None;
+    } else {
+        record.status = outcome.status.clone();
+        record.result_summary = outcome.summary.clone();
+        record.error = outcome.error.clone();
+    }
+}
+
 struct Running {
     token: Arc<AtomicBool>,
     /// this child's own HTTP agent: shutdown() closes its sockets so a
     /// blocked connect/read returns at once when the task is cancelled
     agent: ureq::Agent,
     started: std::time::Instant,
+    /// Set by the worker immediately before it sends its result. A completed
+    /// result that is still waiting in the channel must not be overwritten by
+    /// a timeout or cancellation decision taken in the same scheduler pass.
+    completed: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -838,6 +938,10 @@ fn run_batch(
     // hard token allowance reserved for each running attempt when a batch
     // budget is set; unused allowance is released when the attempt ends
     let mut attempt_caps: HashMap<String, u64> = HashMap::new();
+    // Why a task entered `Cancelling` and the terminal status/message to report
+    // once its worker confirms it stopped. Kept after a grace-period detach so
+    // a late result can still settle the record if the batch is still alive.
+    let mut cancel_intent: HashMap<String, (TaskStatus, String)> = HashMap::new();
     let mut reap_at: HashMap<String, std::time::Instant> = HashMap::new();
     let mut interrupted = false;
     let mut dirty = false;
@@ -876,7 +980,9 @@ fn run_batch(
                     {
                         let _ = handle.join();
                     }
-                    release_claims(&claim_id(&id));
+                    // File claims are owned by the worker's `ClaimGuard` and
+                    // are released only when its thread actually exits; the
+                    // scheduler must not release a detached worker's claims.
                     let reported = attempt_tokens.remove(&id).unwrap_or(0);
                     attempt_caps.remove(&id);
                     reap_at.remove(&id);
@@ -888,26 +994,19 @@ fn run_batch(
                     if let Some(record) = records.iter_mut().find(|r| r.id == id) {
                         record.tokens = record.tokens.saturating_add(extra);
                         record.elapsed_ms = outcome.elapsed_ms;
-                        if record.status == TaskStatus::Cancelled
-                            || record.status == TaskStatus::Timeout
-                        {
-                            // a late result after cancel/timeout is ignored
-                        } else if !outcome.status.is_success()
-                            && task.is_some_and(|t| record.attempts <= t.retries)
-                        {
-                            // bounded retry: go back to pending, the scheduler
-                            // re-runs it on the next pass
-                            record.status = TaskStatus::Pending;
-                            record.error = None;
-                        } else if outcome.status.is_success() {
-                            record.status = TaskStatus::Done;
-                            record.result_summary = outcome.summary;
-                            record.error = None;
+                        let can_retry = task.is_some_and(|t| record.attempts <= t.retries);
+                        let intent = if record.status == TaskStatus::Cancelling {
+                            cancel_intent.remove(&id)
                         } else {
-                            record.status = outcome.status;
-                            record.result_summary = outcome.summary;
-                            record.error = outcome.error;
-                        }
+                            None
+                        };
+                        apply_record_outcome(
+                            record,
+                            &outcome,
+                            can_retry,
+                            interrupted || crate::core::http::interrupted(),
+                            intent,
+                        );
                     }
                     log(ToolProgress::Lane {
                         lane: lane(&id),
@@ -934,20 +1033,28 @@ fn run_batch(
         if crate::core::http::interrupted() && !interrupted {
             interrupted = true;
             let now = std::time::Instant::now();
-            for run in running.values() {
-                run.cancel();
-            }
             for record in records.iter_mut() {
                 if record.status == TaskStatus::Pending {
                     record.status = TaskStatus::Cancelled;
                     record.error = Some("用户中断，已取消".to_string());
                     dirty = true;
                 } else if record.status == TaskStatus::Running {
-                    if let Some(run) = running.get(&record.id) {
-                        record.elapsed_ms = now.duration_since(run.started).as_millis() as u64;
+                    let Some(run) = running.get(&record.id) else {
+                        continue;
+                    };
+                    if run.completed.load(Ordering::Acquire) {
+                        // The worker already sent its result; let the drain at
+                        // the top of the next pass settle it truthfully.
+                        continue;
                     }
-                    record.status = TaskStatus::Cancelled;
-                    record.error = Some("用户中断，已取消".to_string());
+                    run.cancel();
+                    record.elapsed_ms = now.duration_since(run.started).as_millis() as u64;
+                    record.status = TaskStatus::Cancelling;
+                    record.error = Some("用户中断，正在停止子 Agent 并清理…".to_string());
+                    cancel_intent.insert(
+                        record.id.clone(),
+                        (TaskStatus::Cancelled, "用户中断，已取消".to_string()),
+                    );
                     reap_at.insert(record.id.clone(), now + std::time::Duration::from_secs(3));
                     dirty = true;
                 }
@@ -969,14 +1076,19 @@ fn run_batch(
                 .or(ctx.config.timeout_secs);
             if let Some(limit) = limit
                 && now.duration_since(run.started).as_secs() >= limit
+                && !run.completed.load(Ordering::Acquire)
             {
                 run.cancel();
-                record.status = TaskStatus::Timeout;
-                record.error = Some(format!("超过 {limit}s 超时，已取消"));
+                record.status = TaskStatus::Cancelling;
+                record.error = Some(format!("超过 {limit}s 超时，正在停止子 Agent 并清理…"));
                 record.elapsed_ms = now.duration_since(run.started).as_millis() as u64;
                 // Release this attempt's reserved budget; the worker is being
                 // stopped and a stuck one must not hold the batch forever.
                 attempt_caps.remove(&record.id);
+                cancel_intent.insert(
+                    record.id.clone(),
+                    (TaskStatus::Timeout, format!("超过 {limit}s 超时，已取消")),
+                );
                 reap_at.insert(record.id.clone(), now + std::time::Duration::from_secs(3));
                 dirty = true;
             }
@@ -986,7 +1098,8 @@ fn run_batch(
         let crashed: Vec<String> = running
             .iter()
             .filter(|(id, run)| {
-                run.handle.as_ref().is_some_and(|h| h.is_finished())
+                !run.completed.load(Ordering::Acquire)
+                    && run.handle.as_ref().is_some_and(|h| h.is_finished())
                     && records.iter().any(|r| &r.id == *id)
             })
             .map(|(id, _)| id.clone())
@@ -997,20 +1110,28 @@ fn run_batch(
             {
                 let _ = handle.join();
             }
-            release_claims(&claim_id(&id));
             attempt_caps.remove(&id);
-            if let Some(record) = records.iter_mut().find(|r| r.id == id)
-                && record.status == TaskStatus::Running
-            {
-                record.status = TaskStatus::Failed;
-                record.error = Some("子 Agent 线程异常结束".to_string());
+            reap_at.remove(&id);
+            if let Some(record) = records.iter_mut().find(|r| r.id == id) {
+                if record.status == TaskStatus::Running {
+                    record.status = TaskStatus::Failed;
+                    record.error = Some("子 Agent 线程异常结束".to_string());
+                } else if record.status == TaskStatus::Cancelling {
+                    if let Some((status, message)) = cancel_intent.remove(&id) {
+                        record.status = status;
+                        record.error = Some(format!("{message}（清理期间线程异常结束）"));
+                    } else {
+                        record.status = TaskStatus::Failed;
+                        record.error = Some("子 Agent 线程在清理期间异常结束".to_string());
+                    }
+                }
             }
             dirty = true;
         }
-        // Timeout/cancel starts a 3s grace; after it, detach the stuck worker
-        // instead of letting one unresponsive thread hold the whole batch.
-        // Its cooperative token and HTTP sockets were already shut down; the
-        // terminal status and reason remain visible in the board/result.
+        // Timeout/cancel starts a 3s grace. If the worker still has not exited,
+        // detach it instead of letting one unresponsive thread hold the batch
+        // forever, but keep the record visibly in `Cancelling` (never claim it
+        // stopped) and keep its file claims fenced until the thread exits.
         let now = std::time::Instant::now();
         let expired: Vec<String> = reap_at
             .iter()
@@ -1018,20 +1139,46 @@ fn run_batch(
             .map(|(id, _)| id.clone())
             .collect();
         for id in expired {
-            reap_at.remove(&id);
-            if let Some(mut run) = running.remove(&id)
-                && run.handle.as_ref().is_some_and(|h| h.is_finished())
-                && let Some(handle) = run.handle.take()
+            let Some(run) = running.get(&id) else {
+                reap_at.remove(&id);
+                continue;
+            };
+            if run.completed.load(Ordering::Acquire)
+                || run.handle.as_ref().is_some_and(|h| h.is_finished())
             {
-                let _ = handle.join();
+                // The result is already in the channel (or the thread ended
+                // without one and the crash check above handles it next pass).
+                continue;
             }
-            release_claims(&claim_id(&id));
+            reap_at.remove(&id);
+            let Some(run) = running.remove(&id) else {
+                continue;
+            };
+            // Dropping the JoinHandle detaches the still-running worker. Its
+            // `ClaimGuard` stays alive with the thread and releases its file
+            // claims only when the thread actually exits.
+            drop(run.handle);
             attempt_caps.remove(&id);
-            if let Some(record) = records.iter_mut().find(|r| r.id == id)
-                && record.status == TaskStatus::Running
-            {
-                record.status = TaskStatus::Cancelled;
-                record.error = Some("子 Agent 未在宽限期内退出，已放弃等待".to_string());
+            if let Some(record) = records.iter_mut().find(|r| r.id == id) {
+                if record.status == TaskStatus::Running {
+                    record.status = TaskStatus::Cancelling;
+                    cancel_intent.entry(id.clone()).or_insert_with(|| {
+                        (
+                            TaskStatus::Cancelled,
+                            "子 Agent 在宽限期后仍未确认退出".to_string(),
+                        )
+                    });
+                }
+                if record.status == TaskStatus::Cancelling {
+                    let previous = record
+                        .error
+                        .take()
+                        .unwrap_or_else(|| "任务已取消".to_string());
+                    record.error = Some(format!(
+                        "{previous}；3s 宽限期结束但子 Agent 线程仍在退出/清理中（已停止等待，\
+                         未确认停止），文件占用保留到线程真正退出"
+                    ));
+                }
             }
             dirty = true;
         }
@@ -1043,6 +1190,13 @@ fn run_batch(
             .map(|(i, _)| i)
             .collect();
         for index in ready {
+            // The ready list was computed once above; cancellation can land
+            // while earlier tasks in this pass are being prepared. Re-check
+            // before every task so a cancelled batch never spawns a new
+            // attempt. The next scheduler pass takes the global-cancel branch.
+            if interrupted || crate::core::http::interrupted() {
+                break;
+            }
             let task = tasks[index].clone();
             // dependency gating
             let mut waiting = false;
@@ -1125,6 +1279,11 @@ fn run_batch(
             if blocked_by_scope {
                 continue;
             }
+            // Last check immediately before marking the task running/spawning;
+            // the thread body also checks its token before doing any work.
+            if interrupted || crate::core::http::interrupted() {
+                break;
+            }
             // start the task
             records[index].status = TaskStatus::Running;
             records[index].attempts = records[index].attempts.saturating_add(1);
@@ -1133,6 +1292,8 @@ fn run_batch(
             dirty = true;
             let token = Arc::new(AtomicBool::new(false));
             let child_cancel = Arc::clone(&token);
+            let completed = Arc::new(AtomicBool::new(false));
+            let completed_for_child = Arc::clone(&completed);
             let child_agent = crate::core::http::owned_agent();
             let agent_for_child = child_agent.clone();
             let task_clone = task.clone();
@@ -1155,6 +1316,10 @@ fn run_batch(
                         &child_cancel,
                         &agent_for_child,
                     );
+                    // Mark completion before sending: a timeout/cancel that
+                    // observes this must leave the queued result for the
+                    // scheduler's drain to settle normally.
+                    completed_for_child.store(true, Ordering::Release);
                     let _ = tx_clone.send(ChildMsg::Result { id, outcome });
                 });
             match handle {
@@ -1168,6 +1333,7 @@ fn run_batch(
                             token,
                             agent: child_agent,
                             started: std::time::Instant::now(),
+                            completed,
                             handle: Some(handle),
                         },
                     );
@@ -1210,10 +1376,14 @@ fn run_batch(
         }
         std::thread::sleep(std::time::Duration::from_millis(15));
     }
-    // cancelled/timed-out threads get a bounded grace to exit; never leak a
-    // handle we can join quickly, never block the task on a stuck one
-    for run in running.values_mut() {
+    // Defensive final sweep: normally the loop only exits after `running` is
+    // empty. If anything is still here, give it the same bounded grace, but
+    // never pretend it stopped: keep it `Cancelling` and leave its file claims
+    // to its own `ClaimGuard` (released only when the thread really exits).
+    for run in running.values() {
         run.cancel();
+    }
+    for (id, run) in running.iter_mut() {
         if let Some(handle) = run.handle.take() {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             while !handle.is_finished() && std::time::Instant::now() < deadline {
@@ -1221,13 +1391,25 @@ fn run_batch(
             }
             if handle.is_finished() {
                 let _ = handle.join();
+            } else {
+                // Dropping the handle detaches the still-running thread; its
+                // claims remain fenced by the worker's own guard.
+                drop(handle);
             }
         }
-    }
-    // A worker that failed to exit within the grace period must not keep its
-    // file claims alive after the batch has returned.
-    for id in running.keys() {
-        release_claims(&claim_id(id));
+        if let Some(record) = records.iter_mut().find(|r| &r.id == id)
+            && !record.status.is_terminal()
+        {
+            record.status = TaskStatus::Cancelling;
+            record.error = Some(
+                "批次收尾时子 Agent 线程仍在退出/清理中（已停止等待，未确认停止），\
+                 文件占用保留到线程真正退出"
+                    .to_string(),
+            );
+            cancel_intent
+                .entry(id.clone())
+                .or_insert_with(|| (TaskStatus::Cancelled, "子 Agent 未确认退出".to_string()));
+        }
     }
     // persist the board and build the model-visible summary
     persist_board(&ctx, &records);
@@ -1298,8 +1480,22 @@ fn run_one(
 ) -> ChildOutcome {
     let started = std::time::Instant::now();
     let _agent_scope = install_agent_scope(agent_scope_id);
+    // Owns this worker's file claims. It drops only when the worker thread
+    // returns or unwinds, never when the scheduler stops waiting for it.
+    let _claim_guard = ClaimGuard::new(agent_scope_id);
     let _cancel_scope = crate::platform::interrupt::local_scope(Arc::clone(cancel));
     let _http_scope = crate::core::http::cancel_scope_on(Arc::clone(cancel), agent.clone());
+    // A task can be cancelled between being marked ready and its worker
+    // starting. Do nothing (no model resolution, no worktree) in that case.
+    if cancel.load(Ordering::Relaxed) || crate::core::http::interrupted() {
+        return ChildOutcome {
+            status: TaskStatus::Cancelled,
+            summary: String::new(),
+            error: Some("任务在开始前已取消".to_string()),
+            tokens: 0,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        };
+    }
 
     // model: explicit > per-agent-type config > inherited main model
     let configured = task
@@ -1351,13 +1547,13 @@ fn run_one(
     // working directory: an isolated worktree when requested, else cwd
     let mut cwd = parent_cwd.to_path_buf();
     let mut worktree_summary = String::new();
-    let mut worktree: Option<PathBuf> = None;
+    let mut worktree: Option<(PathBuf, String)> = None;
     if task.worktree {
         match create_worktree(parent_cwd, &task.id) {
             Ok((path, branch)) => {
                 cwd = path.clone();
-                worktree = Some(path);
                 worktree_summary = format!("\n独立 Git 工作区分支: {branch}");
+                worktree = Some((path, branch));
             }
             Err(e) => {
                 return ChildOutcome {
@@ -1424,6 +1620,21 @@ fn run_one(
     let hooks = empty_hooks();
     let tx_phase = tx.clone();
     let task_id = task.id.clone();
+    let qualified_model = model.qualified_id();
+    let usage_pricing = crate::agent::usage::pricing_for_model(
+        &crate::core::config::read_root_or_die(),
+        &qualified_model,
+    );
+    let usage_board = Arc::clone(&ctx.board);
+    let usage_scope = crate::agent::usage::RequestScope {
+        batch_id: agent_scope_id
+            .strip_prefix("agent-")
+            .and_then(|rest| rest.get(..26))
+            .map(str::to_string),
+        task_id: Some(task.id.clone()),
+        agent: Some(task.agent.clone()),
+        label: Some(task.name.clone()),
+    };
     // Sum every model request this child is billed for (completed rounds,
     // failed-round usage and summarizer folds), mirroring the session's
     // accounting, instead of trusting `AgentOutcome.usage` (last round only).
@@ -1443,6 +1654,17 @@ fn run_one(
             total.add(usage);
             child_usage.set(total);
             last_child_usage.set(Some(usage));
+            let record = crate::agent::usage::RequestRecord::from_usage(
+                Some(usage),
+                0,
+                Some(&qualified_model),
+                usage_pricing.as_ref(),
+                crate::agent::usage::RequestOutcome::Completed,
+            )
+            .with_scope(usage_scope.clone());
+            crate::core::sync::lock(&usage_board)
+                .usage_records
+                .push(record);
             let tokens = total.input.saturating_add(total.output);
             let delta = tokens.saturating_sub(reported_tokens.replace(tokens));
             if delta > 0 {
@@ -1519,6 +1741,27 @@ fn run_one(
     };
     if let Some(usage) = final_extra {
         total_usage.add(usage);
+        let interrupted = crate::core::http::interrupted()
+            || crate::platform::interrupt::local_cancelled()
+            || cancel.load(Ordering::Relaxed);
+        let outcome = if interrupted {
+            crate::agent::usage::RequestOutcome::Cancelled
+        } else if result.is_ok() {
+            crate::agent::usage::RequestOutcome::Completed
+        } else {
+            crate::agent::usage::RequestOutcome::Failed
+        };
+        let record = crate::agent::usage::RequestRecord::from_usage(
+            Some(usage),
+            0,
+            Some(&qualified_model),
+            usage_pricing.as_ref(),
+            outcome,
+        )
+        .with_scope(usage_scope.clone());
+        crate::core::sync::lock(&usage_board)
+            .usage_records
+            .push(record);
     }
     let tokens = total_usage.input.saturating_add(total_usage.output);
 
@@ -1556,9 +1799,20 @@ fn run_one(
         }
     };
 
-    if let Some(worktree_path) = worktree {
-        finalize_worktree(ctx, &worktree_path, &mut outcome.summary);
+    if let Some((worktree_path, branch)) = worktree {
+        finalize_worktree(
+            ctx,
+            &worktree_path,
+            &branch,
+            &outcome.status,
+            &mut outcome.summary,
+        );
     }
+    // Test-only hook modelling a stuck worker that has not exited even after
+    // its run returned; used to exercise the scheduler's grace-period detach
+    // while the worker still owns its file claims.
+    #[cfg(test)]
+    test_hooks::wait_if_held(&task.id);
     outcome
 }
 
@@ -1581,17 +1835,168 @@ fn empty_hooks() -> &'static crate::agent::ext::Extensions {
     EMPTY.get_or_init(crate::agent::ext::Extensions::empty)
 }
 
+const GIT_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const GIT_WORKTREE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+struct GitOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+impl GitOutput {
+    fn detail(&self) -> String {
+        let stderr = self.stderr.trim();
+        if !stderr.is_empty() {
+            stderr.to_string()
+        } else {
+            self.stdout.trim().to_string()
+        }
+    }
+}
+
+/// Resolve the git executable. Normal installs use PATH; the local test/build
+/// environment may only have a portable MinGit under the temp directory, which
+/// is accepted as a fallback without mutating the process environment.
+fn git_program() -> PathBuf {
+    static GIT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    GIT.get_or_init(|| {
+        if std::process::Command::new("git")
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return PathBuf::from("git");
+        }
+        let mut candidates = Vec::new();
+        if let Some(temp) = std::env::var_os("TEMP") {
+            candidates.push(
+                PathBuf::from(temp)
+                    .join("yak-build-tools")
+                    .join("MinGit")
+                    .join("cmd")
+                    .join("git.exe"),
+            );
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(local)
+                    .join("Temp")
+                    .join("yak-build-tools")
+                    .join("MinGit")
+                    .join("cmd")
+                    .join("git.exe"),
+            );
+        }
+        #[cfg(windows)]
+        candidates.push(PathBuf::from(r"C:\Program Files\Git\cmd\git.exe"));
+        candidates
+            .into_iter()
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| PathBuf::from("git"))
+    })
+    .clone()
+}
+
+/// Run one git command with a hard deadline. Stdout/stderr are drained on
+/// reader threads so a large `git status` cannot deadlock on a full pipe while
+/// the parent polls for exit.
+fn run_git(
+    cwd: &std::path::Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<GitOutput, String> {
+    use std::io::Read as _;
+    let program = git_program();
+    let mut child = std::process::Command::new(&program)
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("无法启动 git ({}): {e}", program.display()))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err(format!(
+                        "git {} 在 {}s 内未完成，已终止",
+                        args.join(" "),
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(format!("等待 git 失败: {e}"));
+            }
+        }
+    };
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Ok(GitOutput {
+        success: status.success(),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
+fn default_worktrees_root() -> PathBuf {
+    crate::core::config::user_dir()
+        .join("tmp")
+        .join("worktrees")
+}
+
 /// Create a detached worktree on a fresh branch for an isolated development
 /// subtask. Returns the worktree path and branch name.
 fn create_worktree(cwd: &std::path::Path, id: &str) -> Result<(PathBuf, String), String> {
-    let root = crate::core::config::user_dir()
-        .join("tmp")
-        .join("worktrees")
-        .join(format!(
-            "{}-{}",
-            crate::core::text::truncate_chars(id, 12),
-            crate::core::db::ulid()
-        ));
+    create_worktree_in(&default_worktrees_root(), cwd, id)
+}
+
+/// Same as [`create_worktree`], with the base directory injected so tests can
+/// keep every worktree under their own scratch tree instead of the user's
+/// `~/.yak/tmp/worktrees`.
+fn create_worktree_in(
+    root_base: &std::path::Path,
+    cwd: &std::path::Path,
+    id: &str,
+) -> Result<(PathBuf, String), String> {
+    let root = root_base.join(format!(
+        "{}-{}",
+        crate::core::text::truncate_chars(id, 12),
+        crate::core::db::ulid()
+    ));
     if let Some(parent) = root.parent() {
         crate::core::fsx::create_private_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -1600,42 +2005,141 @@ fn create_worktree(cwd: &std::path::Path, id: &str) -> Result<(PathBuf, String),
         crate::core::text::truncate_chars(id, 12),
         &crate::core::db::ulid()[..6]
     );
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(["worktree", "add", "-b", &branch])
-        .arg(&root)
-        .arg("HEAD")
-        .output()
-        .map_err(|e| format!("git 不可用: {e}"))?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    let root_arg = root.to_string_lossy().into_owned();
+    let result = run_git(
+        cwd,
+        &["worktree", "add", "-b", &branch, &root_arg, "HEAD"],
+        GIT_WORKTREE_TIMEOUT,
+    )?;
+    if !result.success {
+        let detail = result.detail();
+        return Err(if detail.is_empty() {
+            "git worktree add 失败（退出状态非零）".to_string()
+        } else {
+            format!("git worktree add 失败: {detail}")
+        });
     }
     Ok((root, branch))
 }
 
-/// Capture any uncommitted worktree change stats, then remove the worktree
-/// (the branch and its commits stay in the repository for the main agent).
-fn finalize_worktree(ctx: &AgentContext, worktree: &std::path::Path, summary: &mut String) {
-    let diff = std::process::Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["diff", "--stat", "HEAD"])
-        .output();
-    if let Ok(output) = diff
-        && output.status.success()
-    {
-        let text = String::from_utf8_lossy(&output.stdout);
-        if !text.trim().is_empty() {
-            summary.push_str(&format!("\n独立工作区未提交改动统计:\n{}", text.trim()));
+/// Settle an isolated worktree without ever discarding work. A dirty tree
+/// (tracked modifications or untracked files), a cancelled/failed task, or a
+/// status/remove command that cannot be confirmed keeps the worktree on disk
+/// and reports its path, branch and state. Only a confirmed-clean worktree of
+/// a completed task is removed, without `--force`; the branch stays in the
+/// repository for the main agent to review/merge.
+fn finalize_worktree(
+    ctx: &AgentContext,
+    worktree: &std::path::Path,
+    branch: &str,
+    task_status: &TaskStatus,
+    summary: &mut String,
+) {
+    let location = format!("  路径: {}\n  分支: {branch}", worktree.display());
+    let status = match run_git(
+        worktree,
+        &["status", "--porcelain", "--untracked-files=all"],
+        GIT_STATUS_TIMEOUT,
+    ) {
+        Ok(output) if output.success => output.stdout,
+        Ok(output) => {
+            summary.push_str(&format!(
+                "\n独立 Git 工作区状态无法确认，已保留未删除:\n{location}\n  错误: {}\n",
+                output.detail()
+            ));
+            return;
+        }
+        Err(error) => {
+            summary.push_str(&format!(
+                "\n独立 Git 工作区状态无法确认，已保留未删除:\n{location}\n  错误: {error}\n"
+            ));
+            return;
+        }
+    };
+    let dirty = status.trim();
+    if !dirty.is_empty() {
+        let shown = crate::core::text::truncate_chars(dirty, 4000);
+        let listed = shown
+            .lines()
+            .map(|line| format!("    {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        summary.push_str(&format!(
+            "\n独立 Git 工作区有未提交/未跟踪改动或冲突（任务状态: {}），已保留未删除:\n{location}\n  \
+             状态（git status --porcelain --untracked-files=all）:\n{listed}\n",
+            task_status.as_str()
+        ));
+        return;
+    }
+    if !task_status.is_success() {
+        summary.push_str(&format!(
+            "\n子 Agent 未成功完成（{}），独立 Git 工作区已保留未删除:\n{location}\n",
+            task_status.as_str()
+        ));
+        return;
+    }
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    match run_git(
+        &ctx.cwd,
+        &["worktree", "remove", &worktree_arg],
+        GIT_WORKTREE_TIMEOUT,
+    ) {
+        Ok(output) if output.success => summary.push_str(&format!(
+            "\n独立 Git 工作区干净，已移除工作树目录（分支 {branch} 保留，提交历史仍在）\n"
+        )),
+        Ok(output) => summary.push_str(&format!(
+            "\n独立 Git 工作区干净但移除失败，已保留未删除:\n{location}\n  错误: {}\n",
+            output.detail()
+        )),
+        Err(error) => summary.push_str(&format!(
+            "\n独立 Git 工作区干净但移除失败，已保留未删除:\n{location}\n  错误: {error}\n"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod test_hooks {
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+    pub(super) type Gate = Arc<(Mutex<bool>, Condvar)>;
+
+    static EXIT_HOLDS: OnceLock<Mutex<Vec<(String, Gate)>>> = OnceLock::new();
+
+    fn holds() -> &'static Mutex<Vec<(String, Gate)>> {
+        EXIT_HOLDS.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    /// Make the next worker with `task_id` block right before returning from
+    /// `run_one` until the returned gate is released.
+    pub(super) fn hold_worker_exit(task_id: &str) -> Gate {
+        let gate: Gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut held = holds().lock().unwrap_or_else(|e| e.into_inner());
+        held.push((task_id.to_string(), Arc::clone(&gate)));
+        gate
+    }
+
+    pub(super) fn wait_if_held(task_id: &str) {
+        let gate = {
+            let mut held = holds().lock().unwrap_or_else(|e| e.into_inner());
+            held.iter()
+                .position(|(id, _)| id == task_id)
+                .map(|position| held.remove(position).1)
+        };
+        let Some(gate) = gate else {
+            return;
+        };
+        let (lock, wake) = &*gate;
+        let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*released {
+            released = wake.wait(released).unwrap_or_else(|e| e.into_inner());
         }
     }
-    let _ = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&ctx.cwd)
-        .args(["worktree", "remove", "--force"])
-        .arg(worktree)
-        .output();
+
+    pub(super) fn release_worker_exit(gate: &Gate) {
+        let (lock, wake) = &**gate;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        wake.notify_all();
+    }
 }
 
 #[cfg(test)]
@@ -1832,6 +2336,18 @@ mod tests {
                         if last_user.contains("SLOW:") {
                             let ms: u64 = last_user
                                 .split("SLOW:")
+                                .nth(1)
+                                .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+                                .and_then(|n| n.parse().ok())
+                                .unwrap_or(100);
+                            std::thread::sleep(std::time::Duration::from_millis(ms));
+                        }
+                        // Like SLOW:, but only after the tool result comes
+                        // back: lets a test finish a real write first and then
+                        // hold the child's next model request open.
+                        if has_tool_result && last_user.contains("SLOWAFTERTOOL:") {
+                            let ms: u64 = last_user
+                                .split("SLOWAFTERTOOL:")
                                 .nth(1)
                                 .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
                                 .and_then(|n| n.parse().ok())
@@ -2145,10 +2661,18 @@ mod tests {
             // a different file stays free
             assert!(check_file_claim(&dir, &dir.join("other.txt")).is_ok());
         }
-        // the main agent (no scope) is never blocked
-        assert!(check_file_claim(&dir, &path).is_ok());
+        // Claims stay fenced while their owning worker is alive, including
+        // after the scheduler has stopped waiting for it; the main agent has
+        // no active-agent scope, and is refused for a path another live
+        // worker still claims.
+        let err = check_file_claim(&dir, &path).unwrap_err();
+        assert!(err.contains("agent-one"), "{err}");
         release_claims("agent-one");
         release_claims("agent-two");
+        // Once released (a worker's guard does this on real thread exit), the
+        // main agent and unrelated paths are allowed again.
+        assert!(check_file_claim(&dir, &path).is_ok());
+        assert!(check_file_claim(&dir, &dir.join("other.txt")).is_ok());
         {
             let _scope = install_agent_scope("agent-three");
             assert!(check_file_claim(&dir, &path).is_ok());
@@ -2174,6 +2698,20 @@ mod tests {
         assert_eq!(task.agent, "scout");
         assert_eq!(task.tokens, 27);
         assert_eq!(task.result_summary, "done stats");
+        assert!(
+            !board.usage_records.is_empty(),
+            "child requests must leave scoped records for the parent ledger"
+        );
+        let child_tokens: u64 = board
+            .usage_records
+            .iter()
+            .map(|record| record.tokens.input.unwrap_or(0) + record.tokens.output.unwrap_or(0))
+            .sum();
+        assert_eq!(child_tokens, 27);
+        let scope = board.usage_records[0].scope.as_ref().unwrap();
+        assert_eq!(scope.task_id.as_deref(), Some("1"));
+        assert_eq!(scope.agent.as_deref(), Some("scout"));
+        assert!(scope.batch_id.is_some());
         server.shutdown();
     }
 
@@ -2233,5 +2771,480 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         server.shutdown();
+    }
+
+    fn sample_record(status: TaskStatus) -> AgentTaskRecord {
+        AgentTaskRecord {
+            id: "t".into(),
+            name: "task".into(),
+            agent: "worker".into(),
+            goal: "do work".into(),
+            model: None,
+            status,
+            attempts: 1,
+            started_at: None,
+            elapsed_ms: 0,
+            tokens: 0,
+            result_summary: String::new(),
+            error: None,
+            write_scope: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn completed_result_wins_over_a_pending_cancel_intent() {
+        let mut record = sample_record(TaskStatus::Cancelling);
+        let outcome = ChildOutcome {
+            status: TaskStatus::Done,
+            summary: "finished before cancellation won".into(),
+            error: None,
+            tokens: 10,
+            elapsed_ms: 5,
+        };
+        apply_record_outcome(
+            &mut record,
+            &outcome,
+            false,
+            true,
+            Some((TaskStatus::Timeout, "超过 1s 超时，已取消".into())),
+        );
+        assert_eq!(record.status, TaskStatus::Done);
+        assert_eq!(record.result_summary, "finished before cancellation won");
+        assert!(record.error.is_none());
+    }
+
+    #[test]
+    fn cancelling_worker_reports_the_intended_timeout_reason() {
+        let mut record = sample_record(TaskStatus::Cancelling);
+        let outcome = ChildOutcome {
+            status: TaskStatus::Cancelled,
+            summary: String::new(),
+            error: Some("interrupted".into()),
+            tokens: 3,
+            elapsed_ms: 7,
+        };
+        apply_record_outcome(
+            &mut record,
+            &outcome,
+            false,
+            true,
+            Some((TaskStatus::Timeout, "超过 1s 超时，已取消".into())),
+        );
+        assert_eq!(record.status, TaskStatus::Timeout);
+        assert_eq!(record.error.as_deref(), Some("超过 1s 超时，已取消"));
+    }
+
+    #[test]
+    fn failed_attempt_is_not_retried_once_cancel_is_observed() {
+        let mut record = sample_record(TaskStatus::Running);
+        let outcome = ChildOutcome {
+            status: TaskStatus::Failed,
+            summary: String::new(),
+            error: Some("network error".into()),
+            tokens: 0,
+            elapsed_ms: 1,
+        };
+        apply_record_outcome(&mut record, &outcome, true, true, None);
+        assert_eq!(record.status, TaskStatus::Cancelled);
+        assert_eq!(record.error.as_deref(), Some("用户中断，已取消"));
+    }
+
+    #[test]
+    fn live_worker_claim_blocks_main_and_other_agents_until_the_thread_exits() {
+        let dir = crate::core::testutil::scratch_dir("agent-claim-live");
+        let path = dir.join("shared.txt");
+        std::fs::write(&path, "x").unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let worker_dir = dir.clone();
+        let worker_path = path.clone();
+        // The handle stays unjoined while the assertions run: this is the
+        // same situation as a worker detached by the scheduler after its
+        // grace period, with the main agent now continuing.
+        let worker = std::thread::spawn(move || {
+            let _scope = install_agent_scope("agent-live");
+            let _guard = ClaimGuard::new("agent-live");
+            assert!(check_file_claim(&worker_dir, &worker_path).is_ok());
+            ready_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            // `_guard` drops here, only when this thread really exits.
+        });
+        ready_rx.recv().unwrap();
+        // Main agent has no active-agent scope, but the live claim still
+        // fences the path against it.
+        let main_err = check_file_claim(&dir, &path).unwrap_err();
+        assert!(main_err.contains("agent-live"), "{main_err}");
+        // Another agent is refused for the same path too.
+        let other_dir = dir.clone();
+        let other_path = path.clone();
+        let other = std::thread::spawn(move || {
+            let _scope = install_agent_scope("agent-other");
+            check_file_claim(&other_dir, &other_path)
+        })
+        .join()
+        .unwrap();
+        assert!(other.unwrap_err().contains("agent-live"));
+        // The main agent may still write unrelated paths.
+        assert!(check_file_claim(&dir, &dir.join("unrelated.txt")).is_ok());
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+        // The guard released the claim when the worker thread exited, so the
+        // main agent may now write the path again.
+        assert!(check_file_claim(&dir, &path).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detached_timeout_worker_keeps_its_claim_until_it_really_exits() {
+        let server = MockServer::start();
+        let dir = crate::core::testutil::scratch_dir("agent-claim-detach");
+        let target = dir.join("held-by-detached-worker.txt");
+        // The worker finishes a real `write` and then is held just before
+        // `run_one` returns, so its file claim stays owned by the live thread
+        // while the scheduler times it out and detaches it after the grace.
+        let gate = test_hooks::hold_worker_exit("hold");
+        let ctx = test_ctx(server.port);
+        let args = json!({"tasks": [{
+            "id": "hold",
+            "name": "持有路径",
+            "task": format!(
+                "TAG:hold SLOWAFTERTOOL:5000 WRITEFILE:{}",
+                target.display()
+            ),
+            "timeout_secs": 1
+        }]});
+        let started = std::time::Instant::now();
+        let out = run(ctx, args);
+        let elapsed = started.elapsed();
+        assert!(out.is_error(), "{}", out.content);
+        assert!(
+            out.content.contains("cancelling"),
+            "the detached worker must stay visibly non-terminal: {}",
+            out.content
+        );
+        assert!(out.content.contains("清理中"), "{}", out.content);
+        assert!(out.content.contains("占用保留"), "{}", out.content);
+        assert!(
+            elapsed >= std::time::Duration::from_secs(3),
+            "the scheduler should have used the grace period before detaching: {elapsed:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "from child",
+            "the child's write must have happened before it was held"
+        );
+        // The worker is still alive after run_batch returned: its claim must
+        // still block the main agent and any other agent for this path.
+        let main_err = check_file_claim(&dir, &target).unwrap_err();
+        assert!(main_err.contains("agent-"), "{main_err}");
+        let other_dir = dir.clone();
+        let other_target = target.clone();
+        let other = std::thread::spawn(move || {
+            let _scope = install_agent_scope("agent-after-detach");
+            check_file_claim(&other_dir, &other_target)
+        })
+        .join()
+        .unwrap();
+        assert!(
+            other.unwrap_err().contains("agent-"),
+            "another agent must be refused while the detached worker still lives"
+        );
+        // Let the worker really exit; its own guard releases the claim.
+        test_hooks::release_worker_exit(&gate);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if check_file_claim(&dir, &target).is_ok() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "claim was not released after the detached worker exited"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        server.shutdown();
+    }
+
+    #[test]
+    fn pre_cancelled_worker_token_skips_model_and_tool_work() {
+        let ctx = test_ctx(0);
+        let tasks = parse_tasks(&json!({"tasks": [{"id": "pre", "task": "TAG:never"}]})).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let token = Arc::new(AtomicBool::new(true));
+        let agent = crate::core::http::owned_agent();
+        let outcome = run_one(
+            &ctx,
+            &tasks[0],
+            std::path::Path::new("."),
+            &tx,
+            None,
+            "agent-pre-cancelled",
+            &token,
+            &agent,
+        );
+        assert_eq!(outcome.status, TaskStatus::Cancelled);
+        assert_eq!(outcome.tokens, 0);
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("开始前")),
+            "{:?}",
+            outcome.error
+        );
+        agent.shutdown();
+    }
+
+    #[test]
+    fn cancelled_write_edit_and_bash_do_not_touch_the_workspace() {
+        let dir = crate::core::testutil::scratch_dir("agent-tools-cancel");
+        let existing = dir.join("existing.txt");
+        std::fs::write(&existing, "original\n").unwrap();
+        let token = Arc::new(AtomicBool::new(true));
+        {
+            let _scope = crate::platform::interrupt::local_scope(Arc::clone(&token));
+            let tools = crate::agent::tools::builtin_tools();
+            let write = tools.iter().find(|tool| tool.name() == "write").unwrap();
+            let edit = tools.iter().find(|tool| tool.name() == "edit").unwrap();
+            let bash = tools.iter().find(|tool| tool.name() == "bash").unwrap();
+
+            let overwrite = write.execute(
+                &json!({
+                    "path": existing.display().to_string(),
+                    "content": "changed by a cancelled write",
+                }),
+                &dir,
+                &mut |_| {},
+            );
+            assert!(overwrite.is_error());
+            assert!(
+                overwrite.content.contains("cancelled"),
+                "{}",
+                overwrite.content
+            );
+            assert_eq!(std::fs::read_to_string(&existing).unwrap(), "original\n");
+
+            let fresh = dir.join("fresh.txt");
+            let create = write.execute(
+                &json!({
+                    "path": fresh.display().to_string(),
+                    "content": "must not appear",
+                }),
+                &dir,
+                &mut |_| {},
+            );
+            assert!(create.is_error());
+            assert!(create.content.contains("cancelled"), "{}", create.content);
+            assert!(
+                !fresh.exists(),
+                "cancelled write created {}",
+                fresh.display()
+            );
+
+            let edit_out = edit.execute(
+                &json!({
+                    "path": existing.display().to_string(),
+                    "edits": [{"oldText": "original", "newText": "changed"}],
+                }),
+                &dir,
+                &mut |_| {},
+            );
+            assert!(edit_out.is_error());
+            assert!(
+                edit_out.content.contains("cancelled"),
+                "{}",
+                edit_out.content
+            );
+            assert_eq!(std::fs::read_to_string(&existing).unwrap(), "original\n");
+
+            let bash_out = bash.execute(
+                &json!({"command": "echo changed > bash-should-not-run.txt"}),
+                &dir,
+                &mut |_| {},
+            );
+            assert!(bash_out.is_error());
+            assert!(
+                bash_out.content.contains("cancelled"),
+                "{}",
+                bash_out.content
+            );
+            assert!(!dir.join("bash-should-not-run.txt").exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_git_available() -> bool {
+        std::process::Command::new(git_program())
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    fn test_git_ok(cwd: &std::path::Path, args: &[&str]) {
+        let output = run_git(cwd, args, std::time::Duration::from_secs(20)).unwrap();
+        assert!(
+            output.success,
+            "git {} failed: {}",
+            args.join(" "),
+            output.detail()
+        );
+    }
+
+    fn init_test_git_repo(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        test_git_ok(dir, &["init", "-q"]);
+        test_git_ok(dir, &["config", "user.email", "yak-test@example.invalid"]);
+        test_git_ok(dir, &["config", "user.name", "Yak Test"]);
+        std::fs::write(dir.join("tracked.txt"), "base\n").unwrap();
+        test_git_ok(dir, &["add", "tracked.txt"]);
+        test_git_ok(
+            dir,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "initial",
+            ],
+        );
+    }
+
+    fn force_cleanup_test_git_repo(
+        dir: &std::path::Path,
+        repo: &std::path::Path,
+        worktrees: &[&std::path::Path],
+    ) {
+        for worktree in worktrees {
+            let _ = std::process::Command::new(git_program())
+                .arg("-C")
+                .arg(repo)
+                .args(["worktree", "remove", "--force"])
+                .arg(worktree)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn worktree_with_tracked_or_untracked_changes_is_kept_and_reported() {
+        if !test_git_available() {
+            eprintln!("skipping git worktree test: git is not available");
+            return;
+        }
+        let dir = crate::core::testutil::scratch_dir("agent-worktree-dirty");
+        let repo = dir.join("repo");
+        init_test_git_repo(&repo);
+        let (worktree, branch) =
+            create_worktree_in(&dir.join("worktrees"), &repo, "dirty").unwrap();
+        assert!(worktree.exists());
+        std::fs::write(worktree.join("tracked.txt"), "edited but not committed\n").unwrap();
+        std::fs::write(worktree.join("notes-untracked.txt"), "keep this too\n").unwrap();
+        let ctx = AgentContext {
+            cwd: repo.clone(),
+            ..test_ctx(0)
+        };
+        let mut summary = String::new();
+        finalize_worktree(&ctx, &worktree, &branch, &TaskStatus::Done, &mut summary);
+        assert!(worktree.exists(), "dirty worktree was removed");
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("tracked.txt")).unwrap(),
+            "edited but not committed\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("notes-untracked.txt")).unwrap(),
+            "keep this too\n"
+        );
+        assert!(summary.contains("已保留未删除"), "{summary}");
+        assert!(
+            summary.contains(&worktree.display().to_string()),
+            "{summary}"
+        );
+        assert!(summary.contains(&branch), "{summary}");
+        assert!(summary.contains("tracked.txt"), "{summary}");
+        assert!(summary.contains("notes-untracked.txt"), "{summary}");
+        assert!(summary.contains("done"), "{summary}");
+        force_cleanup_test_git_repo(&dir, &repo, &[worktree.as_path()]);
+    }
+
+    #[test]
+    fn clean_worktree_of_cancelled_failed_or_timed_out_task_is_kept() {
+        if !test_git_available() {
+            eprintln!("skipping git worktree test: git is not available");
+            return;
+        }
+        let dir = crate::core::testutil::scratch_dir("agent-worktree-unfinished");
+        let repo = dir.join("repo");
+        init_test_git_repo(&repo);
+        let (worktree, branch) =
+            create_worktree_in(&dir.join("worktrees"), &repo, "unfinished").unwrap();
+        let ctx = AgentContext {
+            cwd: repo.clone(),
+            ..test_ctx(0)
+        };
+        for status in [
+            TaskStatus::Cancelled,
+            TaskStatus::Failed,
+            TaskStatus::Timeout,
+            TaskStatus::Cancelling,
+        ] {
+            let mut summary = String::new();
+            finalize_worktree(&ctx, &worktree, &branch, &status, &mut summary);
+            assert!(
+                worktree.exists(),
+                "worktree of unfinished task ({}) was removed",
+                status.as_str()
+            );
+            assert!(summary.contains("已保留未删除"), "{summary}");
+            assert!(
+                summary.contains(&worktree.display().to_string()),
+                "{summary}"
+            );
+            assert!(summary.contains(&branch), "{summary}");
+            assert!(summary.contains(status.as_str()), "{summary}");
+        }
+        force_cleanup_test_git_repo(&dir, &repo, &[worktree.as_path()]);
+    }
+
+    #[test]
+    fn only_a_confirmed_clean_completed_worktree_is_removed_and_branch_survives() {
+        if !test_git_available() {
+            eprintln!("skipping git worktree test: git is not available");
+            return;
+        }
+        let dir = crate::core::testutil::scratch_dir("agent-worktree-clean");
+        let repo = dir.join("repo");
+        init_test_git_repo(&repo);
+        let (worktree, branch) =
+            create_worktree_in(&dir.join("worktrees"), &repo, "clean").unwrap();
+        assert!(worktree.exists());
+        let ctx = AgentContext {
+            cwd: repo.clone(),
+            ..test_ctx(0)
+        };
+        let mut summary = String::new();
+        finalize_worktree(&ctx, &worktree, &branch, &TaskStatus::Done, &mut summary);
+        assert!(
+            !worktree.exists(),
+            "clean completed worktree should be removed"
+        );
+        assert!(summary.contains("已移除"), "{summary}");
+        assert!(summary.contains(&branch), "{summary}");
+        // The branch and any commits on it stay in the repository.
+        let branches = run_git(
+            &repo,
+            &["branch", "--list", &branch],
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(branches.success);
+        assert!(branches.stdout.contains(&branch), "{}", branches.stdout);
+        force_cleanup_test_git_repo(&dir, &repo, &[worktree.as_path()]);
     }
 }
