@@ -217,7 +217,9 @@ done
             input: 10,
             output: 2,
             cached: 3,
-            cached_write: 0
+            cached_write: 0,
+            reasoning: None,
+            cache_reported: true
         })
     );
     assert_eq!(
@@ -227,7 +229,9 @@ done
                 input: 10,
                 output: 2,
                 cached: 3,
-                cached_write: 0
+                cached_write: 0,
+                reasoning: None,
+                cache_reported: true
             }),
             StopReason::Stop
         ))
