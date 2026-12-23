@@ -3,11 +3,11 @@
 //! `Cargo.toml`'s package version stays equal to the upstream base version
 //! (for example `0.7.0`) so an upstream release never conflicts on that line;
 //! the enhancement revision lives here and is appended by `--version`
-//! (`0.7.0-7`), matching the release tag `llm-yak-v0.7.0-7`. The sync
+//! (`0.7.0-8`), matching the release tag `llm-yak-v0.7.0-8`. The sync
 //! automation rewrites this constant together with
 //! `.github/upstream-baseline.json`.
 
-pub const ENHANCEMENT_REVISION: &str = "7";
+pub const ENHANCEMENT_REVISION: &str = "8";
 
 /// The user-facing version: `<upstream base>-<enhancement revision>`.
 pub fn full_version() -> String {
