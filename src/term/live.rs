@@ -13,9 +13,19 @@
 
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::core::sync::lock;
 use crate::term::lineedit::LiveInput;
+
+/// A native conhost resize reflows the screen buffer on its own window thread.
+/// Repainting while the geometry is still moving is both wrong (the cached
+/// row/column no longer matches) and unsafe on legacy conhost, which has
+/// fast-failed on erase/repaint bursts while its buffer is mid-resize. Wait
+/// for the size to stay put for this long, then repaint once from its final
+/// geometry. Streaming output is held during the same window and flushed in
+/// order as soon as the size is stable.
+const RESIZE_SETTLE: Duration = Duration::from_millis(80);
 
 struct LiveState {
     active: bool,
@@ -35,6 +45,10 @@ struct LiveState {
     /// newline belongs to that wrap and must not create a blank row.
     after_wrap: bool,
     last: Option<(usize, Vec<String>, bool, usize)>,
+    /// Last observed console geometry and when it last changed. A change
+    /// starts (or extends) the resize settle window; geometry that has not
+    /// been observed yet is accepted immediately (first paint).
+    geometry: Option<(usize, usize, Instant)>,
 }
 
 impl LiveState {
@@ -49,6 +63,24 @@ impl LiveState {
             pending_wrap: false,
             after_wrap: false,
             last: None,
+            geometry: None,
+        }
+    }
+
+    /// Whether painting must wait for the console window to stop moving.
+    fn geometry_settling(&mut self, cols: usize, rows: usize, now: Instant) -> bool {
+        match self.geometry {
+            None => {
+                self.geometry = Some((cols, rows, now));
+                false
+            }
+            Some((old_cols, old_rows, since)) if old_cols == cols && old_rows == rows => {
+                now.saturating_duration_since(since) < RESIZE_SETTLE
+            }
+            _ => {
+                self.geometry = Some((cols, rows, now));
+                true
+            }
         }
     }
 }
@@ -88,6 +120,7 @@ pub(crate) fn activate(input: LiveInput) -> bool {
     st.pending_wrap = false;
     st.after_wrap = false;
     st.last = None;
+    st.geometry = None;
     draw_locked(&mut st, true);
     true
 }
@@ -125,13 +158,16 @@ pub(crate) fn refresh() {
     if !st.active {
         return;
     }
+    let cols = super::columns();
+    let rows = super::rows();
+    if st.geometry_settling(cols, rows, Instant::now()) {
+        return;
+    }
     // Do not disturb the viewport while the user is reading history; the
     // deferred stream is flushed once they return to the live bottom. A
     // resize is different: it is an explicit user action and the footer must
     // follow the new window geometry even when the old viewport no longer
     // contains the cursor.
-    let cols = super::columns();
-    let rows = super::rows();
     let resized = st
         .last
         .as_ref()
@@ -147,6 +183,13 @@ pub(crate) fn refresh() {
     draw_locked(&mut st, false);
 }
 
+/// Whether a task footer is currently owning the transient rows. Chrome that
+/// normally paints a single line itself must use [`write_stderr`] while this
+/// is true so it erases/restores the footer instead of overwriting it.
+pub(crate) fn is_active() -> bool {
+    lock(state()).active
+}
+
 /// Replace the transient tool lane rows shown above the status bar.
 pub(crate) fn set_lanes(lanes: Vec<(String, String)>) {
     let _row = lock(crate::theme::row_lock());
@@ -160,6 +203,9 @@ pub(crate) fn set_lanes(lanes: Vec<(String, String)>) {
     st.lanes = lanes;
     let cols = super::columns();
     let rows = super::rows();
+    if st.geometry_settling(cols, rows, Instant::now()) {
+        return;
+    }
     let resized = st
         .last
         .as_ref()
@@ -200,11 +246,30 @@ fn write_content(text: &str, to_stdout: bool) {
         }
         return;
     }
+    let cols = super::columns();
+    let rows = super::rows();
+    if st.geometry_settling(cols, rows, Instant::now()) {
+        // A resize reflows the buffer on conhost's own thread. Buffer the
+        // stream until the geometry is stable instead of racing it with
+        // erase/repaint sequences; the next refresh or write flushes this
+        // text in order, so no transcript data is dropped.
+        st.deferred.push_str(text);
+        return;
+    }
     if crate::platform::viewport_scrolled_away() {
         st.deferred.push_str(text);
         return;
     }
-    emit_locked(&mut st, text, to_stdout);
+    if !st.deferred.is_empty() {
+        // Output that was deferred while scrolled away or while the window
+        // was settling must be emitted before this newer chunk, on the same
+        // handle, or the transcript would arrive out of order.
+        let mut combined = std::mem::take(&mut st.deferred);
+        combined.push_str(text);
+        emit_locked(&mut st, &combined, to_stdout);
+    } else {
+        emit_locked(&mut st, text, to_stdout);
+    }
 }
 
 /// Write one content chunk to the live terminal with the footer moved below
@@ -502,5 +567,21 @@ mod tests {
         let (text, consumed) = strip_leading_newline("plain\nline");
         assert!(!consumed);
         assert_eq!(text, "plain\nline");
+    }
+
+    #[test]
+    fn geometry_changes_wait_until_the_console_size_is_stable() {
+        let mut st = LiveState::new();
+        let t0 = Instant::now();
+        assert!(!st.geometry_settling(100, 30, t0));
+        // A new size starts the settle window and suppresses painting.
+        assert!(st.geometry_settling(80, 30, t0 + Duration::from_millis(1)));
+        assert!(st.geometry_settling(80, 30, t0 + Duration::from_millis(40)));
+        // Another drag step restarts it.
+        assert!(st.geometry_settling(70, 30, t0 + Duration::from_millis(50)));
+        assert!(st.geometry_settling(70, 30, t0 + Duration::from_millis(90)));
+        // Once the same geometry survives the settle window, repaint again.
+        assert!(!st.geometry_settling(70, 30, t0 + Duration::from_millis(200)));
+        assert!(!st.geometry_settling(70, 30, t0 + Duration::from_millis(300)));
     }
 }

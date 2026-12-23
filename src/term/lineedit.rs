@@ -137,10 +137,16 @@ impl LineEditor {
                 match term.next_byte() {
                     RawByte::Key(b) => break b,
                     RawByte::Timeout => {
+                        line.defer_draw = false;
                         line.resize_if_needed(&mut out, prompt, &buf, cursor, is_command);
                     }
                 }
             };
+            // A paste or key-repeat burst arrives as many queued key events.
+            // Let the handlers keep updating the buffer, but coalesce their
+            // repaints: the next timeout (after the queue drains) paints the
+            // final state once.
+            line.defer_draw = term.has_pending_key();
             // A completed error/interruption is visible at the idle prompt.
             // Editing a new draft moves the display back to Ready.
             line.phase = TaskPhase::Ready;
@@ -1038,12 +1044,22 @@ struct InputLine {
     /// rows the input region occupies below the cursor (used to keep the
     /// idle prompt visible when the window shrinks)
     below: usize,
+    /// more keys are already queued: update the buffer now, repaint once the
+    /// burst drains instead of emitting an erase/repaint per key
+    defer_draw: bool,
+    /// a suppressed repaint is still owed when input goes idle
+    dirty: bool,
+    /// console geometry observed while it is still changing; waits for it to
+    /// settle before issuing a fresh relative-positioned redraw
+    resize_seen: Option<(usize, usize, std::time::Instant)>,
     phase: TaskPhase,
     effort: Option<String>,
 }
 
 /// Hanging indent for wrapped input rows, matching the chrome column.
 const WRAP_INDENT: &str = "  ";
+/// Wait for the native window size to stay put before redrawing the region.
+const RESIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(80);
 
 /// Holds bracketed paste for the duration of one read, so a multi-line
 /// paste arrives as one guarded chunk instead of a keystroke stream that
@@ -1134,6 +1150,9 @@ impl InputLine {
             width: 0,
             height: 0,
             below: 0,
+            defer_draw: false,
+            dirty: false,
+            resize_seen: None,
             phase,
             effort: effort.map(str::to_string),
         }
@@ -1148,6 +1167,35 @@ impl InputLine {
         is_command: &dyn Fn(&str) -> bool,
     ) {
         let cols = crate::term::columns();
+        let height = crate::term::rows();
+        if self.rows > 0 {
+            let resized = self.width != 0 && (self.width != cols || self.height != height);
+            if resized {
+                let now = std::time::Instant::now();
+                let same_observation = matches!(
+                    self.resize_seen,
+                    Some((c, r, _)) if c == cols && r == height
+                );
+                let stable = matches!(
+                    self.resize_seen,
+                    Some((c, r, seen_at))
+                        if c == cols
+                            && r == height
+                            && now.saturating_duration_since(seen_at) >= RESIZE_SETTLE
+                );
+                if !stable {
+                    if !same_observation {
+                        self.resize_seen = Some((cols, height, now));
+                    }
+                    self.dirty = true;
+                    return;
+                }
+            }
+            if self.defer_draw {
+                self.dirty = true;
+                return;
+            }
+        }
         let c = crate::theme::cursor();
         if self.rows > 0 && self.width != 0 && self.width != cols {
             let _ = write!(out, "{}\r{}", c.up(self.rows), c.clear_below());
@@ -1162,6 +1210,7 @@ impl InputLine {
             self.phase,
             self.effort.as_deref(),
             self.effort.as_deref(),
+            "",
             cols,
         );
         let _ = writeln!(out, "{status}");
@@ -1174,8 +1223,10 @@ impl InputLine {
         let _ = out.flush();
         self.rows = crow + 1;
         self.width = cols;
-        self.height = crate::term::rows();
+        self.height = height;
         self.below = last.saturating_sub(crow);
+        self.resize_seen = None;
+        self.dirty = false;
     }
 
     /// Redraw the idle input region when the window size changed, keeping the
@@ -1190,11 +1241,22 @@ impl InputLine {
     ) {
         let cols = crate::term::columns();
         let height = crate::term::rows();
-        if self.rows == 0 || (self.width == cols && self.height == height) {
+        if self.rows == 0 {
+            self.dirty = false;
+            return;
+        }
+        if self.width == cols && self.height == height {
+            if self.dirty {
+                self.draw(out, prompt, buf, cursor, is_command);
+            }
             return;
         }
         self.draw(out, prompt, buf, cursor, is_command);
-        crate::platform::ensure_cursor_footer_visible(self.below);
+        // draw() defers while the geometry is still moving; only adjust the
+        // viewport once the final geometry has actually been painted.
+        if self.width == cols && self.height == height {
+            crate::platform::ensure_cursor_footer_visible(self.below);
+        }
     }
 
     /// Final render plus newline; the region ends and row tracking resets.
@@ -1218,6 +1280,9 @@ impl InputLine {
         let _ = out.flush();
         self.rows = 0;
         self.below = 0;
+        self.defer_draw = false;
+        self.dirty = false;
+        self.resize_seen = None;
     }
 
     /// Paint prompt + buffer as hard-wrapped rows (the prompt fills the
@@ -1732,13 +1797,22 @@ fn effort_title(level: Option<&str>) -> String {
     )
 }
 
-fn task_status_text(phase: TaskPhase, applied: Option<&str>, selected: Option<&str>) -> String {
+fn task_status_text(
+    phase: TaskPhase,
+    applied: Option<&str>,
+    selected: Option<&str>,
+    metrics: &str,
+) -> String {
     let effort = if applied == selected {
         effort_title(applied)
     } else {
         format!("{} → {}", effort_title(applied), effort_title(selected))
     };
-    format!("● {} │ Thinking: {effort}", phase.label())
+    if metrics.is_empty() {
+        format!("● {} │ Thinking: {effort}", phase.label())
+    } else {
+        format!("● {} │ Thinking: {effort} │ {metrics}", phase.label())
+    }
 }
 
 fn fit_footer_line(text: &str, cols: usize) -> String {
@@ -1757,9 +1831,10 @@ fn task_status_frame(
     phase: TaskPhase,
     applied: Option<&str>,
     selected: Option<&str>,
+    metrics: &str,
     cols: usize,
 ) -> String {
-    let text = task_status_text(phase, applied, selected);
+    let text = task_status_text(phase, applied, selected, metrics);
     let (state, details) = text.split_once(" │ ").expect("status separator");
     let reset = &crate::theme::err().reset;
     let state = fit_footer_line(state, cols);
@@ -1785,6 +1860,9 @@ struct LiveInputState {
     accepting: bool,
     receipt: String,
     task_status: TaskPhase,
+    /// concise bottom-row metrics (context / cache / tokens), published by
+    /// the session at task boundaries
+    metrics: String,
     effort_choices: Vec<Option<String>>,
     effort_applied: Option<String>,
     effort_selected: Option<String>,
@@ -1886,6 +1964,20 @@ impl LiveInput {
             } else {
                 false
             }
+        };
+        if changed {
+            crate::term::live::refresh();
+        }
+    }
+
+    /// Publish the concise bottom-row metrics line
+    /// (`上下文 32.4K/128K · 缓存 92% · Token 186K`).
+    pub fn set_metrics(&self, metrics: String) {
+        let changed = {
+            let mut state = crate::core::sync::lock(&self.state);
+            let changed = state.metrics != metrics;
+            state.metrics = metrics;
+            changed
         };
         if changed {
             crate::term::live::refresh();
@@ -2190,6 +2282,7 @@ impl LiveInputState {
             phase,
             self.effort_applied.as_deref(),
             self.effort_selected.as_deref(),
+            &self.metrics,
             cols,
         )
     }
@@ -2418,10 +2511,25 @@ impl KeyWatcher {
                     break;
                 }
                 if let (Some(input), Some(footer)) = (&input, footer.as_mut()) {
-                    footer.draw();
-                    if let RawByte::Key(b) = term.next_byte() {
-                        live_key(&mut term, input, b, &flag);
+                    match term.next_byte() {
+                        RawByte::Key(b) => {
+                            live_key(&mut term, input, b, &flag);
+                            // A paste is a burst of already-queued key events.
+                            // Process the whole burst, then repaint the composer
+                            // once; the footer's other producers call refresh()
+                            // themselves when status or output changes.
+                            while !flag.load(std::sync::atomic::Ordering::Relaxed)
+                                && term.has_pending_key()
+                            {
+                                match term.next_byte() {
+                                    RawByte::Key(b) => live_key(&mut term, input, b, &flag),
+                                    RawByte::Timeout => break,
+                                }
+                            }
+                        }
+                        RawByte::Timeout => {}
                     }
+                    footer.draw();
                     continue;
                 }
                 match term.next_byte() {
@@ -2608,12 +2716,12 @@ mod tests {
             TaskPhase::Error,
         ] {
             assert_eq!(
-                task_status_text(phase, None, None),
+                task_status_text(phase, None, None, ""),
                 format!("● {} │ Thinking: Default", phase.label())
             );
         }
         assert_eq!(
-            task_status_text(TaskPhase::Running, Some("low"), Some("high")),
+            task_status_text(TaskPhase::Running, Some("low"), Some("high"), ""),
             "● Running │ Thinking: Low → High"
         );
         let state = LiveInputState::default();
@@ -2639,13 +2747,13 @@ mod tests {
     #[test]
     fn footer_status_fits_the_terminal_and_drops_auxiliary_text_first() {
         for cols in [1, 2, 8, 16, 24, 80] {
-            let frame = task_status_frame(TaskPhase::Running, Some("low"), Some("high"), cols);
+            let frame = task_status_frame(TaskPhase::Running, Some("low"), Some("high"), "", cols);
             assert!(!frame.contains('\n'));
             let plain = crate::core::text::strip_ansi(&frame);
             assert!(crate::core::render_md::cell_width(&plain) < cols.max(1));
         }
         assert!(
-            task_status_frame(TaskPhase::Running, Some("low"), Some("high"), 80)
+            task_status_frame(TaskPhase::Running, Some("low"), Some("high"), "", 80)
                 .contains("Low \u{2192} High")
         );
     }

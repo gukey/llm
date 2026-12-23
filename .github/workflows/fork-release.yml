@@ -120,6 +120,7 @@ jobs:
         run: |
           python .github/ci_windows_live_layout.py target/release/yak.exe
           python .github/ci_windows_live_terminal.py target/release/yak.exe
+          python .github/ci_windows_conhost_stability.py target/release/yak.exe
           python .github/ci_windows_thinking_resume.py target/release/yak.exe
       - name: Verify reported enhanced version
         shell: pwsh

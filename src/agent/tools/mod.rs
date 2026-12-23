@@ -81,7 +81,7 @@ const DIFF_MAX_LINES: usize = 30;
 /// Print a diff block from `change_hunks` under a `$` action line: wrapped
 /// to the terminal: additions green, deletions red, hunk headers and
 /// context gray.
-pub(crate) fn print_diff_block(diff: &str) {
+fn push_diff_block(out: &mut String, diff: &str) {
     let width = crate::term::columns().max(20);
     let p = crate::theme::err();
     for line in diff.split('\n') {
@@ -93,7 +93,8 @@ pub(crate) fn print_diff_block(diff: &str) {
             Some('-') => format!("{}  {wrapped}{}", p.diff_del, p.reset),
             _ => format!("{}  {wrapped}{}", p.diff_ctx, p.reset),
         };
-        eprintln!("{styled}");
+        out.push_str(&styled);
+        out.push('\n');
     }
 }
 
@@ -151,6 +152,18 @@ pub trait Tool: Send + Sync {
         log: &mut dyn FnMut(ToolProgress),
     ) -> ToolOutput {
         self.execute(&call.arguments, cwd, log)
+    }
+
+    /// Publish the live session snapshot the `subagent` coordinator needs
+    /// (model, tools budget, permission ceiling, board). Only that tool does
+    /// anything with it; everything else ignores it.
+    fn set_agent_context(&self, _ctx: crate::agent::multi::AgentContext) {}
+
+    /// The shared agent board this tool owns (`subagent`), for `/agents`.
+    fn agent_board(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::agent::multi::AgentBoard>>> {
+        None
     }
 }
 
@@ -342,13 +355,19 @@ pub(crate) fn print_action_line(verb: &str, preview: &str, diff: Option<&str>) {
     let wrapped = crate::core::render_md::wrap_plain(preview, width.saturating_sub(vis), 2);
     // same shape as the tool activity line: bold $, the command in green
     let p = crate::theme::err();
-    eprintln!(
-        "{}${} {verb} {}{}{}{}",
+    let mut out = format!(
+        "{}${} {verb} {}{}{}{}\n",
         p.bold, p.reset, p.bold, p.green, wrapped, p.reset
     );
     if let Some(diff) = diff {
-        print_diff_block(diff);
+        push_diff_block(&mut out, diff);
     }
+    // The inline footer is painted at the content cursor while a task runs.
+    // A bare eprintln would write over the footer and leave live.rs's cached
+    // column/painted state pointing at a row that has moved. One write through
+    // the footer's writer keeps the action line, status row and composer
+    // serialized with streaming output.
+    crate::term::live::write_stderr(&out);
 }
 
 /// Print one tool-output block to stderr: each line wrapped to the terminal
