@@ -487,6 +487,10 @@ def main(binary: str) -> int:
             png_b_path = root / "clip-b.png"
             png_a_path.write_bytes(png_a)
             png_b_path.write_bytes(png_b)
+            # An intentionally very long original file name for Explorer-style
+            # CF_HDROP copy: the prompt token must stay concise and fixed-length.
+            long_named_path = root / ("超长图片文件名_" + "很长的名字" * 12 + ".png")
+            long_named_path.write_bytes(png_a)
             png_a_sha = hashlib.sha256(png_a).hexdigest()
             png_b_sha = hashlib.sha256(png_b).hexdigest()
 
@@ -646,17 +650,23 @@ def main(binary: str) -> int:
                 image_cases = [
                     ("gdi", lambda: set_clipboard_image_gdi(png_a_path), None, (4, 4)),
                     ("png-stream", lambda: set_clipboard_png_stream(png_b), png_b_sha, (3, 2)),
-                    ("file-drop", lambda: set_clipboard_image_file(png_a_path), png_a_sha, (4, 4)),
+                    ("file-drop", lambda: set_clipboard_image_file(long_named_path), png_a_sha, (4, 4)),
                 ]
                 for name, setter, expected_sha, dims in image_cases:
                     setter()
                     before = len(requests)
                     write_text(console, "\x16")
-                    wait_rows(
+                    rows = wait_rows(
                         console, proc,
                         lambda r: find_rows(r) is not None and "图片：" in r[find_rows(r)[1]],
                         f"{name} image token",
                     )
+                    token_row = rows[find_rows(rows)[1]]
+                    assert len(token_row) < 140, (name, token_row)
+                    if name == "file-drop":
+                        assert "clipboard-" in token_row and "超长图片" not in token_row
+                        assert long_named_path.exists()
+                        assert long_named_path.read_bytes() == png_a
                     write_text(console, f" img-{name}\r")
                     wait_rows(
                         console, proc,
@@ -671,6 +681,10 @@ def main(binary: str) -> int:
                     assert imgs[0]["dims"] == dims, (name, imgs)
                     if expected_sha:
                         assert imgs[0]["sha"] == expected_sha, (name, imgs)
+                    if name == "file-drop":
+                        # Remove/move the user's original after sending: history
+                        # must still hold our owned snapshot copy.
+                        long_named_path.unlink()
                     print(f"image {name}: request carried {imgs[0]}", flush=True)
 
                 # 5) Multiple images + long text attachment + text mixed; remove
@@ -802,6 +816,18 @@ def main(binary: str) -> int:
                 thread_id = threads[0].stem
                 thread_text = threads[-1].read_text(encoding="utf-8", errors="replace")
                 assert "文本附件" in thread_text and "img-mixed" in thread_text
+                # The copied image history stores our owned snapshot path, not
+                # the user's long original path; the original stays untouched.
+                assert "超长图片" not in thread_text
+                assert "clipboard-" in thread_text
+                assert not long_named_path.exists()
+                owned_snapshots = [
+                    p
+                    for p in attachments(user)
+                    if p.name.startswith("clipboard-")
+                    and p.read_bytes() == png_a
+                ]
+                assert owned_snapshots, "owned image snapshot missing after original deleted"
                 # run a one-shot resume against the mock: history replay must
                 # include the attachment reference with the file still present.
                 before = len(requests)
