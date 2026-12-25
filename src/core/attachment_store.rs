@@ -37,6 +37,7 @@ pub const ORPHAN_TTL_MS: u64 = 30 * DAY_MS;
 const REGISTRY_NAME: &str = "registry.json";
 const LOCK_NAME: &str = "registry.lock";
 const REGISTRY_VERSION: u32 = 1;
+#[cfg(windows)]
 const REPARSE_POINT: u32 = 0x0400;
 
 static SESSION_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
