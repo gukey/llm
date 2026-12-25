@@ -4,7 +4,7 @@
   "upstream_commit": "c16e00722b18157c3da08f02b86752fab15faeee",
   "maintained_branch": "llm-yak",
   "sync_branch_prefix": "sync/upstream-",
-  "enhancement_revision": 9,
+  "enhancement_revision": 10,
   "release_tag_prefix": "llm-yak-",
   "last_sync": "2026-12-23"
 }

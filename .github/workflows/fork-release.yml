@@ -114,6 +114,8 @@ jobs:
           python-version: "3.12"
       - name: Build Windows x64 release
         run: cargo build --release --locked
+      - name: Verify embedded icon resources
+        run: python .github/check_exe_icon.py target/release/yak.exe assets/yak-icon.ico
       - name: Maintained enhancement regression
         run: python .github/maintained_regression.py target/release/yak.exe
       - name: Windows native layout and conversation tests
@@ -139,12 +141,18 @@ jobs:
         run: |
           Copy-Item target\release\yak.exe yak.exe -Force
           python -c "import hashlib, pathlib; p=pathlib.Path('yak.exe'); h=hashlib.sha256(p.read_bytes()).hexdigest(); pathlib.Path('yak.exe.sha256').write_bytes(f'{h}  yak.exe\n'.encode('utf-8'))"
+          Copy-Item assets\yak-icon.ico yak-icon.ico -Force
+          Copy-Item assets\yak-icon.png yak-icon.png -Force
+          Copy-Item assets\yak-icon.svg yak-icon.svg -Force
       - uses: actions/upload-artifact@v4
         with:
           name: yak-windows-x64
           path: |
             yak.exe
             yak.exe.sha256
+            yak-icon.ico
+            yak-icon.png
+            yak-icon.svg
 
   release:
     needs: [verify, test, windows-build]
@@ -177,10 +185,10 @@ jobs:
           REVISION: ${{ needs.verify.outputs.revision }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" yak.exe yak.exe.sha256 --clobber
+            gh release upload "$TAG" yak.exe yak.exe.sha256 yak-icon.ico yak-icon.png yak-icon.svg --clobber
             gh release edit "$TAG" --notes-file RELEASE_NOTES.md
           else
-            gh release create "$TAG" yak.exe yak.exe.sha256 \
+            gh release create "$TAG" yak.exe yak.exe.sha256 yak-icon.ico yak-icon.png yak-icon.svg \
               --title "llm-yak Yak v$VERSION 自维护增强版 $REVISION" \
               --notes-file RELEASE_NOTES.md
           fi
