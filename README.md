@@ -1,6 +1,8 @@
 # Yak 自维护增强版
 
-基于原作者 [imjiaoyuan/yak v0.7.0](https://github.com/imjiaoyuan/yak) 开发。本分支是 `gukey/llm` 的独立维护分支，加入了思考强度快捷选择、任务运行期间实时追加指令，以及二进制内置并默认启用的 `providers` 与 `export` 插件；修订 7 进一步加入上下文自动压缩与持久化、会话 Token/缓存/费用统计、进程内多 Agent 协同、默认完整授权与可选权限模式及操作审计。发布前收尾进一步完善七种语义状态、压缩生命周期与防抖、带持有者信息的会话锁回收、协作取消与 worktree 保护、跨工具写入协调和逐请求用量账本。
+<img align="right" src="assets/yak-icon.png" width="96" alt="Yak 图标">
+
+基于原作者 [imjiaoyuan/yak v0.7.0](https://github.com/imjiaoyuan/yak) 开发。本分支是 `gukey/llm` 的独立维护分支，加入了思考强度快捷选择、任务运行期间实时追加指令，以及二进制内置并默认启用的 `providers` 与 `export` 插件；修订 7 进一步加入上下文自动压缩与持久化、会话 Token/缓存/费用统计、进程内多 Agent 协同、默认完整授权与可选权限模式及操作审计。发布前收尾进一步完善七种语义状态、压缩生命周期与防抖、带持有者信息的会话锁回收、协作取消与 worktree 保护、跨工具写入协调和逐请求用量账本。修订 10 正式集成用户提供牦牛线稿的高清图标（Windows 构建期嵌入 EXE）并完成附件管理长期运行审计与并发可靠性收尾。
 
 - [main 分支](https://github.com/gukey/llm/tree/main)：同步原作者代码。
 - [llm-yak 分支](https://github.com/gukey/llm/tree/llm-yak)：自维护增强版完整源码。
@@ -8,11 +10,11 @@
 
 ## Windows 下载
 
-**[下载 yak.exe（v0.7.0 增强版修订 9，Windows x64 正式发布）](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.0-9/yak.exe)** · [SHA-256 校验文件](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.0-9/yak.exe.sha256)
+**[下载 yak.exe（v0.7.0 增强版修订 10，Windows x64 正式发布，内嵌 Yak 图标）](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.0-10/yak.exe)** · [SHA-256 校验文件](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.0-10/yak.exe.sha256)
 
-[版本更新说明](docs/版本更新说明-v0.7.0-9.md) · [最终测试与验收报告](docs/测试与验收报告-v0.7.0-9.md) · [正式 Release](https://github.com/gukey/llm/releases/tag/llm-yak-v0.7.0-9)。`llm-yak-v0.7.0-9` 已于 2026-12-25 正式发布，由 GitHub Actions `fork-release` 在 Windows MSVC 构建，正式资产 `yak.exe` 为 **6,481,408 字节**，SHA-256 **`afe98d7e0d499282a435db936c370540ae3398b7429644408b87a643a09882ee`**（`yak.exe.sha256` 为 74 字节，带结尾换行）；历史版本 `llm-yak-v0.7.0-8`、`llm-yak-v0.7.0-7` 等保持原样。
+[版本更新说明](docs/版本更新说明-v0.7.0-10.md) · [最终测试与验收报告](docs/测试与验收报告-v0.7.0-10.md) · [工程能力基线](docs/能力基线-v0.7.0-10.md) · [CHANGELOG](CHANGELOG.md) · [正式 Release](https://github.com/gukey/llm/releases/tag/llm-yak-v0.7.0-10)。`llm-yak-v0.7.0-10` 由 GitHub Actions `fork-release` 在 Windows MSVC 构建并校验 EXE 内嵌图标资源；Release 同时附带高清图标 `yak-icon.ico`、`yak-icon.png`、`yak-icon.svg`。本机 GNU 候选 `target/release/yak.exe` 为 5,477,376 字节，SHA-256 `4b33a2241202e2b5d302718b4bf9dc58c9fc9c54c0655be0b6b8197b6a647be3`；CI Windows MSVC 正式 `yak.exe` 字节数与 SHA-256 以 Release 页及发布后回填记录为准。历史版本 `llm-yak-v0.7.0-9`（`bf0b7f9`，6,481,408 字节，SHA-256 `afe98d7e0d499282a435db936c370540ae3398b7429644408b87a643a09882ee`）、`llm-yak-v0.7.0-8`、`llm-yak-v0.7.0-7` 标签与资产保持原样，未移动。
 
-在 CMD 或 PowerShell 中运行 `yak.exe` 即可进入交互模式；`yak --version` 会显示增强版版本号（当前正式版本 `0.7.0-9`，即上游基线 `0.7.0` + 增强修订号 `9`）。已有配置、会话及插件可以继续使用，插件仍需遵循上游版本的迁移说明。
+在 CMD 或 PowerShell 中运行 `yak.exe` 即可进入交互模式；`yak --version` 会显示增强版版本号（当前正式版本 `0.7.0-10`，即上游基线 `0.7.0` + 增强修订号 `10`）。已有配置、会话及插件可以继续使用，插件仍需遵循上游版本的迁移说明。
 
 增强版更新请使用 `install-llm-yak.ps1`（默认只从本仓库的 `llm-yak-v*` 发行获取，不会用原作者官方版本覆盖增强版）：
 
@@ -20,7 +22,7 @@
 powershell -ExecutionPolicy Bypass -File install-llm-yak.ps1
 ```
 
-## Linux x86_64 下载（Debian 13，历史 v0.7.0-8 资产；v0.7.0-9 当前仅发布 Windows x64）
+## Linux x86_64 下载（Debian 13，历史 v0.7.0-8 资产；v0.7.0-10 当前仅发布 Windows x64）
 
 **[下载 Linux tar.gz（Yak v0.7.0-8，glibc 2.17 基线，Debian 13 实测）](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.0-8/yak-v0.7.0-8-linux-x86_64-debian13.tar.gz)** · [SHA-256](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.0-8/yak-v0.7.0-8-linux-x86_64-debian13.tar.gz.sha256)
 
@@ -130,9 +132,11 @@ RPC 客户端可以通过 `steer` 追加指令，使用 `task_id` 和 `message_i
 ## 源码与测试
 
 - 基于上游 v0.7.0 源码，保留原有同步 Agent Loop、插件机制和依赖。
-- 当前增强修订 **9**（2026-12-25 正式发布，标签 `llm-yak-v0.7.0-9` = `bf0b7f9`，发布工作流 `fork-release` run `51811255611` 全绿；正式资产 `yak.exe` 6,481,408 字节，SHA-256 `afe98d7e0d499282a435db936c370540ae3398b7429644408b87a643a09882ee`）：修复 Windows 原生控制台中文输入光标跳动/异常重绘、IME `VK_PROCESSKEY` 阻塞导致长会话无法输入或必须 Ctrl+C 恢复、长会话上滚后输入不可见；新增长文本粘贴自动保存为会话 `tmp/attachments/` 下 UTF-8 TXT 附件并原子标识/整体删除/`read` 工具按需分段读取（默认阈值 4000 字符或 50 行，可由 `agent.paste_attach_chars` / `agent.paste_attach_lines` 配置）；完善剪贴板文本与图片粘贴（GDI/PNG 流/复制图片文件、多图与混合附件、任务执行期间追加、失败保留、上下文压缩后仍可粘贴、纯文本模型明确警告与省略说明）。补充整改（标签发布后、v0.7.0-9 正式发布前补充，不新增修订号/标签）：附件生命周期改为基于会话引用与状态的 `tmp/attachments/registry.json` 管理（活会话引用的附件长期保留，含上下文压缩后的旧回合、删除会话 7 天清理、未发送移除 24 小时、失败/草稿/旧版附件保护、路径越界与符号链接/Junction 防护）；Ctrl+U 清空整个草稿且不影响运行中任务/pending，Ctrl+C 空闲清草稿、运行中中断任务但保留草稿与附件；新增 Alt+V 备用剪贴板粘贴兼容终端宿主拦截 Ctrl+V；复制图片/本地图片路径快照为会话自有副本，长文件名不影响布局；已用真实 DeepSeek 完成多轮中文、长文本附件 read 工具读取、真实图片识别与流式追加验收。详见[版本更新说明](docs/版本更新说明-v0.7.0-9.md)与[测试与验收报告](docs/测试与验收报告-v0.7.0-9.md)；已发布 `llm-yak-v0.7.0-9` Release 资产（`bf0b7f9`）保持未移动，补充整改在 `llm-yak` 最新提交中。
+- 当前增强修订 **10**（2026-12-26 发布，目标标签 `llm-yak-v0.7.0-10`；`llm-yak-v0.7.0-9` 标签 `bf0b7f9` 与资产保持不动）：新增用户提供牦牛线稿高清重制图标（紧贴主体裁切、牛身占图标宽度约 96.5%、2048 主图、ICO 16/24/32/48/64/128/256 七尺寸），资源纳入 `assets/`，由纯 Rust `build.rs` 在 Windows x86_64 构建期转换为 COFF `.rsrc` 嵌入 EXE，不依赖 rc.exe/windres，Linux/macOS 构建跳过，保持单 EXE 无新增运行时依赖；发布/同步工作流新增 `check_exe_icon.py` 校验嵌入载荷与 ICO 一致并上传图标三件套。本版包含 v0.7.0-9 全部能力及发布后补充整改：附件引用感知生命周期（`tmp/attachments/registry.json`、活会话/压缩后旧回合永久保留、删除会话 7 天、孤立 orphan 30 天、未发送移出 24 小时、草稿/失败/旧版保留、路径越界与符号链接/Junction 防护）、原始图片会话副本、Ctrl+U/Ctrl+C 语义、Alt+V 备用粘贴。新增加固：registry 更新与 GC 增加进程内互斥 + 跨进程文件锁；补充损坏 registry 不误删/不覆写与 8 线程并发无损 2 项单元测试；8 进程并发创建附件实测无丢失。完成附件长期运行审计：100/500/1000/5000 会话真实交互启动约 110/150/177/451ms、RSS 约 10.8MiB、首次输入 <5ms、5000 条 registry（685KB）粘贴约 7.0ms，不修改现有扫描实现；异常退出遗留 draft/sending/failed/legacy 保守永久保留（已知磁盘占用限制）。真实 DeepSeek 小规模验收通过（7 次请求，输入 28,153 / 输出 1,089 Token）。详见[版本更新说明](docs/版本更新说明-v0.7.0-10.md)、[测试与验收报告](docs/测试与验收报告-v0.7.0-10.md)、[工程能力基线](docs/能力基线-v0.7.0-10.md)与 [CHANGELOG](CHANGELOG.md)。
+- 历史正式发布增强修订 **9**（`llm-yak-v0.7.0-9` = `bf0b7f9`，2026-12-25 发布，发布工作流 `fork-release` run `51811255611`；正式资产 `yak.exe` 6,481,408 字节，SHA-256 `afe98d7e0d499282a435db936c370540ae3398b7429644408b87a643a09882ee`）：修复 Windows 原生控制台中文输入光标跳动/异常重绘、IME `VK_PROCESSKEY` 阻塞、长会话上滚后输入不可见；长文本粘贴附件与 `read` 工具按需读取（默认 4000 字符/50 行）；图片粘贴（GDI/PNG 流/复制图片文件、多图混合、纯文本模型警告）。该标签发布后的补充整改（引用感知附件生命周期、Ctrl+U/Ctrl+C 语义、Alt+V、原始图片会话副本等）已正式纳入 v0.7.0-10；v0.7.0-9 标签/Release 资产保持未移动。详见[历史 v0.7.0-9 版本更新说明](docs/版本更新说明-v0.7.0-9.md)与[历史测试与验收报告](docs/测试与验收报告-v0.7.0-9.md)。
 - 历史正式发布增强修订 **8**（`llm-yak-v0.7.0-8`）：在修订 7 的上下文压缩、用量统计、多 Agent、权限与审计基础上，增加压缩实际缩减收益门槛（无收益不应用、手动提示“当前上下文无需压缩”、摘要用量仍记账且不重复循环），并完成真实 DeepSeek 抽样验收与 Windows 原生控制台组合专项。详见[版本更新说明](docs/版本更新说明-v0.7.0-8.md)、[最终测试与验收报告](docs/测试与验收报告-v0.7.0-8.md)及历史 [v0.7.0-7 稳定性收尾报告](docs/发布前稳定性收尾-v0.7.0-7.md)。
-- v0.7.0-9 验证：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（781 通过 / 0 失败 / 9 ignored，集成测试 13 项）、8 个 Windows 原生隐藏 conhost 套件、`maintained_regression` 与 8 个 Python 插件/E2E 套件全部通过；长会话 105+ 轮/170 请求/14 次实际压缩、1,000,000 字符粘贴附件与 `read` 分页读取、GDI/PNG 流/CF_HDROP 图片载荷校验、压缩后图片、运行中追加与纯文本模型警告均已覆盖；`maintained-checks`（`bf0b7f9`）与 `fork-release` run `51811255611` 全绿。
+- v0.7.0-10 验证：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（**793 单元 + 13 集成通过 / 0 失败 / 9 ignored**）、`cargo build --release --locked`、`check_exe_icon.py`（7 个尺寸载荷与 ICO 一致）、`maintained_sync.py check-features`（24 组标记）全部通过；9 个 Windows 原生隐藏 conhost 套件（含长会话 170 请求/14 次实际压缩、图片压力、快捷键与附件生命周期）与 `maintained_regression` + 8 个 Python 插件/E2E 套件全部通过；真实 DeepSeek 验收 7 请求/输入 28,153/输出 1,089 Token 通过；正式 CI 发布结果以 GitHub Actions 与 Release 为准。
+- 历史 v0.7.0-9 验证：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（781 通过 / 0 失败 / 9 ignored，集成测试 13 项）、8 个 Windows 原生隐藏 conhost 套件、`maintained_regression` 与 8 个 Python 插件/E2E 套件全部通过；长会话 105+ 轮/170 请求/14 次实际压缩、1,000,000 字符粘贴附件与 `read` 分页读取、GDI/PNG 流/CF_HDROP 图片载荷校验、压缩后图片、运行中追加与纯文本模型警告均已覆盖；`maintained-checks`（`bf0b7f9`）与 `fork-release` run `51811255611` 全绿。
 - 历史 v0.7.0-8 验证：Rust 单元及集成测试、完整项目 E2E、RPC 追加指令、Windows 原生控制台和 ConPTY 交互、思考强度选择测试通过（v0.7.0-8 正式发布工作流 `verify/test/windows-build/release` 全部通过；Linux CI 943 通过 / 0 失败 / 9 ignored，本地 Windows 789 通过 / 0 失败 / 9 ignored；9 个 Python/原生控制台套件全部通过，新增自动压缩期间草稿保留、多次压缩、多 Agent 并发+resize、七态切换与取消恢复控制台组合专项；另以隔离目录完成 DeepSeek 真实抽样，详见[v0.7.0-8 测试与验收报告](docs/测试与验收报告-v0.7.0-8.md)）。
 - 回归覆盖自然连续布局（空白会话、短对话、流式逐行推进、到达底部后的滚动、多行输入、窗口缩放、执行期间缩放与手动上滚）、七种状态及配色、无快捷提示的极简底部、重复打开思考强度选择器、旧选择器未关闭时重新补全，以及任务结束后在连续多轮对话中再次补全并生效。
 - 对话级思考强度持久化覆盖：运行中调整、空闲调整、退出后恢复会话沿用原强度，以及全局默认变化时新对话仍使用全局默认。

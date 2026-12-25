@@ -2,6 +2,8 @@
 
 Everything beyond the quick start: tools, approvals, the session store, models and config, plugins, attachments, the `--json` machine interface. Nothing here is needed to run `yak "fix the failing test"`; that much is on the front page. This page is for the second day, when you want to tune the agent, write an extension, or understand where your conversations live.
 
+> Current maintained release: **v0.7.0-10** (`yak --version` → `yak, version 0.7.0-10`). Windows `yak.exe` embeds the Yak icon at build time via `build.rs` + `assets/yak-icon.ico`; release notes and checksums are in [README](../README.md), [CHANGELOG](../CHANGELOG.md) and [docs/版本更新说明-v0.7.0-10.md](版本更新说明-v0.7.0-10.md).
+
 ## Table of contents
 
 - [The interactive session](#the-interactive-session)
