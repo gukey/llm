@@ -12,6 +12,18 @@ pub fn repl(
 ) -> Result<i32, String> {
     let mut editor = crate::term::lineedit::LineEditor::new();
     let live_input = crate::term::lineedit::LiveInput::default();
+    // One attachment directory per REPL session keeps pasted text/image files
+    // apart across concurrently open sessions; the file names stay ULID-based
+    // so a resume or repeated paste never collides.
+    let attachment_dir = crate::core::config::user_dir()
+        .join("tmp")
+        .join("attachments")
+        .join(format!("session-{}", crate::core::db::ulid()));
+    crate::term::lineedit::configure_pastes(
+        settings.paste_attach_chars(),
+        settings.paste_attach_lines(),
+        attachment_dir,
+    );
 
     // ctrl-c during a running task interrupts it instead of killing the REPL
     crate::term::install_sigint_handler();
@@ -61,8 +73,8 @@ pub fn repl(
             eprintln!("{prompt}{text}");
             crate::term::lineedit::LineResult::Line(text)
         } else {
-            let (draft, cursor) = live_input.take_draft();
-            editor.restore_draft(draft, cursor);
+            let (draft, cursor, pastes) = live_input.take_draft();
+            editor.restore_draft(draft, cursor, pastes);
             editor.read_line(
                 &prompt,
                 &help,
@@ -129,14 +141,12 @@ pub fn repl(
             continue;
         }
 
-        let attached = attach_local_files(
-            text,
-            &mut attachments,
-            session
-                .model
-                .as_ref()
-                .is_some_and(|m| m.kind == "anthropic"),
-        );
+        let (supports_pdf, supports_images) = session
+            .model
+            .as_ref()
+            .map(|m| (m.kind == "anthropic", m.supports_images()))
+            .unwrap_or((false, true));
+        let attached = attach_local_files(text, &mut attachments, supports_pdf, supports_images);
         run_task_logged(
             &mut session,
             text,
@@ -177,11 +187,12 @@ pub(super) fn attach_local_files(
     text: &str,
     queue: &mut Vec<crate::providers::Attachment>,
     supports_pdf: bool,
+    supports_images: bool,
 ) -> usize {
     use std::io::Read;
     let mut attached = 0;
-    for token in text.split_whitespace() {
-        let Some(path_str) = existing_file_prefix(token) else {
+    for token in prompt_path_tokens(text) {
+        let Some(path_str) = existing_file_prefix(&token) else {
             continue;
         };
         let path = std::path::Path::new(path_str);
@@ -226,21 +237,52 @@ pub(super) fn attach_local_files(
             } else {
                 path_str.to_string()
             };
-            let notice = crate::core::render_md::wrap_block(
-                &format!("→ attached {shown} ({})", req.mime_type),
-                width,
-                2,
-            );
-            eprintln!(
-                "{}{notice}{}",
+            let label = if req.mime_type.starts_with("image/") && !supports_images {
+                format!(
+                    "→ attached {shown} ({}) — current model does not support image input: the request carries an omission note, NOT the image pixels",
+                    req.mime_type
+                )
+            } else {
+                format!("→ attached {shown} ({})", req.mime_type)
+            };
+            let notice = crate::core::render_md::wrap_block(&label, width, 2);
+            // Route through the live writer so an attachment notice printed
+            // while a task footer is active rewrites the footer instead of
+            // overwriting its status/composer rows.
+            crate::term::live::write_stderr(&format!(
+                "{}{notice}{}\n",
                 crate::theme::err().dim,
                 crate::theme::err().reset
-            );
+            ));
             queue.push(req);
             attached += 1;
         }
     }
     attached
+}
+
+/// Split prompt text into path candidates, honoring double quotes so a
+/// generated attachment path containing spaces stays one candidate while
+/// trailing glued text remains resolvable by `existing_file_prefix`.
+fn prompt_path_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for ch in text.chars() {
+        match ch {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
 }
 
 /// The longest prefix of `token` at a char boundary that names an existing
@@ -622,7 +664,7 @@ fn help_lines(commands: &[String], skills: &[crate::agent::ext::SkillMeta]) -> V
         "/clear         fresh session",
         "/reload        reload skills/extensions",
         "/exit          quit",
-        "paste an image with ctrl+v, or just type its path",
+        "ctrl+v pastes clipboard text or image (long text becomes a tmp .txt file read by the model); an image path also attaches",
         "multi-line: ctrl+j / alt+enter / \\ at end newline · ctrl+g edits in $EDITOR",
     ]
     .into_iter()
@@ -1792,17 +1834,28 @@ mod tests {
         // ctrl+v drops the path in, then the user keeps typing with no space
         let text = format!("{}make-it-this-big", shot.display());
         let mut queue = Vec::new();
-        assert_eq!(attach_local_files(&text, &mut queue, false), 1);
+        assert_eq!(attach_local_files(&text, &mut queue, false, true), 1);
         assert_eq!(queue.len(), 1, "the glued path attaches");
         assert_eq!(queue[0].filename.as_deref(), Some("shot.png"));
         // a second mention of the same file is not a second attachment
         let twice = format!("{} and {}", shot.display(), shot.display());
-        assert_eq!(attach_local_files(&twice, &mut queue, false), 0);
+        assert_eq!(attach_local_files(&twice, &mut queue, false, true), 0);
         assert_eq!(queue.len(), 1);
+        // a quoted path containing whitespace still attaches as one file
+        let spaced_dir = dir.join("with space");
+        std::fs::create_dir_all(&spaced_dir).unwrap();
+        let spaced = spaced_dir.join("shot.png");
+        std::fs::write(&spaced, [0x89, b'P', b'N', b'G', 0, 0]).unwrap();
+        let mut quoted_queue = Vec::new();
+        let quoted_text = format!("\"{}\"看看", spaced.display());
+        assert_eq!(
+            attach_local_files(&quoted_text, &mut quoted_queue, false, true),
+            1
+        );
         // a plain word names no file and attaches nothing
         let mut none = Vec::new();
         assert_eq!(
-            attach_local_files("no file here make-it-this-big", &mut none, false),
+            attach_local_files("no file here make-it-this-big", &mut none, false, true),
             0
         );
         assert!(none.is_empty());

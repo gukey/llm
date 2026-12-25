@@ -40,6 +40,12 @@ pub struct AgentSettings {
     /// knows the model's capacity; absent falls back to the conservative
     /// assumed window
     pub context_window: Option<u64>,
+    /// Long-paste attachment thresholds: a single paste over either bound is
+    /// saved as a session `.txt` attachment and becomes an atomic token
+    /// (`agent.paste_attach_chars` / `agent.paste_attach_lines`). Defaults are
+    /// 4000 Unicode characters and 50 lines.
+    pub paste_attach_chars: Option<usize>,
+    pub paste_attach_lines: Option<usize>,
     /// configuration problems collected while parsing, reported by
     /// `validate` so a wrong type or a zero cap fails loudly at load instead
     /// of silently falling back to the default
@@ -68,6 +74,17 @@ impl AgentSettings {
             buffer: self.compact_buffer,
             background: self.background_compaction.unwrap_or(true),
         }
+    }
+
+    /// Long-paste attachment thresholds with the built-in defaults.
+    pub fn paste_attach_chars(&self) -> usize {
+        self.paste_attach_chars
+            .unwrap_or(crate::term::lineedit::DEFAULT_PASTE_CHARS_LIMIT)
+    }
+
+    pub fn paste_attach_lines(&self) -> usize {
+        self.paste_attach_lines
+            .unwrap_or(crate::term::lineedit::DEFAULT_PASTE_LINES_LIMIT)
     }
 }
 
@@ -175,12 +192,40 @@ pub(crate) fn from_value(value: &serde_json::Value) -> AgentSettings {
         });
     s.max_tokens = positive_cap(agent, "max_tokens", &mut s.problems);
     s.context_window = positive_cap(agent, "context_window", &mut s.problems);
+    s.paste_attach_chars = positive_cap(agent, "paste_attach_chars", &mut s.problems)
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+    s.paste_attach_lines = positive_cap(agent, "paste_attach_lines", &mut s.problems)
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
     s
 }
 
 #[cfg(test)]
 mod agent_settings_tests {
     use super::*;
+
+    #[test]
+    fn long_paste_attachment_thresholds_are_configurable_with_defaults() {
+        let default = parse("{}");
+        assert_eq!(
+            default.paste_attach_chars(),
+            crate::term::lineedit::DEFAULT_PASTE_CHARS_LIMIT
+        );
+        assert_eq!(
+            default.paste_attach_lines(),
+            crate::term::lineedit::DEFAULT_PASTE_LINES_LIMIT
+        );
+        let custom =
+            parse(r#"{"agent": {"paste_attach_chars": 12000, "paste_attach_lines": 200}}"#);
+        assert_eq!(custom.paste_attach_chars(), 12000);
+        assert_eq!(custom.paste_attach_lines(), 200);
+        assert!(custom.validate().is_ok());
+        for raw in [
+            r#"{"agent": {"paste_attach_chars": 0}}"#,
+            r#"{"agent": {"paste_attach_lines": "50"}}"#,
+        ] {
+            assert!(parse(raw).validate().is_err(), "{raw}");
+        }
+    }
 
     #[test]
     fn a_thinking_default_is_read_without_an_agent_section() {

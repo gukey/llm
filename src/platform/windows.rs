@@ -28,6 +28,15 @@ const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const WAIT_OBJECT_0: u32 = 0;
 const KEY_EVENT: u16 = 0x0001;
+/// IME composition key: it carries no character of its own, so it must never
+/// be handed to ReadConsoleW (which filters it and then blocks waiting for a
+/// real character, freezing the input reader and `KeyWatcher::stop`).
+const VK_PROCESSKEY: u16 = 0x00E5;
+
+/// A paste delivered as raw key events instead of bracketed-paste markers
+/// fills the console input buffer with this many character records; normal
+/// typing and scripted lines never queue that many at once.
+const PASTE_BURST_RECORDS: usize = 256;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -62,6 +71,11 @@ unsafe extern "system" {
         user: *mut FileTime,
     ) -> i32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const i8) -> *mut c_void;
+    fn GlobalLock(handle: *mut c_void) -> *mut c_void;
+    fn GlobalUnlock(handle: *mut c_void) -> i32;
+    fn GlobalSize(handle: *mut c_void) -> usize;
     fn LockFileEx(
         file: *mut c_void,
         flags: u32,
@@ -228,10 +242,11 @@ impl RawTerm {
     /// erase and repaint per key while the rest of the burst is still queued.
     /// Key-up records alone do not count — otherwise the ordinary key-up of
     /// every physical keypress would delay its repaint behind the next poll.
+    /// The local byte queue is only the remaining UTF-8 bytes of the character
+    /// just returned, never a following key: counting it made every Chinese
+    /// character look like a queued burst and deferred its repaint until the
+    /// 100 ms poll timeout, which read as the cursor jumping on every input.
     pub fn has_pending_key(&mut self) -> bool {
-        if !self.queue.is_empty() {
-            return true;
-        }
         let mut records: [ConsoleInputRecord; 8] = std::array::from_fn(|_| ConsoleInputRecord {
             event_type: 0,
             padding: 0,
@@ -250,6 +265,63 @@ impl RawTerm {
             return false;
         }
         records[..read as usize].iter().any(is_character_key)
+    }
+
+    /// Whether the console input buffer already holds a long run of queued
+    /// character key events — a paste that arrived without bracketed-paste
+    /// markers (legacy conhost right-click/Edit paste). Peek never consumes.
+    pub fn queued_paste_burst(&mut self) -> bool {
+        // Peek twice the threshold so down/up pairs (one character per two
+        // records) still reach the character-record count.
+        let mut records: [ConsoleInputRecord; PASTE_BURST_RECORDS * 2] =
+            std::array::from_fn(|_| ConsoleInputRecord {
+                event_type: 0,
+                padding: 0,
+                event: [0; 4],
+            });
+        let mut read = 0u32;
+        if unsafe {
+            PeekConsoleInputW(
+                self.handle,
+                records.as_mut_ptr(),
+                records.len() as u32,
+                &mut read,
+            )
+        } == 0
+        {
+            return false;
+        }
+        records[..read as usize]
+            .iter()
+            .filter(|record| is_character_key(record))
+            .count()
+            >= PASTE_BURST_RECORDS
+    }
+
+    /// Drain a queued raw-key paste into `bytes` without blocking. Only called
+    /// after [`Self::queued_paste_burst`] confirmed a bulk paste is waiting.
+    pub fn drain_paste(&mut self, bytes: &mut Vec<u8>) {
+        bytes.extend(self.queue.drain(..));
+        let mut guard = 0usize;
+        while self.has_pending_key() && bytes.len() < 16 * 1024 * 1024 && guard < 4_000_000 {
+            match self.next_byte() {
+                RawByte::Key(b) => {
+                    // A control key (ctrl+c, esc, ...) racing with the paste
+                    // is a command for the reader, not pasted text: leave it
+                    // queued so the normal key handling sees it next.
+                    if b < 0x20 && b != b'\r' && b != b'\n' && b != b'\t' {
+                        self.queue.push_front(b);
+                        break;
+                    }
+                    bytes.push(b);
+                    if b >= 0x20 {
+                        bytes.extend(self.queue.drain(..));
+                    }
+                }
+                RawByte::Timeout => break,
+            }
+            guard += 1;
+        }
     }
 
     fn read_code_unit(&mut self) -> Option<u16> {
@@ -355,9 +427,16 @@ fn is_character_key(record: &ConsoleInputRecord) -> bool {
     const MODIFIER_KEYS: &[u16] = &[
         0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
     ];
+    if record.event_type != KEY_EVENT || record.event[0] == 0 {
+        return false;
+    }
     let virtual_key = (record.event[1] >> 16) as u16;
-    let modifier_only = MODIFIER_KEYS.contains(&virtual_key) && record.event[2] >> 16 == 0;
-    record.event_type == KEY_EVENT && record.event[0] != 0 && !modifier_only
+    let unicode_char = (record.event[2] >> 16) as u16;
+    // Modifier-only presses and IME composition keys carry no character; a
+    // key-up is filtered by bKeyDown above. ReadConsoleW would silently skip
+    // them and block waiting for a real character, so they must be consumed
+    // through ReadConsoleInputW as non-character records instead.
+    !(unicode_char == 0 && (MODIFIER_KEYS.contains(&virtual_key) || virtual_key == VK_PROCESSKEY))
 }
 
 impl Drop for RawTerm {
@@ -405,14 +484,24 @@ pub fn ensure_cursor_footer_visible(rows_below_cursor: usize) {
     }
     let height = i32::from(info.window.bottom) - i32::from(info.window.top) + 1;
     let buffer_height = i32::from(info.size.y).max(height);
-    let desired_bottom = i32::from(info.cursor_position.y) + rows_below_cursor as i32;
-    if desired_bottom <= i32::from(info.window.bottom) {
+    let cursor = i32::from(info.cursor_position.y);
+    let top = i32::from(info.window.top);
+    let bottom = i32::from(info.window.bottom);
+    // Include the cursor itself: when the user scrolled up to read a long
+    // conversation the cursor sits below the viewport, and user input must
+    // bring the live prompt/composer back into view instead of painting
+    // invisibly off-screen.
+    let desired_bottom = (cursor + rows_below_cursor as i32).min(buffer_height - 1);
+    if cursor >= top && desired_bottom <= bottom {
         return;
     }
     let max_top = (buffer_height - height).max(0);
-    let new_top = (i32::from(info.window.top) + (desired_bottom - i32::from(info.window.bottom)))
-        .min(max_top)
-        .max(0);
+    let new_top = if cursor < top {
+        cursor
+    } else {
+        top + (desired_bottom - bottom)
+    };
+    let new_top = new_top.clamp(0, max_top);
     let new_bottom = new_top + height - 1;
     let rect = SmallRect {
         left: info.window.left,
@@ -669,31 +758,229 @@ pub fn default_editor() -> &'static str {
     "notepad"
 }
 
-/// Image bytes from the clipboard, if any: PowerShell saves the image to a
-/// temp PNG (-STA: clipboard access needs a single-threaded apartment).
-pub fn paste_clipboard_image() -> Result<Clip, String> {
+const CF_BITMAP: u32 = 2;
+const CF_DIB: u32 = 8;
+const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
+const CF_DIBV5: u32 = 17;
+
+// user32/shell32 are loaded lazily through GetProcAddress: linking them into
+// the import table made every process startup load both DLLs (measured
+// ~10-13 ms on this host) even for non-interactive runs that never touch the
+// clipboard.
+type OpenClipboardFn = unsafe extern "system" fn(*mut c_void) -> i32;
+type CloseClipboardFn = unsafe extern "system" fn() -> i32;
+type IsClipboardFormatAvailableFn = unsafe extern "system" fn(u32) -> i32;
+type GetClipboardDataFn = unsafe extern "system" fn(u32) -> *mut c_void;
+type RegisterClipboardFormatWFn = unsafe extern "system" fn(*const u16) -> u32;
+type DragQueryFileWFn = unsafe extern "system" fn(*mut c_void, u32, *mut u16, u32) -> u32;
+
+struct ClipboardApi {
+    open: OpenClipboardFn,
+    close: CloseClipboardFn,
+    available: IsClipboardFormatAvailableFn,
+    get: GetClipboardDataFn,
+    register: RegisterClipboardFormatWFn,
+}
+
+fn load_dll(name: &str) -> *mut c_void {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { LoadLibraryW(wide.as_ptr()) }
+}
+
+fn proc_address(module: *mut c_void, name: &[u8]) -> Option<*mut c_void> {
+    if module.is_null() {
+        return None;
+    }
+    let p = unsafe { GetProcAddress(module, name.as_ptr() as *const i8) };
+    (!p.is_null()).then_some(p)
+}
+
+fn clipboard_api() -> Option<&'static ClipboardApi> {
+    static API: OnceLock<Option<ClipboardApi>> = OnceLock::new();
+    API.get_or_init(|| {
+        let module = load_dll("user32.dll");
+        unsafe {
+            Some(ClipboardApi {
+                open: std::mem::transmute::<*mut c_void, OpenClipboardFn>(proc_address(
+                    module,
+                    b"OpenClipboard\0",
+                )?),
+                close: std::mem::transmute::<*mut c_void, CloseClipboardFn>(proc_address(
+                    module,
+                    b"CloseClipboard\0",
+                )?),
+                available: std::mem::transmute::<*mut c_void, IsClipboardFormatAvailableFn>(
+                    proc_address(module, b"IsClipboardFormatAvailable\0")?,
+                ),
+                get: std::mem::transmute::<*mut c_void, GetClipboardDataFn>(proc_address(
+                    module,
+                    b"GetClipboardData\0",
+                )?),
+                register: std::mem::transmute::<*mut c_void, RegisterClipboardFormatWFn>(
+                    proc_address(module, b"RegisterClipboardFormatW\0")?,
+                ),
+            })
+        }
+    })
+    .as_ref()
+}
+
+fn drag_query_file() -> Option<DragQueryFileWFn> {
+    static API: OnceLock<Option<DragQueryFileWFn>> = OnceLock::new();
+    API.get_or_init(|| {
+        let module = load_dll("shell32.dll");
+        let ptr = proc_address(module, b"DragQueryFileW\0")?;
+        unsafe { Some(std::mem::transmute::<*mut c_void, DragQueryFileWFn>(ptr)) }
+    })
+    .as_ref()
+    .copied()
+}
+
+/// What the Windows clipboard currently offers, read in one open session.
+struct ClipboardContents {
+    text: Option<String>,
+    has_image: bool,
+    files: Vec<std::path::PathBuf>,
+}
+
+fn open_clipboard(api: &ClipboardApi) -> bool {
+    for _ in 0..6 {
+        if unsafe { (api.open)(std::ptr::null_mut()) } != 0 {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    false
+}
+
+fn read_clipboard() -> Result<ClipboardContents, String> {
+    let api = clipboard_api().ok_or_else(|| "clipboard API unavailable".to_string())?;
+    let png_name: Vec<u16> = "PNG".encode_utf16().chain(std::iter::once(0)).collect();
+    let png = unsafe { (api.register)(png_name.as_ptr()) };
+    if !open_clipboard(api) {
+        return Err("clipboard is busy — try Ctrl+V again".into());
+    }
+    let mut out = ClipboardContents {
+        text: None,
+        has_image: false,
+        files: Vec::new(),
+    };
+    unsafe {
+        out.has_image = (api.available)(CF_DIB) != 0
+            || (api.available)(CF_BITMAP) != 0
+            || (api.available)(CF_DIBV5) != 0
+            || (png != 0 && (api.available)(png) != 0);
+        if (api.available)(CF_UNICODETEXT) != 0 {
+            let handle = (api.get)(CF_UNICODETEXT);
+            if !handle.is_null() {
+                let ptr = GlobalLock(handle) as *const u16;
+                if !ptr.is_null() {
+                    let units = GlobalSize(handle) / 2;
+                    let mut buf = Vec::with_capacity(units.min(1 << 20));
+                    for i in 0..units {
+                        let unit = *ptr.add(i);
+                        if unit == 0 {
+                            break;
+                        }
+                        buf.push(unit);
+                    }
+                    GlobalUnlock(handle);
+                    let text = String::from_utf16_lossy(&buf);
+                    if !text.is_empty() {
+                        out.text = Some(text);
+                    }
+                }
+            }
+        }
+        if (api.available)(CF_HDROP) != 0
+            && let Some(drag) = drag_query_file()
+        {
+            let handle = (api.get)(CF_HDROP);
+            if !handle.is_null() {
+                let count = drag(handle, u32::MAX, std::ptr::null_mut(), 0);
+                for i in 0..count {
+                    let len = drag(handle, i, std::ptr::null_mut(), 0) as usize;
+                    let mut buf = vec![0u16; len + 1];
+                    let got = drag(handle, i, buf.as_mut_ptr(), buf.len() as u32) as usize;
+                    buf.truncate(got.min(len));
+                    use std::os::windows::ffi::OsStringExt;
+                    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf));
+                    out.files.push(path);
+                }
+            }
+        }
+        (api.close)();
+    }
+    Ok(out)
+}
+
+/// Save the clipboard image as PNG bytes. PowerShell's GetImage covers DIB and
+/// bitmap formats; the raw `PNG` clipboard stream is the fallback for sources
+/// that publish only that registered format. -STA keeps clipboard access in a
+/// single-threaded apartment, and one retry absorbs a transiently busy
+/// clipboard when another app is closing it.
+fn clipboard_image_png() -> Result<Vec<u8>, String> {
     let path = std::env::temp_dir().join(format!("yak-paste-{}.png", std::process::id()));
+    let dest = path.display().to_string().replace('\'', "''");
     let script = format!(
         "Add-Type -AssemblyName System.Windows.Forms; \
-         $i = [System.Windows.Forms.Clipboard]::GetImage(); \
-         if ($i) {{ $i.Save('{}', [System.Drawing.Imaging.ImageFormat]::Png) }}",
-        path.display()
+         Add-Type -AssemblyName System.Drawing; \
+         $i = $null; try {{ $i = [System.Windows.Forms.Clipboard]::GetImage() }} catch {{ }}; \
+         if ($i) {{ $i.Save('{dest}', [System.Drawing.Imaging.ImageFormat]::Png) }} \
+         else {{ $d = [System.Windows.Forms.Clipboard]::GetDataObject(); \
+           if ($d) {{ $s = $d.GetData('PNG'); \
+             if ($s -is [System.IO.MemoryStream]) {{ [System.IO.File]::WriteAllBytes('{dest}', $s.ToArray()) }} }} }}"
     );
-    let ok = Command::new("powershell")
-        .args(["-NoProfile", "-STA", "-Command", &script])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok {
+    for attempt in 0..2 {
         let _ = std::fs::remove_file(&path);
-        return Err("no image on the clipboard".into());
+        let ok = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", &script])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(&path);
+        if ok && !bytes.is_empty() {
+            return Ok(bytes);
+        }
+        if attempt == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
     }
-    let bytes = std::fs::read(&path).unwrap_or_default();
-    let _ = std::fs::remove_file(&path);
-    if bytes.is_empty() {
-        return Err("no image on the clipboard".into());
+    Err("no image on the clipboard".into())
+}
+
+fn image_file_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
+    )
+}
+
+/// Clipboard content for Ctrl+V: an image (pixels or a copied image file) when
+/// one is present, otherwise text. Text is read directly through the Win32
+/// clipboard API so pasting does not pay for a PowerShell start-up; only an
+/// offered image needs the PowerShell encoder.
+pub fn paste_clipboard() -> Result<Clip, String> {
+    let snapshot = read_clipboard()?;
+    let mut image_error = None;
+    if snapshot.has_image {
+        match clipboard_image_png() {
+            Ok(bytes) => return Ok(Clip::Bytes(bytes)),
+            Err(why) => image_error = Some(why),
+        }
     }
-    Ok(Clip::Bytes(bytes))
+    if let Some(path) = snapshot.files.iter().find(|p| image_file_path(p)).cloned() {
+        return Ok(Clip::File(path));
+    }
+    if let Some(text) = snapshot.text.filter(|t| !t.is_empty()) {
+        return Ok(Clip::Text(text));
+    }
+    Err(image_error.unwrap_or_else(|| "no image or text on the clipboard".into()))
 }
 
 const SE_FILE_OBJECT: u32 = 1;
@@ -888,6 +1175,26 @@ mod tests {
     use super::*;
     use std::path::Path;
     use std::sync::atomic::AtomicBool;
+
+    fn key_record(down: u32, virtual_key: u16, unit: u16) -> ConsoleInputRecord {
+        ConsoleInputRecord {
+            event_type: KEY_EVENT,
+            padding: 0,
+            event: [down, (virtual_key as u32) << 16, (unit as u32) << 16, 0],
+        }
+    }
+
+    #[test]
+    fn ime_process_keys_and_key_ups_are_not_character_keys() {
+        assert!(is_character_key(&key_record(1, 0x41, u16::from(b'a'))));
+        assert!(is_character_key(&key_record(1, 0, 0x4E2D)));
+        // Key-up carries no input.
+        assert!(!is_character_key(&key_record(0, 0x41, u16::from(b'a'))));
+        // IME composition and modifier-only key-downs would make ReadConsoleW
+        // block if treated as character keys.
+        assert!(!is_character_key(&key_record(1, VK_PROCESSKEY, 0)));
+        assert!(!is_character_key(&key_record(1, 0x10, 0)));
+    }
 
     #[test]
     fn run_shell_uses_platform_spec() {

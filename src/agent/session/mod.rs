@@ -986,6 +986,7 @@ impl Session {
             }
         };
         let supports_pdf = model.kind == "anthropic";
+        let supports_images = model.supports_images();
         let mut steering = |point| {
             let Some(input) = input else {
                 return SteerResult::Empty;
@@ -1015,7 +1016,12 @@ impl Session {
                     crate::term::live::write_stderr(&block);
                 }
                 let mut attachments = Vec::new();
-                crate::agent::repl::attach_local_files(&text, &mut attachments, supports_pdf);
+                crate::agent::repl::attach_local_files(
+                    &text,
+                    &mut attachments,
+                    supports_pdf,
+                    supports_images,
+                );
                 batch.push((text, attachments));
             }
             view.borrow_mut().resume_wait();

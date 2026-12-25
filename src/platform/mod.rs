@@ -196,12 +196,13 @@ impl RawByte {
     }
 }
 
-/// What a clipboard image paste produced: the image itself (the caller sniffs
-/// it and writes it to a temp file) or the path of a copied image file — a
-/// file manager's copy carries a `text/uri-list`, not pixels.
+/// What a clipboard paste produced: image bytes (the caller sniffs them and
+/// writes a temp file), the path of a copied image file (a file manager's copy
+/// carries a `text/uri-list` or CF_HDROP, not pixels), or plain text.
 pub enum Clip {
+    Text(String),
     Bytes(Vec<u8>),
-    #[allow(dead_code)] // constructed by the Unix file-URI clipboard paths
+    #[allow(dead_code)] // constructed by the Windows/Unix file-drop clipboard paths
     File(PathBuf),
 }
 

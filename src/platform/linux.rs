@@ -54,7 +54,7 @@ impl Failure {
 /// all. The first tool that can speak for this session decides: its "no image"
 /// verdict is returned as-is rather than overridden by a second tool's
 /// absence. `Err` carries the reason for the caller's failure notice.
-pub fn paste_clipboard_image() -> Result<Clip, String> {
+fn paste_clipboard_image() -> Result<Clip, String> {
     let mut unavailable: Vec<String> = Vec::new();
     let tools: [(&str, &[&str], &[&str]); 2] = [
         ("wl-paste", &["--list-types"], &["-t"]),
@@ -72,6 +72,31 @@ pub fn paste_clipboard_image() -> Result<Clip, String> {
         }
     }
     Err(unavailable.join("; "))
+}
+
+/// Clipboard content for Ctrl+V: an image when the selection carries one,
+/// otherwise plain text from the same Wayland/X11 clipboard tool.
+pub fn paste_clipboard() -> Result<Clip, String> {
+    match paste_clipboard_image() {
+        Ok(clip) => Ok(clip),
+        Err(image_error) => {
+            let text = [
+                ("wl-paste", &[][..]),
+                ("xclip", &["-selection", "clipboard", "-o"][..]),
+            ]
+            .into_iter()
+            .find_map(|(program, args)| {
+                run(program, args)
+                    .ok()
+                    .filter(|bytes| !bytes.is_empty())
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            });
+            match text {
+                Some(text) if !text.is_empty() => Ok(Clip::Text(text)),
+                _ => Err(image_error),
+            }
+        }
+    }
 }
 
 /// List the offered types, then take the best image the selection carries —

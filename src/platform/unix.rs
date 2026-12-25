@@ -177,6 +177,14 @@ impl RawTerm {
     pub fn has_pending_key(&mut self) -> bool {
         false
     }
+
+    /// Raw-key paste detection is a Windows conhost concern; bracketed paste
+    /// already delimits pastes on Unix terminals.
+    pub fn queued_paste_burst(&mut self) -> bool {
+        false
+    }
+
+    pub fn drain_paste(&mut self, _bytes: &mut Vec<u8>) {}
 }
 
 unsafe impl Send for RawTerm {}

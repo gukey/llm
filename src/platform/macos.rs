@@ -25,7 +25,7 @@ pub(super) fn configure_shell_command(command: &mut Command) {
 
 /// Image bytes from the clipboard, if any: AppleScript writes the PNGf
 /// record to a temp file (osascript cannot emit binary to stdout).
-pub fn paste_clipboard_image() -> Result<Clip, String> {
+fn paste_clipboard_image() -> Result<Clip, String> {
     let path = std::env::temp_dir().join(format!("yak-paste-{}.png", std::process::id()));
     let script = format!(
         "set theFile to (open for access (POSIX file \"{}\") with write permission)\n\
@@ -48,6 +48,20 @@ pub fn paste_clipboard_image() -> Result<Clip, String> {
         return Err("no image on the clipboard".into());
     }
     Ok(Clip::Bytes(bytes))
+}
+
+/// Clipboard content for Ctrl+V: image pixels when available, otherwise the
+/// plain-text clipboard through pbpaste.
+pub fn paste_clipboard() -> Result<Clip, String> {
+    match paste_clipboard_image() {
+        Ok(clip) => Ok(clip),
+        Err(image_error) => match Command::new("pbpaste").output() {
+            Ok(out) if out.status.success() && !out.stdout.is_empty() => Ok(Clip::Text(
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )),
+            _ => Err(image_error),
+        },
+    }
 }
 
 /// `struct proc_bsdinfo` from `<libproc.h>`; `pbi_start_tvsec`/`usec` are the
