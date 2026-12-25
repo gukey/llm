@@ -133,6 +133,14 @@ pub(super) fn persist_round(
             String::new()
         }
     };
+    if !thread_id.is_empty() {
+        // Persisted user/tool messages now reference these managed
+        // attachments: promote them from draft/sending to sent with this
+        // thread id so startup GC keeps them as long as the thread exists
+        // (including after context compaction, which never rewrites the
+        // original thread lines scanned by GC).
+        crate::core::attachment_store::mark_messages_sent(&thread_id, &turn.prompt, &turn.messages);
+    }
     if conversation_id.is_none() && !thread_id.is_empty() {
         *conversation_id = Some(thread_id.clone());
     }

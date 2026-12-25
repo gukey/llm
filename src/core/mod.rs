@@ -7,6 +7,7 @@
 //! spinner ticker already live — everything else in core stays terminal-agnostic.
 
 pub mod args;
+pub mod attachment_store;
 pub mod attachments;
 pub mod config;
 pub mod db;

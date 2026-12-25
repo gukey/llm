@@ -55,8 +55,22 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
     } else {
         crate::core::attachments::load_args(args)?
     };
-    let attachments: Vec<crate::providers::Attachment> =
+    let mut attachments: Vec<crate::providers::Attachment> =
         loaded.into_iter().map(|l| l.request()).collect();
+    // Snapshot images given via `-a` into the managed session attachment
+    // directory for durable history/resume; the user's source file is never
+    // modified or deleted.
+    for attachment in &mut attachments {
+        if attachment.is_image()
+            && let Some(path) = attachment.path.clone()
+            && let Ok(owned) = crate::core::attachment_store::adopt_image(
+                std::path::Path::new(&path),
+                &attachment.mime_type,
+            )
+        {
+            attachment.path = Some(owned.display().to_string());
+        }
+    }
 
     // session continuation: -c = most recent (this directory's, else the
     // newest anywhere), --session/--cid = given id
