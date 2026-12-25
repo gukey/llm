@@ -41,29 +41,17 @@ pub const DEFAULT_PASTE_CHARS_LIMIT: usize = 4000;
 pub const DEFAULT_PASTE_LINES_LIMIT: usize = 50;
 static PASTE_CHARS_LIMIT: AtomicUsize = AtomicUsize::new(DEFAULT_PASTE_CHARS_LIMIT);
 static PASTE_LINES_LIMIT: AtomicUsize = AtomicUsize::new(DEFAULT_PASTE_LINES_LIMIT);
-static PASTE_DIR: std::sync::OnceLock<std::sync::Mutex<Option<std::path::PathBuf>>> =
-    std::sync::OnceLock::new();
-
 /// Configure the long-paste thresholds and the per-session attachment
 /// directory. Called once by the REPL before the first prompt; unit tests and
-/// non-REPL callers keep the defaults and a fallback directory under
-/// `tmp/attachments/default`.
+/// non-REPL callers keep the defaults and a lazily allocated session dir.
 pub fn configure_pastes(chars_limit: usize, lines_limit: usize, dir: std::path::PathBuf) {
     PASTE_CHARS_LIMIT.store(chars_limit.max(1), Ordering::Relaxed);
     PASTE_LINES_LIMIT.store(lines_limit.max(1), Ordering::Relaxed);
-    let cell = PASTE_DIR.get_or_init(|| std::sync::Mutex::new(None));
-    *crate::core::sync::lock(cell) = Some(dir);
+    crate::core::attachment_store::configure_session(dir);
 }
 
 fn paste_attachment_dir() -> std::path::PathBuf {
-    let cell = PASTE_DIR.get_or_init(|| std::sync::Mutex::new(None));
-    if let Some(dir) = crate::core::sync::lock(cell).clone() {
-        return dir;
-    }
-    crate::core::config::user_dir()
-        .join("tmp")
-        .join("attachments")
-        .join("default")
+    crate::core::attachment_store::session_dir()
 }
 
 /// History/navigation state for one read: where in history the buffer is
@@ -164,6 +152,8 @@ impl LineEditor {
                 // a SIGINT that landed outside raw mode only sets the flag;
                 // the poll timeout is the chance to notice it
                 if crate::core::http::interrupted() {
+                    discard_all_tokens(pastes);
+                    pastes.clear();
                     buf.clear();
                     line.settle(&mut out, prompt, "", is_command);
                     return LineResult::Interrupt;
@@ -215,12 +205,18 @@ impl LineEditor {
             if b == 0x1b {
                 match term.next_byte() {
                     RawByte::Timeout => {
+                        discard_all_tokens(pastes);
+                        pastes.clear();
+                        buf.clear();
                         line.settle(&mut out, prompt, "", is_command);
                         return LineResult::Interrupt;
                     }
                     // a second ESC inside one poll slice: the first press
                     // was a lone ESC (nothing real starts with ESC ESC)
                     RawByte::Key(0x1b) => {
+                        discard_all_tokens(pastes);
+                        pastes.clear();
+                        buf.clear();
                         line.settle(&mut out, prompt, "", is_command);
                         return LineResult::Interrupt;
                     }
@@ -257,6 +253,11 @@ impl LineEditor {
                         line.draw(&mut out, prompt, &buf, cursor, is_command);
                         continue;
                     }
+                    // Tokens no longer present in the submitted buffer were
+                    // removed while editing; mark their files discarded. The
+                    // remaining tokens are sent now and become `sending` in
+                    // the REPL, then `sent` when persisted to a thread.
+                    retain_present_tokens(pastes, &buf);
                     let text = expand_pastes(&buf, pastes);
                     if record_history(&mut self.history, &text) {
                         append_history(&text);
@@ -310,9 +311,14 @@ impl LineEditor {
                         }
                         let _ = std::fs::remove_file(&path);
                     }
+                    retain_present_tokens(pastes, &buf);
                     match RawTerm::acquire(1, 0) {
                         Some(t) => term = t,
-                        None => return LineResult::Interrupt,
+                        None => {
+                            discard_all_tokens(pastes);
+                            pastes.clear();
+                            return LineResult::Interrupt;
+                        }
                     }
                     paste_mode = Some(PasteMode::new());
                     kitty = Some(KittyKeys::new());
@@ -326,38 +332,8 @@ impl LineEditor {
                     // path auto-attaches on submit); long text is saved to a
                     // temp .txt file the model reads instead of flooding the
                     // draft and the request body.
-                    let mut notice: Option<String> = None;
-                    match crate::platform::paste_clipboard() {
-                        Ok(crate::platform::Clip::Text(text)) => {
-                            insert_pasted_text(pastes, &mut buf, &mut cursor, &text);
-                            nav.reset(self.history.len());
-                            line.draw(&mut out, prompt, &buf, cursor, is_command);
-                        }
-                        Ok(crate::platform::Clip::Bytes(bytes)) => {
-                            match image_paste_piece(&bytes) {
-                                Ok((token, payload)) => {
-                                    pastes.push((token.clone(), payload));
-                                    buf.insert_str(cursor, &token);
-                                    cursor += token.len();
-                                    nav.reset(self.history.len());
-                                    line.draw(&mut out, prompt, &buf, cursor, is_command);
-                                }
-                                Err(why) => notice = Some(why),
-                            }
-                        }
-                        // a copied image *file* (a file manager's copy): its own
-                        // path is the payload, and auto-attach reads the file
-                        // from there — no temp copy needed, no original touched
-                        Ok(crate::platform::Clip::File(path)) => {
-                            let (token, payload) = image_file_piece(&path);
-                            pastes.push((token.clone(), payload));
-                            buf.insert_str(cursor, &token);
-                            cursor += token.len();
-                            nav.reset(self.history.len());
-                            line.draw(&mut out, prompt, &buf, cursor, is_command);
-                        }
-                        Err(why) => notice = Some(why),
-                    }
+                    let notice = paste_clipboard_into_idle(pastes, &mut buf, &mut cursor);
+                    nav.reset(self.history.len());
                     if let Some(why) = notice {
                         line.settle(&mut out, prompt, &buf, is_command);
                         let _ = writeln!(
@@ -367,8 +343,8 @@ impl LineEditor {
                             crate::theme::err().reset
                         );
                         line.rows = 0;
-                        line.draw(&mut out, prompt, &buf, cursor, is_command);
                     }
+                    line.draw(&mut out, prompt, &buf, cursor, is_command);
                 }
                 0x0f => {
                     // ctrl+o: full help page
@@ -379,7 +355,11 @@ impl LineEditor {
                 }
                 0x03 => {
                     // ctrl-c clears the line; the caller treats two
-                    // consecutive presses as "exit"
+                    // consecutive presses as "exit". Unsent attachments are
+                    // removed from the draft and become 24h-expiring
+                    // discarded files, never deleted immediately.
+                    discard_all_tokens(pastes);
+                    pastes.clear();
                     buf.clear();
                     line.settle(&mut out, prompt, "", is_command);
                     return LineResult::Interrupt;
@@ -387,13 +367,15 @@ impl LineEditor {
                 0x04 => {
                     // ctrl-d: eof on empty, otherwise delete forward
                     if buf.is_empty() {
+                        pastes.clear();
                         line.settle(&mut out, prompt, "", is_command);
                         return LineResult::Eof;
                     }
                     if let Some((i, a, b)) = token_span(&buf, pastes, cursor)
                         && a == cursor
                     {
-                        pastes.remove(i);
+                        let (token, _) = pastes.remove(i);
+                        discard_token(&token);
                         buf.replace_range(a..b, "");
                     } else if cursor < buf.len() {
                         let rest = buf[cursor..]
@@ -438,17 +420,21 @@ impl LineEditor {
                     if end > cursor {
                         kill = buf[cursor..end].to_string();
                         buf.replace_range(cursor..end, "");
+                        retain_present_tokens(pastes, &buf);
                         nav.reset(self.history.len());
                         line.draw(&mut out, prompt, &buf, cursor, is_command);
                     }
                 }
                 0x15 => {
-                    // ctrl-u: kill from the line start to the cursor
-                    let start = line_start(&buf, cursor);
-                    if cursor > start {
-                        kill = buf[start..cursor].to_string();
-                        buf.replace_range(start..cursor, "");
-                        cursor = start;
+                    // ctrl-u: clear the entire draft and all unsent attachment
+                    // tokens (one operation); idle only, never interrupts a
+                    // running task because the live composer owns this key
+                    // there instead.
+                    if !buf.is_empty() || !pastes.is_empty() {
+                        discard_all_tokens(pastes);
+                        pastes.clear();
+                        buf.clear();
+                        cursor = 0;
                         nav.reset(self.history.len());
                         line.draw(&mut out, prompt, &buf, cursor, is_command);
                     }
@@ -456,6 +442,7 @@ impl LineEditor {
                 0x17 => {
                     // ctrl-w: kill the word before the cursor
                     kill_word_back(&mut buf, &mut cursor, &mut kill);
+                    retain_present_tokens(pastes, &buf);
                     nav.reset(self.history.len());
                     line.draw(&mut out, prompt, &buf, cursor, is_command);
                 }
@@ -474,7 +461,8 @@ impl LineEditor {
                     if let Some((i, a, b)) = token_span(&buf, pastes, cursor)
                         && a < cursor
                     {
-                        pastes.remove(i);
+                        let (token, _) = pastes.remove(i);
+                        discard_token(&token);
                         buf.replace_range(a..b, "");
                         cursor = a;
                     } else if cursor > 0 {
@@ -549,6 +537,9 @@ impl LineEditor {
                         // keys arrive as (char, 3) through the same shape)
                         if cp == 27 {
                             // the kitty-reported plain ESC key
+                            discard_all_tokens(pastes);
+                            pastes.clear();
+                            buf.clear();
                             line.settle(&mut out, prompt, "", is_command);
                             return LineResult::Interrupt;
                         } else if cp == 13 {
@@ -559,10 +550,32 @@ impl LineEditor {
                             line.draw(&mut out, prompt, &buf, cursor, is_command);
                         } else if cp == 127 && m >= 3 {
                             kill_word_back(&mut buf, &mut cursor, &mut kill);
+                            retain_present_tokens(pastes, &buf);
                             nav.reset(self.history.len());
                             line.draw(&mut out, prompt, &buf, cursor, is_command);
                         } else if m == 3 {
                             match u8::try_from(cp).ok() {
+                                Some(b'v') => {
+                                    // alt+v: explicit image/text clipboard paste
+                                    // fallback for Windows Terminal/ConPTY where
+                                    // the host intercepts Ctrl+V as text paste
+                                    // (pure-image clipboards otherwise never reach
+                                    // the app). Ctrl+V in native CMD is unchanged.
+                                    let notice =
+                                        paste_clipboard_into_idle(pastes, &mut buf, &mut cursor);
+                                    nav.reset(self.history.len());
+                                    if let Some(why) = notice {
+                                        line.settle(&mut out, prompt, &buf, is_command);
+                                        let _ = writeln!(
+                                            out,
+                                            "{}({why}){}",
+                                            crate::theme::err().dim,
+                                            crate::theme::err().reset
+                                        );
+                                        line.rows = 0;
+                                    }
+                                    line.draw(&mut out, prompt, &buf, cursor, is_command);
+                                }
                                 Some(b'b') => {
                                     // alt+b: back one word
                                     cursor = word_back(&buf, cursor);
@@ -581,6 +594,7 @@ impl LineEditor {
                                     if end > cursor {
                                         kill = buf[cursor..end].to_string();
                                         buf.replace_range(cursor..end, "");
+                                        retain_present_tokens(pastes, &buf);
                                         nav.reset(self.history.len());
                                     }
                                     line.draw(&mut out, prompt, &buf, cursor, is_command);
@@ -727,7 +741,8 @@ impl LineEditor {
                         if let Some((i, a, b)) = token_span(&buf, pastes, cursor)
                             && a == cursor
                         {
-                            pastes.remove(i);
+                            let (token, _) = pastes.remove(i);
+                            discard_token(&token);
                             buf.replace_range(a..b, "");
                             nav.history_index = self.history.len();
                             nav.draft = None;
@@ -745,6 +760,9 @@ impl LineEditor {
                     Some(Esc::Alone) => {
                         // a lone escape in the line editor keeps the
                         // meaning: the same cooperative interrupt as ctrl+c
+                        discard_all_tokens(pastes);
+                        pastes.clear();
+                        buf.clear();
                         line.settle(&mut out, prompt, "", is_command);
                         return LineResult::Interrupt;
                     }
@@ -1039,6 +1057,7 @@ fn save_pasted_text(chunk: &str) -> Result<std::path::PathBuf, String> {
     let path = dir.join(format!("paste-{}.txt", crate::core::db::ulid()));
     crate::core::fsx::write_private(&path, chunk.as_bytes())
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    crate::core::attachment_store::register_draft_bytes(&path, chunk.as_bytes());
     Ok(path)
 }
 
@@ -1087,8 +1106,7 @@ fn insert_pasted_text(
         let seq = next_paste_seq();
         let (token, payload) = large_text_paste(seq, chunk);
         pastes.push((token.clone(), payload));
-        buf.insert_str(*cursor, &token);
-        *cursor += token.len();
+        insert_token_text(buf, cursor, &token);
     } else {
         let inline = normalize_paste_text(chunk);
         buf.insert_str(*cursor, &inline);
@@ -1096,20 +1114,122 @@ fn insert_pasted_text(
     }
 }
 
-/// Write clipboard image bytes into the session attachment directory and
-/// return its concise display token plus the path the token expands to
-/// (auto-attached at submit).
 /// A copied image *file* (Explorer copy, `CF_HDROP`/`text/uri-list`) is
-/// referenced in place by an atomic image token; the original user file is
-/// never copied or deleted, and auto-attach reads it at submit.
-fn image_file_piece(path: &Path) -> (String, String) {
-    // A short sequence suffix keeps two pastes of the same copied file as
-    // distinct atomic tokens while still showing the user's file name.
-    let seq = next_paste_seq();
-    (
-        format!("[图片：{} #{}]", attachment_file_name(path), seq),
-        attachment_path_argument(path),
-    )
+/// copied into the managed session attachment directory as an owned snapshot.
+/// The original user file is only read, never modified or deleted, and the
+/// history keeps working even if the original is later moved or removed.
+fn image_file_piece(path: &Path) -> Result<(String, String), String> {
+    // Copy the user's original image into the managed session attachment
+    // directory (read-only on the source): history keeps working even if the
+    // original file is later moved or deleted, and the token/layout stays
+    // fixed-length regardless of the original file name.
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("cannot read copied image {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "copied image {} is not a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() > crate::core::http::MAX_ATTACHMENT_BYTES as u64 {
+        return Err(format!(
+            "copied image {} is {} (over the {} limit)",
+            path.display(),
+            crate::core::text::human_bytes(meta.len()),
+            crate::core::text::human_bytes(crate::core::http::MAX_ATTACHMENT_BYTES as u64)
+        ));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("cannot read copied image {}: {e}", path.display()))?;
+    image_paste_piece(&bytes)
+}
+
+/// Path of the managed attachment file behind a paste token, when the token
+/// names one of our session files.
+fn token_attachment_path(token: &str) -> Option<std::path::PathBuf> {
+    let name = if let Some(rest) = token.strip_prefix("[文本附件：") {
+        rest.split(" |").next()?
+    } else {
+        token.strip_prefix("[图片：")?.strip_suffix(']')?
+    };
+    if !(name.starts_with("paste-") || name.starts_with("clipboard-")) {
+        return None;
+    }
+    Some(paste_attachment_dir().join(name))
+}
+
+fn discard_token(token: &str) {
+    if let Some(path) = token_attachment_path(token) {
+        crate::core::attachment_store::mark_discarded(&[path]);
+    }
+}
+
+fn discard_all_tokens(pastes: &[(String, String)]) {
+    let paths: Vec<_> = pastes
+        .iter()
+        .filter_map(|(token, _)| token_attachment_path(token))
+        .collect();
+    crate::core::attachment_store::mark_discarded(&paths);
+}
+
+/// Tokens removed from the buffer by a bulk edit (kill/yank, editor return,
+/// history submit) are marked discarded; surviving tokens stay intact.
+fn retain_present_tokens(pastes: &mut Vec<(String, String)>, buf: &str) {
+    let mut i = 0usize;
+    while i < pastes.len() {
+        if buf.contains(pastes[i].0.as_str()) {
+            i += 1;
+        } else {
+            let (token, _) = pastes.remove(i);
+            discard_token(&token);
+        }
+    }
+}
+
+/// Insert an atomic token with a separating space when it follows ordinary
+/// text or another token, keeping multiple pasted attachments visually clear.
+fn insert_token_text(buf: &mut String, cursor: &mut usize, token: &str) {
+    if *cursor > 0
+        && !buf[..*cursor]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace)
+    {
+        buf.insert(*cursor, ' ');
+        *cursor += 1;
+    }
+    buf.insert_str(*cursor, token);
+    *cursor += token.len();
+}
+
+/// Clipboard paste shared by Ctrl+V and the fallback Alt+V binding.
+fn paste_clipboard_into_idle(
+    pastes: &mut Vec<(String, String)>,
+    buf: &mut String,
+    cursor: &mut usize,
+) -> Option<String> {
+    let mut notice = None;
+    match crate::platform::paste_clipboard() {
+        Ok(crate::platform::Clip::Text(text)) => {
+            insert_pasted_text(pastes, buf, cursor, &text);
+        }
+        Ok(crate::platform::Clip::Bytes(bytes)) => match image_paste_piece(&bytes) {
+            Ok((token, payload)) => {
+                pastes.push((token.clone(), payload));
+                insert_token_text(buf, cursor, &token);
+            }
+            Err(why) => notice = Some(why),
+        },
+        Ok(crate::platform::Clip::File(path)) => match image_file_piece(&path) {
+            Ok((token, payload)) => {
+                pastes.push((token.clone(), payload));
+                insert_token_text(buf, cursor, &token);
+            }
+            Err(why) => notice = Some(why),
+        },
+        Err(why) => notice = Some(why),
+    }
+    notice
 }
 
 fn image_paste_piece(bytes: &[u8]) -> Result<(String, String), String> {
@@ -1132,6 +1252,7 @@ fn image_paste_piece(bytes: &[u8]) -> Result<(String, String), String> {
     let path = dir.join(format!("clipboard-{}.{}", crate::core::db::ulid(), ext));
     crate::core::fsx::write_private(&path, bytes)
         .map_err(|_| format!("cannot write {}", path.display()))?;
+    crate::core::attachment_store::register_draft_bytes(&path, bytes);
     let token = format!("[图片：{}]", attachment_file_name(&path));
     Ok((token, attachment_path_argument(&path)))
 }
@@ -2301,8 +2422,20 @@ impl LiveInputState {
         self.cancel_effort_picker();
         self.receipt.clear();
         self.pastes.push((token.to_string(), payload));
-        self.draft.insert_str(self.cursor, token);
-        self.cursor += token.len();
+        insert_token_text(&mut self.draft, &mut self.cursor, token);
+        self.history_index = self.history.len();
+    }
+
+    /// Ctrl+U in the live composer clears only the draft and unsent
+    /// attachment tokens; already-submitted pending supplements and the
+    /// running task are untouched.
+    fn clear_draft(&mut self) {
+        self.cancel_effort_picker();
+        discard_all_tokens(&self.pastes);
+        self.pastes.clear();
+        self.draft.clear();
+        self.cursor = 0;
+        self.receipt.clear();
         self.history_index = self.history.len();
     }
 
@@ -2386,6 +2519,7 @@ impl LiveInputState {
         self.cancel_effort_picker();
         let message = std::mem::take(&mut self.draft);
         self.cursor = 0;
+        retain_present_tokens(&mut self.pastes, &message);
         let mut consumed = true;
         if !message.trim().is_empty() {
             let expanded = expand_pastes(&message, &self.pastes);
@@ -2454,7 +2588,8 @@ impl LiveInputState {
         if let Some((i, a, b)) = self.draft_token(self.cursor)
             && a < self.cursor
         {
-            self.pastes.remove(i);
+            let (token, _) = self.pastes.remove(i);
+            discard_token(&token);
             self.draft.replace_range(a..b, "");
             self.cursor = a;
             return;
@@ -2470,7 +2605,8 @@ impl LiveInputState {
         if let Some((i, a, b)) = self.draft_token(self.cursor)
             && a == self.cursor
         {
-            self.pastes.remove(i);
+            let (token, _) = self.pastes.remove(i);
+            discard_token(&token);
             self.draft.replace_range(a..b, "");
             return;
         }
@@ -2704,10 +2840,12 @@ fn paste_clipboard_into_live(input: &LiveInput) {
             }
             Err(why) => live_paste_notice(&why),
         },
-        Ok(crate::platform::Clip::File(path)) => {
-            let (token, payload) = image_file_piece(&path);
-            crate::core::sync::lock(&input.state).insert_token(&token, payload);
-        }
+        Ok(crate::platform::Clip::File(path)) => match image_file_piece(&path) {
+            Ok((token, payload)) => {
+                crate::core::sync::lock(&input.state).insert_token(&token, payload);
+            }
+            Err(why) => live_paste_notice(&why),
+        },
         Err(why) => live_paste_notice(&why),
     }
 }
@@ -2762,6 +2900,10 @@ fn live_key(term: &mut RawTerm, input: &LiveInput, b: u8, stop: &std::sync::atom
                 }
                 paste_text_into_live(input, &String::from_utf8_lossy(&bytes));
             }
+            Some(Esc::Key(118, 3)) => {
+                // alt+v fallback for terminal hosts that intercept Ctrl+V
+                paste_clipboard_into_live(input);
+            }
             Some(key) => {
                 let mut state = crate::core::sync::lock(&input.state);
                 match key {
@@ -2802,12 +2944,7 @@ fn live_key(term: &mut RawTerm, input: &LiveInput, b: u8, stop: &std::sync::atom
         0x06 => state.right(),
         0x10 => state.previous(),
         0x0e => state.next(),
-        0x15 => {
-            state.cancel_effort_picker();
-            let end = state.cursor;
-            state.draft.replace_range(..end, "");
-            state.cursor = 0;
-        }
+        0x15 => state.clear_draft(),
         b if b >= 0x20 => {
             if let Some(ch) = live_char(term, b) {
                 state.insert(&ch.to_string());
@@ -3340,6 +3477,59 @@ mod tests {
         assert_eq!(draft, token);
         assert_eq!(cursor, token.len());
         assert_eq!(pastes, vec![(token.to_string(), "[reference]".to_string())]);
+    }
+
+    #[test]
+    fn live_ctrl_u_clears_draft_only_and_keeps_submitted_pending() {
+        let input = LiveInput::default();
+        input.begin_task();
+        {
+            let mut state = crate::core::sync::lock(&input.state);
+            state.pending.push_back("已提交补充".into());
+            state.insert("草稿文字");
+            state.insert_token(
+                "[文本附件：paste-x.txt | 2000字符 | 20行]",
+                "[reference]".into(),
+            );
+            state.insert("尾巴");
+            state.clear_draft();
+            assert!(state.draft.is_empty());
+            assert_eq!(state.cursor, 0);
+            assert!(state.pastes.is_empty());
+            assert_eq!(state.pending.len(), 1);
+            assert_eq!(
+                state.pending.front().map(String::as_str),
+                Some("已提交补充")
+            );
+            assert!(
+                state.accepting,
+                "ctrl+u must not interrupt or close the task"
+            );
+        }
+        assert_eq!(input.take_steering(false), vec!["已提交补充"]);
+    }
+
+    #[test]
+    fn live_token_delete_marks_managed_file_discarded_without_deleting_it() {
+        let dir = crate::core::testutil::scratch_dir("lineedit-discard");
+        let root = dir.join("attachments");
+        let session = root.join("session-test");
+        crate::core::fsx::create_private_dir_all(&session).unwrap();
+        let file = session.join("paste-00000000000000000000000099.txt");
+        std::fs::write(&file, b"draft payload").unwrap();
+        crate::core::attachment_store::with_test_dirs(root.clone(), session.clone(), || {
+            crate::core::attachment_store::register_draft_bytes(&file, b"draft payload");
+            let mut state = LiveInputState::default();
+            let token = "[文本附件：paste-00000000000000000000000099.txt | 13字符 | 1行]";
+            state.insert_token(token, "[reference]".into());
+            state.backspace();
+            assert!(state.draft.is_empty());
+            assert!(state.pastes.is_empty());
+            assert!(file.exists(), "removal from draft must not delete the file");
+            let reg = std::fs::read_to_string(root.join("registry.json")).unwrap();
+            assert!(reg.contains("\"state\": \"discarded\""), "{reg}");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
