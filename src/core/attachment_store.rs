@@ -39,6 +39,9 @@ const LOCK_NAME: &str = "registry.lock";
 const REGISTRY_VERSION: u32 = 1;
 #[cfg(windows)]
 const REPARSE_POINT: u32 = 0x0400;
+/// Serialize registry updates between threads of this process in addition to
+/// the OS file lock that serializes separate yak processes.
+static PROCESS_LOCK: Mutex<()> = Mutex::new(());
 
 static SESSION_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 
@@ -212,6 +215,7 @@ fn save_registry(root: &Path, reg: &Registry) -> Result<(), String> {
 }
 
 fn update_registry<F: FnOnce(&mut Registry, u64)>(root: &Path, change: F) -> Result<(), String> {
+    let _process_guard = lock(&PROCESS_LOCK);
     let _guard = lock_registry(root)?;
     let mut reg = load_registry(root)?;
     change(&mut reg, now_ms());
@@ -724,6 +728,7 @@ pub fn gc_at(root: &Path, threads_dir: &Path, now: u64) -> GcReport {
         report.skipped = true;
         return report;
     }
+    let _process_guard = lock(&PROCESS_LOCK);
     let Ok(_guard) = lock_registry(root) else {
         report.skipped = true;
         return report;
@@ -1210,6 +1215,59 @@ mod tests {
             assert_eq!(entry.sha256.as_deref(), Some(sha256_hex(png).as_str()));
         });
         assert!(source.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_registry_is_preserved_and_never_causes_blind_deletion() {
+        let (_dir, root, threads) = setup("lifecycle-corrupt");
+        let rel = "session-a/paste-00000000000000000000000060.txt";
+        add_file(&root, rel, b"data");
+        let broken = b"{ this is not valid json";
+        std::fs::write(root.join(REGISTRY_NAME), broken).unwrap();
+        let report = gc_at(&root, &threads, NOW + 1000 * DAY_MS);
+        assert!(report.skipped);
+        assert_eq!(report.removed_files, 0);
+        assert!(
+            root.join(rel).exists(),
+            "file must survive corrupt registry"
+        );
+        assert_eq!(
+            std::fs::read(root.join(REGISTRY_NAME)).unwrap(),
+            broken,
+            "corrupt registry must not be overwritten blindly"
+        );
+    }
+
+    #[test]
+    fn concurrent_registry_updates_are_serialized_and_lossless() {
+        let dir = crate::core::testutil::scratch_dir("lifecycle-concurrent");
+        let root = dir.join("attachments");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::sync::Arc::new(root);
+        let mut handles = Vec::new();
+        for t in 0..8usize {
+            let root = root.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25usize {
+                    let key = format!("session-{t}/paste-{i:026}.txt");
+                    update_registry(&root, |reg, now| {
+                        let mut entry = new_entry("draft", now);
+                        entry.updated_ms = now;
+                        reg.entries.insert(key.clone(), entry);
+                    })
+                    .unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let reg = load_registry(&root).unwrap();
+        assert_eq!(reg.entries.len(), 8 * 25);
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join(REGISTRY_NAME)).unwrap()).unwrap();
+        assert_eq!(parsed["entries"].as_object().unwrap().len(), 8 * 25);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
