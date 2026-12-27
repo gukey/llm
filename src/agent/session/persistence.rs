@@ -352,6 +352,8 @@ pub struct Rebuilt {
     /// the last recorded thinking effort on the active branch (`Some(None)`
     /// means the round ran on model default)
     pub thinking: Option<Option<String>>,
+    /// qualified `provider/model` of the last round on the active branch
+    pub model: Option<String>,
 }
 
 /// Rebuild a wire-level history (plus the original system prompt) from a
@@ -380,9 +382,13 @@ pub fn rebuild_chain(turns: &[StoredTurn], chain: &[usize]) -> Result<Rebuilt, S
     let mut system: Option<String> = None;
     let mut usage = crate::core::http::Usage::default();
     let mut thinking: Option<Option<String>> = None;
+    let mut model: Option<String> = None;
     for turn in chain.iter().map(|&i| &turns[i]) {
         if system.is_none() {
             system = turn.system.clone();
+        }
+        if !turn.model.is_empty() {
+            model = Some(turn.model.clone());
         }
         if let Some((_, value)) = turn.options.iter().find(|(key, _)| key == "thinking") {
             thinking = Some(if value.is_empty() || value == "default" {
@@ -443,5 +449,6 @@ pub fn rebuild_chain(turns: &[StoredTurn], chain: &[usize]) -> Result<Rebuilt, S
         system,
         usage,
         thinking,
+        model,
     })
 }

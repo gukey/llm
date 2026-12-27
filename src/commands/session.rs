@@ -22,6 +22,20 @@ pub(super) struct OpenedSession {
     pub settings: AgentSettings,
 }
 
+/// A stored explicit model default (inner None) stops the fallback chain.
+fn requested_thinking(
+    cli: Option<&str>,
+    session: Option<Option<String>>,
+    pinned: Option<Option<String>>,
+    configured: Option<&str>,
+) -> Option<String> {
+    cli.map(str::to_string)
+        .map(Some)
+        .or(session)
+        .or(pinned)
+        .unwrap_or_else(|| configured.map(str::to_string))
+}
+
 pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, String> {
     let cwd: PathBuf = std::env::current_dir().map_err(|e| e.to_string())?;
     let cwd_str = cwd.display().to_string();
@@ -81,9 +95,12 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
     let mut resumed = false;
     let mut conv_system: Option<String> = None;
     let mut conv_model: Option<String> = None;
-    // the continued conversation's own thinking effort (Some(None) = model
-    // default), preferred over a newer global default when no CLI flag is set
-    let mut conv_thinking: Option<Option<String>> = None;
+    // The continued conversation's sidecar preference (thinking plus optional
+    // owning model) and the last recorded turn effort. They are resolved
+    // separately after the active model is known so an idle /model switch's
+    // saved effort follows its owner rather than the last turn's model.
+    let mut conv_pref: Option<crate::agent::thread_prefs::ThinkingPref> = None;
+    let mut conv_recorded_thinking: Option<Option<String>> = None;
     // what the continued thread already spent, so the session's usage totals
     // (and `/status`) describe the conversation, not this process
     let mut conv_usage = crate::core::http::Usage::default();
@@ -121,12 +138,12 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         // carries its abandoned siblings too, and resuming must land on
         // the branch the thread ended on
         let rebuilt = crate::agent::session::rebuild_turns(&turns)?;
-        let pref = crate::agent::thread_prefs::thinking(&cid)?;
-        conv_thinking = pref.or(rebuilt.thinking);
+        conv_pref = crate::agent::thread_prefs::thinking_pref(&cid)?;
+        conv_recorded_thinking = rebuilt.thinking;
         seed = rebuilt.messages;
         conv_system = rebuilt.system;
         conv_usage = rebuilt.usage;
-        conv_model = turns.last().map(|t| t.model.clone());
+        conv_model = rebuilt.model;
         conversation_id = Some(cid);
         resumed = true;
     } else if args.flag(&["continue"])
@@ -152,12 +169,12 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
                 );
             }
             let rebuilt = crate::agent::session::rebuild_turns(&turns)?;
-            let pref = crate::agent::thread_prefs::thinking(&cid)?;
-            conv_thinking = pref.or(rebuilt.thinking);
+            conv_pref = crate::agent::thread_prefs::thinking_pref(&cid)?;
+            conv_recorded_thinking = rebuilt.thinking;
             seed = rebuilt.messages;
             conv_system = rebuilt.system;
             conv_usage = rebuilt.usage;
-            conv_model = turns.last().map(|t| t.model.clone());
+            conv_model = rebuilt.model;
             conversation_id = Some(cid);
             resumed = true;
         }
@@ -184,8 +201,8 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
                 crate::theme::err().reset
             );
         }
-        if let Some(saved) = &conv_thinking {
-            let _ = crate::agent::thread_prefs::set_thinking(&forked, saved.as_deref());
+        if let Some(pref) = &conv_pref {
+            let _ = crate::agent::thread_prefs::set_preference(&forked, pref);
         }
         conversation_id = Some(forked);
     }
@@ -194,24 +211,25 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
     // bare interactive start with none of those still opens the REPL: /model
     // lives there, and failing here would dead-end a fresh install before it
     // could pick a provider/model.
-    let mut model = match crate::providers::resolve_run_model(args, conv_model.clone(), &config) {
-        Ok(m) => Some(m),
-        Err(e) => {
-            let bare_interactive = mode == Mode::Interactive
-                && args.opt(&["model"]).is_none()
-                && std::env::var_os("YAK_MODEL").is_none()
-                && conv_model.is_none();
-            if !bare_interactive {
-                return Err(e);
+    let (mut model, pin_thinking) =
+        match crate::providers::resolve_run_model(args, conv_model.clone(), &config, &cwd) {
+            Ok(run) => (Some(run.model), run.pin_thinking),
+            Err(e) => {
+                let bare_interactive = mode == Mode::Interactive
+                    && args.opt(&["model"]).is_none()
+                    && std::env::var_os("YAK_MODEL").is_none()
+                    && conv_model.is_none();
+                if !bare_interactive {
+                    return Err(e);
+                }
+                eprintln!(
+                    "{}no model configured — use /model to pick one{}",
+                    crate::theme::err().dim,
+                    crate::theme::err().reset
+                );
+                (None, None)
             }
-            eprintln!(
-                "{}no model configured — use /model to pick one{}",
-                crate::theme::err().dim,
-                crate::theme::err().reset
-            );
-            None
-        }
-    };
+        };
 
     // --approval allow: the unattended answer for approval prompts (a
     // subagent child has no terminal to answer one). Only the ask layer is
@@ -255,14 +273,33 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         eprintln!("Warning: {warning}");
     }
 
-    let requested_thinking = if let Some(flag) = args.opt(&["thinking"]) {
-        Some(flag.to_string())
-    } else if let Some(saved) = conv_thinking.clone() {
-        // the conversation's own level wins over the global default
-        saved
+    let same_session_model = model.as_ref().is_some_and(|model| {
+        conv_model
+            .as_deref()
+            .is_some_and(|saved| crate::providers::matches_model_id(&config, model, saved))
+    });
+    let active_model = model.as_ref().map(|model| model.qualified_id());
+    let pref_thinking = conv_pref
+        .as_ref()
+        .filter(|pref| match pref.model.as_deref() {
+            Some(owner) => active_model.as_deref() == Some(owner),
+            None => same_session_model,
+        })
+        .map(|pref| pref.thinking.clone());
+    let recorded_thinking = if same_session_model {
+        conv_recorded_thinking
     } else {
-        settings.default_thinking.clone()
+        None
     };
+    let conv_thinking = pref_thinking.or(recorded_thinking);
+    let cli_thinking = args.opt(&["thinking"]);
+    let using_pin = cli_thinking.is_none() && conv_thinking.is_none() && pin_thinking.is_some();
+    let requested_thinking = requested_thinking(
+        cli_thinking,
+        conv_thinking,
+        pin_thinking,
+        settings.default_thinking.as_deref(),
+    );
 
     // extensions: the background connect from the top joins here. A failed
     // extension warns and mounts nothing, never aborting the session. The
@@ -296,21 +333,31 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
             model.refresh_thinking_levels();
         }
     }
-    let thinking = match requested_thinking.as_deref() {
-        None => None,
-        Some(level) => {
-            let parsed = match model.as_ref().filter(|model| model.has_thinking_profile()) {
-                Some(model) => model.parse_thinking(level),
-                None => crate::providers::parse_thinking_level(level),
-            };
-            match parsed {
-                Ok(value) => value,
-                Err(error) if args.opt(&["thinking"]).is_some() => return Err(error),
+    let parse_effort = |level: &str| match model.as_ref().filter(|m| m.has_thinking_profile()) {
+        Some(model) => model.parse_thinking(level),
+        None => crate::providers::parse_thinking_level(level),
+    };
+    let thinking = match requested_thinking.as_deref().map(parse_effort).transpose() {
+        Ok(level) => level.flatten(),
+        Err(error) if cli_thinking.is_some() => return Err(error),
+        Err(error) if using_pin => {
+            eprintln!("Warning: invalid pinned thinking: {error}");
+            match settings
+                .default_thinking
+                .as_deref()
+                .map(parse_effort)
+                .transpose()
+            {
+                Ok(level) => level.flatten(),
                 Err(error) => {
                     eprintln!("Warning: {error}; using model default");
                     None
                 }
             }
+        }
+        Err(error) => {
+            eprintln!("Warning: {error}; using model default");
+            None
         }
     };
     let system = crate::agent::system_prompt::build_system_prompt(
@@ -420,4 +467,38 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         attachments,
         settings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_thinking_priority_preserves_explicit_model_defaults() {
+        let global = Some("high");
+        let pin = Some(Some("medium".into()));
+        let saved = Some(Some("low".into()));
+        assert_eq!(
+            requested_thinking(Some("off"), saved.clone(), pin.clone(), global).as_deref(),
+            Some("off")
+        );
+        assert_eq!(
+            requested_thinking(None, saved, pin.clone(), global).as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            requested_thinking(None, Some(None), pin.clone(), global),
+            None
+        );
+        assert_eq!(
+            requested_thinking(None, None, pin, global).as_deref(),
+            Some("medium")
+        );
+        assert_eq!(requested_thinking(None, None, Some(None), global), None);
+        assert_eq!(
+            requested_thinking(None, None, None, global).as_deref(),
+            Some("high")
+        );
+        assert_eq!(requested_thinking(None, None, None, None), None);
+    }
 }

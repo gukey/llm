@@ -13,37 +13,68 @@ fn table_path() -> PathBuf {
     crate::core::threads::prefs_path()
 }
 
-/// The saved thinking preference for `thread`:
-/// `None` = no conversation record, `Some(None)` = explicitly model default,
-/// `Some(Some(level))` = that level.
-pub fn thinking(thread: &str) -> Result<Option<Option<String>>, String> {
-    let table = read_table_at(&table_path())?;
-    Ok(decode_thinking(&table, thread))
+/// One conversation's saved thinking preference and, for records written by
+/// this version, the qualified model it belongs to. A missing `model` marks a
+/// legacy record whose ownership is inferred from the last persisted turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThinkingPref {
+    /// `None` records an explicit model default; `Some(level)` a chosen level.
+    pub thinking: Option<String>,
+    /// Qualified `provider/model` owning this preference, when known.
+    pub model: Option<String>,
 }
 
-fn decode_thinking(
+/// The saved preference for `thread`, including its owning model when known.
+pub fn thinking_pref(thread: &str) -> Result<Option<ThinkingPref>, String> {
+    let table = read_table_at(&table_path())?;
+    Ok(decode_pref(&table, thread))
+}
+
+fn decode_pref(
     table: &BTreeMap<String, BTreeMap<String, String>>,
     thread: &str,
-) -> Option<Option<String>> {
-    table
-        .get(thread)
-        .and_then(|m| m.get("thinking"))
-        .map(|value| {
-            if value.is_empty() {
-                None
-            } else {
-                Some(value.clone())
-            }
-        })
+) -> Option<ThinkingPref> {
+    let entry = table.get(thread)?;
+    let raw = entry.get("thinking")?;
+    Some(ThinkingPref {
+        thinking: if raw.is_empty() {
+            None
+        } else {
+            Some(raw.clone())
+        },
+        model: entry
+            .get("model")
+            .filter(|model| !model.is_empty())
+            .cloned(),
+    })
 }
 
-/// Persist one conversation's thinking preference. An empty string records
-/// the explicit model default so it overrides a newer global default.
-pub fn set_thinking(thread: &str, level: Option<&str>) -> Result<(), String> {
+/// Persist one conversation's model-owned thinking preference. An empty level
+/// records the explicit model default so it overrides a newer global default.
+pub fn set_thinking(thread: &str, level: Option<&str>, model: Option<&str>) -> Result<(), String> {
+    set_preference(
+        thread,
+        &ThinkingPref {
+            thinking: level.map(str::to_string),
+            model: model.filter(|name| !name.is_empty()).map(str::to_string),
+        },
+    )
+}
+
+/// Persist a complete preference, preserving the owning model when known.
+pub fn set_preference(thread: &str, pref: &ThinkingPref) -> Result<(), String> {
     let path = table_path();
     let mut table = read_table_at(&path)?;
     let entry = table.entry(thread.to_string()).or_default();
-    entry.insert("thinking".to_string(), level.unwrap_or("").to_string());
+    entry.insert(
+        "thinking".to_string(),
+        pref.thinking.clone().unwrap_or_default(),
+    );
+    if let Some(model) = pref.model.as_deref().filter(|name| !name.is_empty()) {
+        entry.insert("model".to_string(), model.to_string());
+    } else {
+        entry.remove("model");
+    }
     write_table_at(&path, &table)
 }
 
@@ -96,15 +127,75 @@ mod tests {
         map.entry("thread-b".to_string())
             .or_insert_with(BTreeMap::new)
             .insert("thinking".to_string(), String::new());
+        map.entry("thread-c".to_string())
+            .or_insert_with(BTreeMap::new)
+            .insert("thinking".to_string(), "low".to_string());
+        map.get_mut("thread-c")
+            .unwrap()
+            .insert("model".to_string(), "mock/wide".to_string());
         write_table_at(&table, &map).unwrap();
 
         let read = read_table_at(&table).unwrap();
         assert_eq!(
-            decode_thinking(&read, "thread-a"),
+            decode_pref(&read, "thread-a").map(|pref| pref.thinking),
             Some(Some("high".into()))
         );
-        assert_eq!(decode_thinking(&read, "thread-b"), Some(None));
-        assert_eq!(decode_thinking(&read, "thread-c"), None);
+        assert_eq!(
+            decode_pref(&read, "thread-b").map(|pref| pref.thinking),
+            Some(None)
+        );
+        assert_eq!(decode_pref(&read, "thread-d"), None);
+        assert_eq!(
+            decode_pref(&read, "thread-c"),
+            Some(ThinkingPref {
+                thinking: Some("low".into()),
+                model: Some("mock/wide".into()),
+            })
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bound_preferences_round_trip_and_legacy_records_stay_unbound() {
+        let dir = crate::core::testutil::scratch_dir("thread-prefs-model");
+        let table = dir.join("thread-prefs.json");
+        std::fs::write(&table, r#"{"legacy":{"thinking":"high"}}"#).unwrap();
+        assert_eq!(
+            decode_pref(&read_table_at(&table).unwrap(), "legacy"),
+            Some(ThinkingPref {
+                thinking: Some("high".into()),
+                model: None,
+            })
+        );
+
+        // Writing a bound preference records its model; an explicit default
+        // (None) keeps the binding while an unbound write removes stale model.
+        let mut pref = ThinkingPref {
+            thinking: Some("low".into()),
+            model: Some("mock/m".into()),
+        };
+        set_preference("thread-a", &pref).unwrap();
+        assert_eq!(
+            thinking_pref("thread-a").unwrap(),
+            Some(ThinkingPref {
+                thinking: Some("low".into()),
+                model: Some("mock/m".into()),
+            })
+        );
+        pref.thinking = None;
+        set_preference("thread-a", &pref).unwrap();
+        assert_eq!(
+            thinking_pref("thread-a").unwrap().map(|p| p.thinking),
+            Some(None)
+        );
+        set_thinking("thread-a", Some("high"), None).unwrap();
+        assert_eq!(
+            thinking_pref("thread-a").unwrap(),
+            Some(ThinkingPref {
+                thinking: Some("high".into()),
+                model: None,
+            })
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

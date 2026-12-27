@@ -719,7 +719,9 @@ static STDIN_EOF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// approval ids and the session/history/model query commands. Version 3
 /// removed `export_html`: exporting is the `export` plugin's command, and a
 /// client renders `get_messages`/`get_tree` itself when it is not installed.
-const RPC_PROTOCOL: u32 = 3;
+/// Version 4 adds stable `task_id` metadata and the mid-task steering
+/// lifecycle (`steer_unprocessed`, current-task prompt/steer acks).
+const RPC_PROTOCOL: u32 = 4;
 
 /// Stable feature tags for clients that negotiate behavior before issuing a
 /// command. Additive names, never renumbered within a protocol version.
@@ -738,6 +740,7 @@ const RPC_FEATURES: &[&str] = &[
     "data-url-attachments",
     "event-journal",
     "attachment-content",
+    "steer-delivery-state",
 ];
 
 const RPC_COMMANDS: &[&str] = &[
@@ -1952,6 +1955,7 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, active: &ActiveRun, next: QueuedMessa
     let live = std::sync::Arc::new(std::sync::Mutex::new(LiveRun {
         task_id: task_id.clone(),
         steer_queue: Vec::new(),
+        inflight: Vec::new(),
         accepting: true,
         pending_approval: None,
         deferred: Vec::new(),
@@ -1983,37 +1987,10 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, active: &ActiveRun, next: QueuedMessa
         }
     };
 
-    // Drain all arrivals at each safe point. Probe merely checks whether
-    // planned calls need re-evaluation. The final empty drain closes the
-    // active task under the same gate used by the stdin reader.
-    let mut on_steer = |point| -> crate::agent::SteerResult {
-        use crate::agent::{SteerPoint, SteerResult};
-        let mut l = crate::core::sync::lock(&live);
-        if point == SteerPoint::Probe {
-            return if l.steer_queue.is_empty() {
-                SteerResult::Empty
-            } else {
-                SteerResult::Pending
-            };
-        }
-        if point == SteerPoint::Finish && l.steer_queue.is_empty() && l.accepting {
-            drop(l);
+    let mut on_steer = |point| {
+        drain_steering(&live, point, || {
             std::thread::sleep(std::time::Duration::from_millis(60));
-            l = crate::core::sync::lock(&live);
-            if l.steer_queue.is_empty() {
-                l.accepting = false;
-            }
-        }
-        if l.steer_queue.is_empty() {
-            SteerResult::Empty
-        } else {
-            SteerResult::Messages(
-                std::mem::take(&mut l.steer_queue)
-                    .into_iter()
-                    .map(|q| (q.text, q.attachments))
-                    .collect(),
-            )
-        }
+        })
     };
 
     let unattended_allow = rpc.session.unattended_allow;
@@ -2078,16 +2055,17 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, active: &ActiveRun, next: QueuedMessa
         l.accepting = false;
         *active = None;
         (
-            std::mem::take(&mut l.steer_queue),
+            take_unprocessed(&mut l),
             std::mem::take(&mut l.prompts),
             std::mem::take(&mut l.deferred),
         )
     };
-    for q in unprocessed {
+    for (q, state) in unprocessed {
         emit_event(
             &events,
             &serde_json::json!({
                 "type": "steer_unprocessed", "thread": rpc.session.conversation_id, "task_id": task_id,
+                "state": state,
                 "message": q.text, "attachments": q.attachments.iter().map(|a| serde_json::json!({"path": a.path, "url": a.url, "mime_type": a.mime_type})).collect::<Vec<_>>()
             }),
         );
@@ -2122,11 +2100,69 @@ fn run_one_task(rpc: &mut Rpc, rx: &CmdRx, active: &ActiveRun, next: QueuedMessa
 struct LiveRun {
     task_id: String,
     steer_queue: Vec<QueuedMessage>,
+    /// accepted supplements already drained into pending agent input, but not
+    /// yet carried by a dispatched model request
+    inflight: Vec<QueuedMessage>,
     accepting: bool,
     pending_approval: Option<PendingApproval>,
     deferred: Vec<Command>,
     prompts: Vec<QueuedMessage>,
     seen_messages: std::sync::Arc<std::sync::Mutex<SeenMap>>,
+}
+
+/// Close an empty final drain after the grace window while holding the
+/// reader's mutex. A supplement during the window keeps the same task open.
+fn drain_steering(
+    live: &std::sync::Mutex<LiveRun>,
+    point: crate::agent::SteerPoint,
+    wait_for_supplements: impl FnOnce(),
+) -> crate::agent::SteerResult {
+    use crate::agent::{SteerPoint, SteerResult};
+    let mut l = crate::core::sync::lock(live);
+    if point == SteerPoint::Dispatch {
+        // The next request now carries whatever pending input was drained.
+        l.inflight.clear();
+        return SteerResult::Empty;
+    }
+    if point == SteerPoint::Probe {
+        return if l.steer_queue.is_empty() {
+            SteerResult::Empty
+        } else {
+            SteerResult::Pending
+        };
+    }
+    if point == SteerPoint::Finish && l.steer_queue.is_empty() && l.accepting {
+        drop(l);
+        wait_for_supplements();
+        l = crate::core::sync::lock(live);
+        if l.steer_queue.is_empty() {
+            l.accepting = false;
+        }
+    }
+    // An interrupt can close acceptance while the mutex is released.
+    // Leave its remaining messages queued for steer_unprocessed.
+    if !l.accepting || l.steer_queue.is_empty() {
+        SteerResult::Empty
+    } else {
+        let drained = std::mem::take(&mut l.steer_queue);
+        let messages = drained
+            .iter()
+            .map(|q| (q.text.clone(), q.attachments.clone()))
+            .collect();
+        l.inflight.extend(drained);
+        SteerResult::Messages(messages)
+    }
+}
+
+/// Messages that were accepted but did not reach a dispatched model request,
+/// oldest first: supplements already handed to the agent (`dequeued`), then
+/// those still waiting behind the interrupt (`queued`).
+fn take_unprocessed(l: &mut LiveRun) -> Vec<(QueuedMessage, &'static str)> {
+    l.inflight
+        .drain(..)
+        .map(|q| (q, "dequeued"))
+        .chain(l.steer_queue.drain(..).map(|q| (q, "queued")))
+        .collect()
 }
 
 /// Handle an incoming command for the active task. The same mutex covers
@@ -2477,6 +2513,112 @@ mod tests {
         assert!(error(r#"{"type":"list_sessions","limit":0}"#).contains("positive"));
         assert!(error(r#"{"type":"list_sessions","order":"sideways"}"#).contains("order"));
         assert!(error(r#"{"type":"get_messages","thread":7}"#).contains("thread"));
+    }
+
+    fn live_run_for_steering() -> std::sync::Mutex<LiveRun> {
+        std::sync::Mutex::new(LiveRun {
+            task_id: "task-a".into(),
+            steer_queue: Vec::new(),
+            inflight: Vec::new(),
+            accepting: true,
+            pending_approval: None,
+            deferred: Vec::new(),
+            prompts: Vec::new(),
+            seen_messages: Default::default(),
+        })
+    }
+
+    #[test]
+    fn final_drain_delivers_a_late_supplement_once_then_closes() {
+        use crate::agent::{SteerPoint, SteerResult};
+        let live = live_run_for_steering();
+        let messages = drain_steering(&live, SteerPoint::Finish, || {
+            let mut run = crate::core::sync::lock(&live);
+            assert!(run.accepting);
+            run.steer_queue.push(QueuedMessage {
+                text: "late supplement".into(),
+                attachments: Vec::new(),
+            });
+        });
+        let SteerResult::Messages(messages) = messages else {
+            panic!("the supplement was accepted during the grace window");
+        };
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].0, "late supplement");
+        assert!(crate::core::sync::lock(&live).accepting);
+        assert!(matches!(
+            drain_steering(&live, SteerPoint::Finish, || {}),
+            SteerResult::Empty
+        ));
+        assert!(!crate::core::sync::lock(&live).accepting);
+    }
+
+    #[test]
+    fn interrupt_in_the_grace_window_leaves_the_supplement_for_reporting() {
+        use crate::agent::{SteerPoint, SteerResult};
+        let live = live_run_for_steering();
+        let messages = drain_steering(&live, SteerPoint::Finish, || {
+            let mut run = crate::core::sync::lock(&live);
+            run.steer_queue.push(QueuedMessage {
+                text: "accepted before interrupt".into(),
+                attachments: Vec::new(),
+            });
+            run.accepting = false;
+        });
+        assert!(matches!(messages, SteerResult::Empty));
+        assert_eq!(crate::core::sync::lock(&live).steer_queue.len(), 1);
+    }
+
+    #[test]
+    fn dequeued_supplement_is_unprocessed_when_no_request_follows_the_drain() {
+        use crate::agent::{SteerPoint, SteerResult};
+        let live = live_run_for_steering();
+        let messages = drain_steering(&live, SteerPoint::Finish, || {
+            let mut run = crate::core::sync::lock(&live);
+            run.steer_queue.push(QueuedMessage {
+                text: "dequeued before interrupt".into(),
+                attachments: Vec::new(),
+            });
+        });
+        assert!(matches!(messages, SteerResult::Messages(_)));
+        {
+            let mut run = crate::core::sync::lock(&live);
+            run.accepting = false;
+            run.steer_queue.push(QueuedMessage {
+                text: "still queued at interrupt".into(),
+                attachments: Vec::new(),
+            });
+            let unprocessed = take_unprocessed(&mut run);
+            assert_eq!(unprocessed.len(), 2);
+            assert_eq!(
+                (unprocessed[0].0.text.as_str(), unprocessed[0].1),
+                ("dequeued before interrupt", "dequeued")
+            );
+            assert_eq!(
+                (unprocessed[1].0.text.as_str(), unprocessed[1].1),
+                ("still queued at interrupt", "queued")
+            );
+        }
+    }
+
+    #[test]
+    fn dispatching_a_request_confirms_the_drained_supplement() {
+        use crate::agent::{SteerPoint, SteerResult};
+        let live = live_run_for_steering();
+        let messages = drain_steering(&live, SteerPoint::Finish, || {
+            let mut run = crate::core::sync::lock(&live);
+            run.steer_queue.push(QueuedMessage {
+                text: "carried by the next request".into(),
+                attachments: Vec::new(),
+            });
+        });
+        assert!(matches!(messages, SteerResult::Messages(_)));
+        assert_eq!(crate::core::sync::lock(&live).inflight.len(), 1);
+        assert!(matches!(
+            drain_steering(&live, SteerPoint::Dispatch, || {}),
+            SteerResult::Empty
+        ));
+        assert!(take_unprocessed(&mut crate::core::sync::lock(&live)).is_empty());
     }
 
     #[test]

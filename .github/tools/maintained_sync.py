@@ -52,7 +52,7 @@ REQUIRED_FEATURES = [
     (
         "RPC 实时追加指令与独立后续任务",
         "src/commands/rpc.rs",
-        ['"steer"', '"follow_up"'],
+        ['"steer"', '"follow_up"', '"steer_unprocessed"', '"steer-delivery-state"'],
     ),
     (
         "/next 与任务队列控制",
@@ -70,7 +70,7 @@ REQUIRED_FEATURES = [
         ["try_set_default_thinking"],
     ),
     (
-        "底部极简状态栏与六种语义状态",
+        "底部极简状态栏与七种语义状态",
         "src/term/lineedit.rs",
         [
             "pub enum TaskPhase",
@@ -78,6 +78,7 @@ REQUIRED_FEATURES = [
             "Thinking",
             "Running",
             "Waiting",
+            "Compacting",
             "Interrupted",
             "Error",
         ],
@@ -131,7 +132,7 @@ REQUIRED_FEATURES = [
     (
         "对话级思考强度持久化",
         "src/agent/thread_prefs.rs",
-        ["pub fn thinking", "pub fn set_thinking", "thread-prefs.json"],
+        ["pub fn thinking_pref", "pub fn set_thinking", "pub fn set_preference", "thread-prefs.json"],
     ),
     (
         "轮次记录思考强度并可重建",
@@ -166,14 +167,14 @@ REQUIRED_FEATURES = [
 ]
 
 OWN_FEATURES = [
-    "任务执行期间实时追加指令（Enter 补充当前任务；RPC `steer` 去重与 `task_id` 关联）",
+    "任务执行期间实时追加指令（Enter 补充当前任务；RPC `steer` 去重、`task_id` 关联及出队/排队交付状态）",
     "`/next` 独立后续任务与任务队列控制",
     "`/thinking`、`/th` + Tab 补全与交互式思考强度选择器",
     "模型思考强度动态调整并持久化到 `config.json`",
-    "底部极简状态栏：Ready/Thinking/Running/Waiting/Interrupted/Error 六种语义颜色",
+    "底部极简状态栏：Ready/Thinking/Running/Waiting/Compacting/Interrupted/Error 七种语义颜色",
     "终端滚动、渲染、输入栏与 Windows 原生控制台体验优化",
     "内联自然连续对话布局：状态栏与输入栏紧跟内容末尾，空白留在下方，内容满屏后自然滚动，缩放重算，手动上滚不被后台输出拉回",
-    "对话级思考强度持久化：同一对话恢复时自动沿用（轮次选项 + thread-prefs.json），新对话使用全局默认",
+    "对话级思考强度持久化：同一对话按模型归属恢复（轮次选项 + 模型绑定的 thread-prefs.json），新对话/清除后按目录 pin、全局默认和模型默认解析",
     "版本号清晰可辨：`yak --version` 与启动横幅输出 `<上游版本>-<增强修订号>`（如 `0.7.0-6`），与发布标签一致",
     "二进制内置并默认启用 `providers` 插件（恢复 `/login`、`/logout` 与服务商预设）",
     "二进制内置并默认启用 `export` 插件（恢复 `/export` 会话导出）",

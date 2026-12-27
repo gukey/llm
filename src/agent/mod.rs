@@ -217,11 +217,14 @@ pub struct RunRequest<'a> {
 
 /// Steering is inspected without consuming it before starting a tool,
 /// drained before a request, and atomically closed at an answer boundary.
+/// `Dispatch` is a one-way notification that the next model request is about
+/// to carry the pending input; its return value is ignored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SteerPoint {
     Probe,
     Drain,
     Finish,
+    Dispatch,
 }
 
 pub type SteeringMessage = (String, Vec<crate::providers::Attachment>);
@@ -688,6 +691,9 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             cache_ttl: opts.cache_ttl,
         };
 
+        if !crate::core::http::interrupted() {
+            let _ = steer(SteerPoint::Dispatch);
+        }
         let mut round = stream_round(model, &input, opts.stream, on_update);
         if let Some(e) = round.error.take() {
             // Count the failed attempt once using only reported values.
@@ -1030,6 +1036,8 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
         }
     }
 
+    // A caller can receive an interrupt while the final steering check waits.
+    interrupted |= crate::core::http::interrupted();
     drain_model_request_usage(opts.hooks, on_update, &mut run_tokens, &last_usage, turn);
     drain_background_usage(&mut background_summary, on_update);
     let mut end_payload = json!({

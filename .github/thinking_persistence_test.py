@@ -86,14 +86,17 @@ def main() -> int:
                                 "kind": "openai-compat",
                                 "api_key": "test",
                                 "base_url": f"http://127.0.0.1:{server.server_port}/v1",
-                                "models": ["m"],
+                                "models": ["m", "other"],
                             }
                         },
                         # global default deliberately differs from the thread level
                         "models": {
                             "default": "mock/m",
                             "thinking": "low",
-                            "options": {"mock/m": {"thinking_levels": '["low","high"]'}},
+                            "options": {
+                                "mock/m": {"thinking_levels": '["low","high"]'},
+                                "mock/other": {"thinking_levels": '["low","high"]'},
+                            },
                         },
                     }
                 ),
@@ -159,6 +162,55 @@ def main() -> int:
             )
             data = response_for(events, "get_state")["data"]
             assert data.get("thinking") == "low", data
+
+            # 6. A model-bound sidecar follows its owning model across an
+            #    idle switch, while the other model keeps its recorded effort.
+            prefs.write_text(
+                json.dumps({thread: {"thinking": "low", "model": "mock/other"}}),
+                encoding="utf-8",
+            )
+            events = run_rpc(
+                binary, user, work, ["--session", thread],
+                [{"id": "s6a", "type": "get_state"}, {"type": "quit"}],
+            )
+            data = response_for(events, "get_state")["data"]
+            assert (data.get("model"), data.get("thinking")) == ("mock/m", "high"), data
+            events = run_rpc(
+                binary, user, work, ["--session", thread, "-m", "mock/other"],
+                [{"id": "s6b", "type": "get_state"}, {"type": "quit"}],
+            )
+            data = response_for(events, "get_state")["data"]
+            assert (data.get("model"), data.get("thinking")) == ("mock/other", "low"), data
+            events = run_rpc(
+                binary, user, work, ["--session", thread, "-m", "mock/m"],
+                [{"id": "s6c", "type": "get_state"}, {"type": "quit"}],
+            )
+            data = response_for(events, "get_state")["data"]
+            assert (data.get("model"), data.get("thinking")) == ("mock/m", "high"), data
+
+            # 7. RPC switch_session must not inherit a target thread's bound
+            #    effort when the live model is different, even if the level is
+            #    nominally supported by that model.
+            prefs.write_text(
+                json.dumps({thread: {"thinking": "high", "model": "mock/m"}}),
+                encoding="utf-8",
+            )
+            events = run_rpc(
+                binary, user, work, ["-m", "mock/other"],
+                [
+                    {"id": "s7a", "type": "get_state"},
+                    {"id": "s7b", "type": "switch_session", "thread": thread},
+                    {"id": "s7c", "type": "get_state"},
+                    {"type": "quit"},
+                ],
+            )
+            switched = next(
+                (e for e in events if e.get("id") == "s7c"),
+                None,
+            )
+            assert switched and switched.get("success"), switched
+            data = switched["data"]
+            assert (data.get("model"), data.get("thinking")) == ("mock/other", "low"), data
             print("conversation thinking persistence passed")
     finally:
         server.shutdown()

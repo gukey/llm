@@ -1,10 +1,10 @@
 {
   "upstream_repo": "imjiaoyuan/yak",
-  "upstream_tag": "v0.7.0",
-  "upstream_commit": "c16e00722b18157c3da08f02b86752fab15faeee",
+  "upstream_tag": "v0.7.1",
+  "upstream_commit": "34a3e6f2dad8b251c4079b196732cf9cf19906d0",
   "maintained_branch": "llm-yak",
   "sync_branch_prefix": "sync/upstream-",
-  "enhancement_revision": 10,
+  "enhancement_revision": 1,
   "release_tag_prefix": "llm-yak-",
-  "last_sync": "2026-12-23"
+  "last_sync": "2026-12-27"
 }

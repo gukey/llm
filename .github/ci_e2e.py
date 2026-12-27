@@ -132,6 +132,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             seen["last_prompt"] = prompt_of(messages)
             seen["last_messages"] = messages
             seen.setdefault("prompts", []).append(prompt_of(messages))
+        if body.get("model") in ("m-pin", "m-other"):
+            # model_pin lane: record the model and effort the request carries
+            seen.setdefault("pin_bodies", []).append({
+                "model": body.get("model"),
+                "effort": body.get("reasoning_effort"),
+            })
+            self.sse([
+                {"choices": [{"index": 0, "delta": {"content": "pin ok"}}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            ])
+            return
         if body.get("model") == "m-wtw":
             # worktree-writer child: one write whose content comes from the
             # task text ("write: X" → the file says "from X"), so two
@@ -1527,10 +1538,87 @@ def main():
         assert "queried" in q.stdout + q.stderr, f"final answer missing: {(q.stdout + q.stderr)[-300:]!r}"
     seen["data_lane"] = False
 
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    # model_pin lane: one task records the directory's model and effective
+    # effort; the next start in that directory uses both over the global
+    # default, including the effort pinned as a pin object
+    pin_root = tempfile.mkdtemp()
+    pin_user = os.path.join(pin_root, "user")
+    pin_work = os.path.join(pin_root, "work")
+    os.makedirs(os.path.join(pin_user, "extensions"))
+    os.makedirs(pin_work)
+    with open(os.path.join(pin_user, "config.json"), "w") as f:
+        json.dump({
+            "providers": {"mock-pin": {
+                "kind": "openai-compat",
+                "base_url": f"http://127.0.0.1:{PORT}/v1",
+                "api_key": "sk-ci",
+                "models": ["m-pin", "m-other"],
+            }},
+            "models": {"default": "mock-pin/m-other", "thinking": "low"},
+        }, f)
+    pin_plugin = os.path.join(pin_user, "extensions", "model_pin.py")
+    shutil.copy2(os.path.join(root, "extensions", "model_pin.py"), pin_plugin)
+    if sys.platform != "win32":
+        os.chmod(pin_plugin, 0o755)
+    pin_env = dict(env, YAK_USER_PATH=pin_user)
+    seen["pin_bodies"] = []
+    first_pin = run([binary, "--json", "-m", "mock-pin/m-pin",
+                     "--thinking", "high", "pin high"],
+                    pin_env, cwd=pin_work, stdin=subprocess.DEVNULL)
+    assert first_pin.returncode == 0, \
+        f"model_pin first task rc={first_pin.returncode} err={first_pin.stderr[-800:]}"
+    pins_path = os.path.join(pin_user, "extensions", "model_pin", "pins.json")
+    expected_pin = {"model": "mock-pin/m-pin", "thinking": "high"}
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        try:
+            with open(pins_path, encoding="utf-8") as f:
+                pins = json.load(f)
+            if pins and all(v == expected_pin for v in pins.values()):
+                break
+        except (OSError, json.JSONDecodeError):
+            pass
+        time.sleep(0.05)
+    else:
+        raise AssertionError(f"model_pin did not write the thinking pin: {pins_path}")
+    second_pin = run([binary, "--no-session", "use pinned effort"],
+                     pin_env, cwd=pin_work, stdin=subprocess.DEVNULL)
+    assert second_pin.returncode == 0, \
+        f"model_pin second task rc={second_pin.returncode} err={second_pin.stderr[-800:]}"
+    bodies = seen.get("pin_bodies") or []
+    assert bodies and bodies[-1]["model"] == "m-pin" \
+        and bodies[-1]["effort"] == "high", \
+        f"pinned model/effort not applied: {bodies!r}"
+
+    saved_session = next(event["thread"] for event in map(json.loads, first_pin.stdout.splitlines())
+                         if event["type"] == "result")
+    os.unlink(pin_plugin)
+    other_work = os.path.join(pin_root, "other")
+    os.mkdir(other_work)
+    with open(pins_path, "w", encoding="utf-8") as f:
+        json.dump({
+            pin_work: {"model": "mock-pin/m-pin", "thinking": None},
+            other_work: "mock-pin/m-other",
+        }, f)
+
+    for directory, flags, expected in (
+        (pin_work, ["--no-session"], ("m-pin", None)),
+        (pin_work, ["--no-session", "--thinking", "low"], ("m-pin", "low")),
+        (pin_work, ["--session", saved_session], ("m-pin", "high")),
+        (pin_work, ["--session", saved_session, "-m", "mock-pin/m-other"], ("m-other", "low")),
+        (other_work, ["--no-session"], ("m-other", "low")),
+    ):
+        resumed = run([binary, *flags, "check effort priority"],
+                      pin_env, cwd=directory, stdin=subprocess.DEVNULL)
+        assert resumed.returncode == 0, (flags, resumed.stderr[-800:])
+        received = seen["pin_bodies"][-1]
+        assert (received["model"], received["effort"]) == expected, (flags, received, expected)
+
     # the reference-template lane: the node template in extensions speaks the
     # protocol natively (initialize -> advertised tools), so the reference-style
     # extensions can ride the same host
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     # Verify the shipped status extension, rather than a test-only Rust replica.
     status_context = {"model": "mock/m", "thread": "status-probe", "usage": {
         "input": 1000, "output": 20, "cached": 960}, "last_usage": {
@@ -2025,11 +2113,11 @@ def check_rpc(binary):
             raise AssertionError(f"rpc timeout waiting for {what}: {json.dumps(seen)[:1500]}")
 
         first = expect(lambda v: v.get("type") == "session", "the opening session event")
-        assert first.get("protocol") == 3 and first.get("seq") == 1 and first.get("created") > 0, first
+        assert first.get("protocol") == 4 and first.get("seq") == 1 and first.get("created") > 0, first
         assert "idempotent-messages" in first.get("features", []), first
         send({"id": "caps", "type": "get_capabilities"})
         caps = expect(lambda v: v.get("id") == "caps", "capabilities")["data"]
-        assert caps["protocol"] == 3 and "thread-writer-lock" in caps["features"], caps
+        assert caps["protocol"] == 4 and "thread-writer-lock" in caps["features"], caps
         send({"id": "cold", "type": "get_state"})
         cold = expect(lambda v: v.get("id") == "cold", "cold context state")["data"]
         assert cold["context"]["source"] == "estimated", cold
@@ -2271,7 +2359,7 @@ def check_rpc_midtask_steering(binary):
                 assert len(requests) == n, len(requests)
 
             try:
-                expect(lambda e: e.get("type") == "session")
+                assert expect(lambda e: e.get("type") == "session")["protocol"] == 4
                 assert send("prompt", "p", "initial task")["success"]
                 request_started(1)
                 a = send("steer", "s1", "supplement-one", message_id="one")
@@ -2287,9 +2375,11 @@ def check_rpc_midtask_steering(binary):
                 assert send("steer", "s3", "new direction: do not create stale.txt",
                             task_id=task)["success"]
                 request_started(3)
+                turn = expect(lambda e: e.get("type") == "text" and e.get("text") == "round 3")["turn"]
                 gates[2].set()
-                expect(lambda e: e.get("type") == "turn_end")
-                assert send("steer", "s4", "final supplement", task_id=task)["success"]
+                expect(lambda e: e.get("type") == "turn_end" and e.get("turn") == turn)
+                final = send("steer", "s4", "final supplement", task_id=task, message_id="final")
+                assert final["success"] and final["data"]["task_id"] == task, final
                 result = expect(lambda e: e.get("type") == "result")
                 assert result["task_id"] == task and result["text"] == "round 4", result
                 assert not os.path.exists(os.path.join(work, "stale.txt"))
@@ -2298,16 +2388,19 @@ def check_rpc_midtask_steering(binary):
                 assert "data:image/png;base64,iVBORw0KGgo=" in content, content
                 assert content.index("supplement-one") < content.index("supplement-two") < content.index("supplement-three")
                 assert "tool-done" in json.dumps(requests[2]) and "new direction" in json.dumps(requests[2])
-                assert "final supplement" in json.dumps(requests[3])
+                assert json.dumps(requests[3]).count("final supplement") == 1
                 assert all(e["task_id"] == task for e in seen if e.get("task_id"))
                 request_started(5)
                 assert not send("steer", "old", "stale steering", task_id=task)["success"]
                 assert send("steer", "old-retry", "supplement-one", message_id="one",
                             task_id=task)["data"]["task_id"] == task
+                assert send("steer", "final-retry", "final supplement", task_id=task,
+                            message_id="final")["data"] == final["data"]
                 gates[4].set()
                 later = expect(lambda e: e.get("type") == "result")
                 assert later["task_id"] != task, later
                 assert "separate task" in json.dumps(requests[4])
+                assert json.dumps(requests[4]).count("final supplement") == 1
                 assert not send("steer", "idle", "unexpected task")["success"]
                 assert len(requests) == 5
                 assert send("prompt", "cancel-task", "cancel this task")["success"]
@@ -2318,7 +2411,8 @@ def check_rpc_midtask_steering(binary):
                 stopped = expect(lambda e: e.get("type") == "result")
                 assert stopped["interrupted"], stopped
                 assert any(e.get("type") == "steer_unprocessed" and
-                           e["message"] == "retain this supplement" for e in seen), seen[-12:]
+                           e["message"] == "retain this supplement" and
+                           e.get("state") == "queued" for e in seen), seen[-12:]
                 assert len(requests) == 6
             finally:
                 for gate in gates:

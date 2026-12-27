@@ -286,8 +286,7 @@ impl Session {
         self.usage = crate::core::http::Usage::default();
         self.last_usage = None;
         self.context_marker = None;
-        // A new conversation starts from the configured default, not the
-        // thinking level another conversation happened to use.
+        // A new conversation starts from the directory or configured default.
         self.thinking = self.configured_default_thinking();
         self.usage_stats = crate::agent::usage::SessionUsage::default();
         // A cleared conversation starts with no sub-agent history; reset the
@@ -317,9 +316,25 @@ impl Session {
         parsed.ok().flatten()
     }
 
-    /// The global `models.thinking` default normalized for the active model.
+    /// The directory default for this model, then the global default.
     fn configured_default_thinking(&self) -> Option<String> {
-        let raw = crate::agent::settings::load().default_thinking;
+        let root = crate::core::config::read_root_or_die();
+        let cfg = crate::core::config::from_root(&root);
+        if let Some(model) = &self.model
+            && let Some(pin) = crate::providers::path_pinned(&cfg, &self.cwd)
+            && crate::providers::matches_model_id(&cfg, model, &pin.model)
+            && let Some(pinned) = pin.thinking
+        {
+            let level = pinned?;
+            if let Some(normalized) = self.normalize_thinking(Some(&level)) {
+                return Some(normalized);
+            }
+            eprintln!(
+                "Warning: invalid pinned thinking '{level}' for {}",
+                model.qualified_id()
+            );
+        }
+        let raw = crate::agent::settings::from_value(&root).default_thinking;
         self.normalize_thinking(raw.as_deref())
     }
 
@@ -329,7 +344,8 @@ impl Session {
         let Some(cid) = self.conversation_id.as_deref() else {
             return Ok(());
         };
-        crate::agent::thread_prefs::set_thinking(cid, self.thinking.as_deref())
+        let model = self.model.as_ref().map(|model| model.qualified_id());
+        crate::agent::thread_prefs::set_thinking(cid, self.thinking.as_deref(), model.as_deref())
     }
 
     /// Claim the writer lock for the current conversation. Returns Ok when
@@ -453,19 +469,30 @@ impl Session {
         };
         let rebuilt = rebuild_turns(turns)?;
         let rebuilt_thinking = rebuilt.thinking;
-        let saved_pref = crate::agent::thread_prefs::thinking(cid)?;
+        let rebuilt_model = rebuilt.model;
+        let active_model = self.model.as_ref().map(|model| model.qualified_id());
+        let same_model = active_model.is_some() && active_model == rebuilt_model;
+        let saved_pref = crate::agent::thread_prefs::thinking_pref(cid)?;
         self.seed = rebuilt.messages;
         self.system = rebuilt.system;
         self.usage = rebuilt.usage;
-        // Restore the conversation's own effort: sidecar first (idle
-        // `/thinking` changes before the next turn), then the last turn's
-        // recorded option, then the configured global default.
-        self.thinking = match saved_pref {
+        // A model-bound sidecar entry follows its owner even when the target
+        // thread's last turn used another model (the idle-switch case). A
+        // legacy unbound entry and the recorded turn option apply only when
+        // the live model still matches the target branch's last model; an
+        // explicit model switch must not inherit the old model's effort.
+        let pref_thinking = saved_pref.and_then(|pref| match pref.model.as_deref() {
+            Some(owner) if active_model.as_deref() == Some(owner) => Some(pref.thinking),
+            None if same_model => Some(pref.thinking),
+            _ => None,
+        });
+        self.thinking = match pref_thinking {
             Some(level) => level.and_then(|value| self.normalize_thinking(Some(&value))),
-            None => match rebuilt_thinking {
+            None if same_model => match rebuilt_thinking {
                 Some(level) => level.and_then(|value| self.normalize_thinking(Some(&value))),
                 None => self.configured_default_thinking(),
             },
+            None => self.configured_default_thinking(),
         };
         self.usage_stats = crate::agent::usage::load_in(&self.usage_dir(), cid);
         if self.usage_stats.input == 0 && self.usage_stats.requests == 0 {
@@ -505,11 +532,19 @@ impl Session {
                 crate::agent::settings::from_value(&crate::core::config::read_root_or_die())
                     .context_window;
         }
+        if let Some(current) = &self.model
+            && current.qualified_id() != model.qualified_id()
+            && let Some(level) = &self.thinking
+        {
+            model.refresh_thinking_levels();
+            self.thinking = model.parse_thinking(level).ok().flatten();
+        }
         self.model = Some(model.clone());
         // `model_request` frames from a `model: true` extension run on the
         // session's own model: attach it the moment it exists
         self.extensions.set_model(Some(model));
         self.rebuild_tools();
+        self.refresh_extension_context();
         Ok(())
     }
 
@@ -991,6 +1026,9 @@ impl Session {
             let Some(input) = input else {
                 return SteerResult::Empty;
             };
+            if point == SteerPoint::Dispatch {
+                return SteerResult::Empty;
+            }
             if point == SteerPoint::Probe {
                 return if input.has_steering() {
                     SteerResult::Pending
@@ -1600,14 +1638,9 @@ impl Session {
         // remaining auxiliary billing to that round; anything left after the
         // last round becomes an append-only usage-only turn.
         let pending_billing = std::cell::Cell::new(crate::core::http::Usage::default());
-        let task_id = event_meta
-            .and_then(|meta| meta.borrow().task_id.clone())
-            .unwrap_or_else(crate::core::db::ulid);
-        if let Some(meta) = event_meta {
-            meta.borrow_mut().task_id = Some(task_id.clone());
-        }
+        let task_id = event_meta.and_then(|meta| meta.borrow().task_id.clone());
         let identity = TaskIdentity {
-            task_id: Some(&task_id),
+            task_id: task_id.as_deref(),
             model,
             cwd: &self.cwd,
             system: self.system.as_deref(),

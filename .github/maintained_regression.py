@@ -43,30 +43,45 @@ def sha256_file(path: pathlib.Path) -> str:
     return digest.hexdigest()
 
 
-def run_rpc(binary: pathlib.Path, user: pathlib.Path, work: pathlib.Path) -> list[dict]:
+def seed_config(user: pathlib.Path) -> None:
     config = {
         "providers": {
             "mock": {
                 "kind": "openai-compat",
                 "base_url": "http://127.0.0.1:9",
                 "api_key": "test-key",
-                "models": ["m"],
+                "models": ["m", "other"],
             }
         },
-        "models": {"default": "mock/m"},
+        "models": {
+            "default": "mock/m",
+            "thinking": "low",
+            "options": {
+                "mock/m": {"thinking_levels": '["low","high","custom"]'},
+                "mock/other": {"thinking_levels": '["low"]'},
+            },
+        },
     }
     user.mkdir(parents=True, exist_ok=True)
     (user / "config.json").write_text(json.dumps(config), encoding="utf-8")
+
+
+def run_rpc(binary: pathlib.Path, user: pathlib.Path, work: pathlib.Path, *flags: str) -> list[dict]:
     work.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
+    env.pop("YAK_MODEL", None)
     env["YAK_USER_PATH"] = str(user)
     env["NO_COLOR"] = "1"
     # The providers/export plugins are Python scripts; make sure the current
     # interpreter's directory is discoverable on every platform.
     env["PATH"] = os.path.dirname(sys.executable) + os.pathsep + env.get("PATH", "")
-    payload = '{"id":"1","type":"get_capabilities"}\n{"type":"quit"}\n'
+    payload = (
+        '{"id":"1","type":"get_capabilities"}\n'
+        '{"id":"2","type":"get_state"}\n'
+        '{"type":"quit"}\n'
+    )
     proc = subprocess.run(
-        [str(binary), "--rpc"],
+        [str(binary), "--rpc", *flags],
         input=payload,
         text=True,
         capture_output=True,
@@ -92,6 +107,7 @@ def check_source_markers() -> None:
 def check_seeded_plugins(binary: pathlib.Path, tmp: pathlib.Path) -> None:
     user = tmp / "user"
     work = tmp / "work"
+    seed_config(user)
     events = run_rpc(binary, user, work)
 
     seeded = {
@@ -132,6 +148,13 @@ def check_seeded_plugins(binary: pathlib.Path, tmp: pathlib.Path) -> None:
             capabilities = event.get("data") or {}
     if capabilities is None:
         fail("RPC get_capabilities response was not produced")
+    session = next((event for event in events if event.get("type") == "session"), {})
+    if capabilities.get("protocol") != 4 or session.get("protocol") != 4:
+        fail("RPC handshake and capabilities must both advertise protocol 4")
+    if session.get("features") != capabilities.get("features"):
+        fail("RPC handshake and capabilities disagree on available features")
+    if "steer_unprocessed" not in capabilities.get("events", []):
+        fail("RPC steer_unprocessed event is no longer advertised")
     for feature in ("mid-task-steering", "event-task-ids", "message-history"):
         if feature not in capabilities.get("features", []):
             fail(f"RPC capability {feature} disappeared")
@@ -143,6 +166,7 @@ def check_seeded_plugins(binary: pathlib.Path, tmp: pathlib.Path) -> None:
 def check_user_plugin_preserved(binary: pathlib.Path, tmp: pathlib.Path) -> None:
     user = tmp / "user-owned"
     work = tmp / "work-owned"
+    seed_config(user)
     plugin = user / "extensions" / "providers"
     plugin.mkdir(parents=True, exist_ok=True)
     custom = b"# user maintained providers plugin\n"
@@ -157,6 +181,39 @@ def check_user_plugin_preserved(binary: pathlib.Path, tmp: pathlib.Path) -> None
         fail("bundled files were mixed into a user-maintained providers directory")
 
 
+def check_thinking_precedence(binary: pathlib.Path, tmp: pathlib.Path) -> None:
+    user, work, other = (tmp / name for name in ("pin-user", "pin-work", "other-work"))
+    seed_config(user)
+    pins = user / "extensions" / "model_pin" / "pins.json"
+    pins.parent.mkdir(parents=True)
+    pins.write_text(json.dumps({
+        str(work): {"model": "mock/m", "thinking": "custom"},
+        str(other): "mock/other",
+        str(other / "default"): {"model": "mock/other", "thinking": None},
+    }), encoding="utf-8")
+    threads = user / "threads"
+    threads.mkdir()
+    thread = "01m99k00000000000000000000"
+    turn = {"id": "t1", "ts": "2026-12-27T10:00:00+00:00", "mode": "agent",
+            "model": "mock/m", "cwd": str(work), "messages": [], "options": [["thinking", "low"]]}
+    (threads / f"{thread}.jsonl").write_text(json.dumps(turn) + "\n", encoding="utf-8")
+    (threads / "thread-prefs.json").write_text(json.dumps({thread: {"thinking": "high"}}),
+                                              encoding="utf-8")
+    for cwd, flags, expected in (
+        (work, [], ("mock/m", "custom")),
+        (work, ["--session", thread], ("mock/m", "high")),
+        (work, ["--session", thread, "--thinking", "off"], ("mock/m", None)),
+        (work, ["--session", thread, "-m", "mock/other"], ("mock/other", "low")),
+        (other, [], ("mock/other", "low")),
+        (other / "default", [], ("mock/other", None)),
+    ):
+        events = run_rpc(binary, user, cwd, *flags)
+        state = next((event.get("data", {}) for event in events if event.get("id") == "2"), {})
+        received = (state.get("model"), state.get("thinking"))
+        if received != expected:
+            fail(f"thinking precedence in {cwd.name} with {flags}: {received!r}, expected {expected!r}")
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(__doc__, file=sys.stderr)
@@ -169,9 +226,10 @@ def main() -> int:
     try:
         check_seeded_plugins(binary, tmp)
         check_user_plugin_preserved(binary, tmp)
+        check_thinking_precedence(binary, tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    print("maintained regression passed: bundled plugins, steering capabilities and markers OK")
+    print("maintained regression passed: bundled plugins, RPC V4, thinking precedence and markers OK")
     return 0
 
 
