@@ -328,7 +328,7 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         }
         if requested_thinking
             .as_deref()
-            .is_some_and(|level| !matches!(level, "off" | "default"))
+            .is_some_and(|level| !matches!(level, "off" | "default" | crate::agent::routing::AUTO))
         {
             model.refresh_thinking_levels();
         }

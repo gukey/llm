@@ -1094,6 +1094,20 @@ impl ResolvedModel {
             .unwrap_or_default()
     }
 
+    pub fn thinking_choices(&self) -> Vec<String> {
+        let mut levels = self.thinking_levels();
+        if matches!(
+            self.model_id.as_str(),
+            "deepseek-flash" | "deepseek-v4-flash" | "deepseek-v4.1-flash"
+        ) && behavior_option(self, "thinking_style").as_deref() == Some("deepseek")
+            && levels.iter().any(|level| level == "low")
+            && levels.iter().any(|level| level == "high")
+        {
+            levels.insert(0, crate::agent::routing::AUTO.into());
+        }
+        levels
+    }
+
     /// Where the official catalog publishes effort metadata, prefer it over presets.
     pub fn refresh_thinking_levels(&mut self) {
         let Some(source) = behavior_option(self, "thinking_live") else {
@@ -1131,7 +1145,7 @@ impl ResolvedModel {
         if matches!(raw, "off" | "default") {
             return Ok(None);
         }
-        let levels = self.thinking_levels();
+        let levels = self.thinking_choices();
         if levels.iter().any(|level| level == raw) {
             Ok(Some(raw.to_string()))
         } else {
@@ -1212,6 +1226,22 @@ impl ResolvedModel {
         stream: bool,
         on_event: &mut dyn FnMut(Event),
     ) -> Result<(), String> {
+        let routed;
+        let input = if input.reasoning == Some(crate::agent::routing::AUTO) {
+            // A helper request outside run_agent can inherit the session mode.
+            let effort = if crate::agent::routing::thinking_blocked(input.history) {
+                "none"
+            } else {
+                crate::agent::routing::classify(input.prompt)
+            };
+            routed = PromptInput {
+                reasoning: Some(effort),
+                ..*input
+            };
+            &routed
+        } else {
+            input
+        };
         if let Some(backend) = &self.backend {
             let extra = provider_headers(self);
             return match backend.wire() {

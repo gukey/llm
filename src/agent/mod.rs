@@ -11,6 +11,7 @@ pub mod multi;
 pub mod names;
 pub mod permission;
 pub mod repl;
+pub(crate) mod routing;
 pub mod session;
 pub mod settings;
 pub mod system_prompt;
@@ -341,7 +342,10 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
         steer,
         mut take_effort,
     } = cb;
-    let mut reasoning = opts.reasoning.clone();
+    let mut reasoning_mode = opts.reasoning.clone();
+    let mut auto_effort = None;
+    let mut failed_tools = 0;
+    let mut thinking_blocked = None;
     let mut tool_defs: Vec<ToolDef> = Vec::with_capacity(tools.len());
     tool_defs.extend(
         tools
@@ -675,9 +679,26 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             };
         let has_pending = pending.is_some();
         if let Some(level) = take_effort.as_mut().and_then(|take| take()) {
-            reasoning = level;
-            opts.hooks.set_context_thinking(reasoning.as_deref());
+            reasoning_mode = level;
+            thinking_blocked = None;
+            opts.hooks.set_context_thinking(reasoning_mode.as_deref());
         }
+        let reasoning = if reasoning_mode.as_deref() == Some(routing::AUTO) {
+            if *thinking_blocked.get_or_insert_with(|| routing::thinking_blocked(&history)) {
+                Some("none".to_string())
+            } else {
+                let effort = auto_effort.get_or_insert_with(|| routing::classify(prompt));
+                if *effort == "low"
+                    && (failed_tools >= 2
+                        || (pending_steering && routing::classify(pending_prompt) == "high"))
+                {
+                    *effort = "high";
+                }
+                Some((*effort).to_string())
+            }
+        } else {
+            reasoning_mode.clone()
+        };
         let input = PromptInput {
             max_request_bytes: opts.max_request_bytes,
             system: opts.system,
@@ -1018,6 +1039,10 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             },
             &mut history,
         );
+        failed_tools += history[round_start..]
+            .iter()
+            .filter(|message| matches!(message, Msg::ToolResult { error: Some(_), .. }))
+            .count();
         on_round_end(&history[round_start..], usage);
         if interrupted {
             break;

@@ -126,7 +126,7 @@ pub fn thinking_picker(
     model: &crate::providers::ResolvedModel,
     current: Option<&str>,
 ) -> Option<Option<String>> {
-    let levels = model.thinking_levels();
+    let levels = model.thinking_choices();
     if levels.is_empty() {
         eprintln!(
             "No documented thinking levels for {} (using model default)",

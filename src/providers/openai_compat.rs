@@ -922,6 +922,7 @@ mod tests {
         m.base_url = "https://api.deepseek.com".into();
         m.model_id = "deepseek-flash".into();
         assert_eq!(m.thinking_levels(), ["none", "low", "high", "max"]);
+        assert_eq!(m.parse_thinking("auto").unwrap().as_deref(), Some("auto"));
         assert!(m.parse_thinking("medium").is_err());
         let mut i = input(&[], &[]);
         i.reasoning = Some("max");
@@ -934,6 +935,7 @@ mod tests {
         assert!(body.get("reasoning_effort").is_none());
         m.base_url = "https://api.openai.com/v1".into();
         m.model_id = "gpt-5.5".into();
+        assert!(m.parse_thinking("auto").is_err());
         assert_eq!(
             m.thinking_levels(),
             ["none", "low", "medium", "high", "xhigh"]

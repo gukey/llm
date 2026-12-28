@@ -715,7 +715,7 @@ impl Session {
         // shared behind a RefCell so the approval callback can pause the
         // spinner before printing its banner (otherwise they race mid-line)
         if let Some(input) = input {
-            input.configure_thinking(model.thinking_levels(), self.thinking.clone());
+            input.configure_thinking(model.thinking_choices(), self.thinking.clone());
         }
         let view = std::cell::RefCell::new(match input {
             Some(input) => crate::term::render::TaskView::new_with_input(

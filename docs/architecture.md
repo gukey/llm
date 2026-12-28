@@ -23,6 +23,14 @@ Model discovery runs when the user selects a provider in `/model`, not during ev
 
 `main.rs::dispatch(argv)` routes to a command module → the command resolves a model from config → after the extension host joins, `Extensions::attach_model_provider` merges plugin default options, asks `model_info` for an unresolved context window and attaches a plugin backend when one owns the kind → `providers::ResolvedModel::stream()` either forwards a normalized native request/event stream to the plugin, uses the core Responses codec with plugin-prepared URL/headers, or dispatches one of the three built-in wire families (`openai-compat`, `anthropic`, `responses`) → `core/http.rs` runs the sync POST and SSE parsing for core-owned wires. Other kinds without a plugin fail loudly at startup.
 
+DeepSeek Flash profiles that support Low and High also expose the client-side
+`auto` thinking preference. The agent loop classifies the user task locally,
+keeps High through its tool continuations, and escalates after two tool failures.
+The next task starts fresh. The stored preference remains `auto`, while model
+requests and assistant records carry the resolved effort. When a transcript has
+a tool call without its reasoning trace, auto keeps thinking disabled so the
+provider can accept the replay.
+
 ### Error taxonomy
 
 `HttpError::class()` is deliberately lean:

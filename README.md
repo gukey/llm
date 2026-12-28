@@ -71,6 +71,8 @@ RPC 客户端可以通过 `steer` 追加指令，使用 `task_id` 和 `message_i
 
 ## 功能二：思考强度快捷选择
 
+DeepSeek Flash 支持 `/thinking auto`。普通问答、简短翻译和总结使用 Low，编程、排查和复杂任务使用 High。同一任务遇到至少两次工具失败也会升到 High。自动模式最高选择 High，下一项任务重新判断。用 `/thinking low` 或 `/thinking high` 可手动固定档位。
+
 1. 输入 `/th`，按 Tab 自动补全为 `/thinking`。
 2. 按 Enter 打开当前模型的思考强度选择器。
 3. 使用方向键选择所需强度，再按 Enter 确认。
