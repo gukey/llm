@@ -2,6 +2,14 @@
 
 本文件记录 `gukey/llm` 自维护增强版（`llm-yak` 分支）的对外发布变更。上游基线版本与增强修订号规则见 [docs/维护手册.md](docs/维护手册.md)。
 
+## v0.7.1-2
+
+基于上游 `v0.7.1`（`34a3e6f`），增强修订号为 2。Windows x64 下载与校验文件见 [GitHub Release](https://github.com/gukey/llm/releases/tag/llm-yak-v0.7.1-2)。
+
+- DeepSeek Flash 新增 `/thinking auto`。简短问答、翻译和总结选择 Low，编程、排查和复杂任务选择 High。连续工具调用时沿用当前任务的档位，累计两次工具失败后升到 High。新任务重新判断。
+- 自动分流使用本地规则，最高选择 High。用户仍可手动固定 Low 或 High。遇到带有工具调用但缺少思考记录的历史时，自动模式关闭思考以兼容 DeepSeek 的历史回放要求。
+- 本地模拟接口覆盖 Low、High、任务间档位重置、手动覆盖和工具失败升档。分流测试使用模拟服务。
+
 ## v0.7.0-10（2026-12-26）
 
 对应上游基线 `v0.7.0`，发布标签 `llm-yak-v0.7.0-10` = `9ce494e`（2026-12-26 正式发布，`fork-release` run `51821641645` 全绿）。CI Windows MSVC 正式资产 `yak.exe` 6,673,408 字节，SHA-256 `e65b6f7de30370d48a78156ec87e643ff54cef97df60a7a5c34abd9d8a3b144b`；Release 同时发布图标三件套。本版包含 v0.7.0-9 正式版之后的全部补充整改，并新增 Yak 图标与附件长期可靠性收尾；已发布的 `llm-yak-v0.7.0-9` 标签与资产保持不变。
