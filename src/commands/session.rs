@@ -298,7 +298,10 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         cli_thinking,
         conv_thinking,
         pin_thinking,
-        settings.default_thinking.as_deref(),
+        settings
+            .default_thinking
+            .as_deref()
+            .or_else(|| model.as_ref().and_then(|model| model.default_thinking())),
     );
 
     // extensions: the background connect from the top joins here. A failed

@@ -346,24 +346,16 @@ fn set_default_model_in(value: &mut serde_json::Value, model: &str) {
     );
 }
 
-/// Write (or remove, on None) `models.thinking`.
+/// Save an explicit choice, including the provider default selected by None.
 pub fn try_set_default_thinking(thinking: Option<&str>) -> std::io::Result<()> {
     edit_mode_default(|root| set_default_thinking_in(root, thinking))
 }
 
 fn set_default_thinking_in(value: &mut serde_json::Value, thinking: Option<&str>) {
-    let map = models_map_mut(value);
-    match thinking {
-        Some(t) => {
-            map.insert(
-                "thinking".to_string(),
-                serde_json::Value::String(t.to_string()),
-            );
-        }
-        None => {
-            map.remove("thinking");
-        }
-    }
+    models_map_mut(value).insert(
+        "thinking".to_string(),
+        serde_json::Value::String(thinking.unwrap_or("default").to_string()),
+    );
 }
 
 /// Read-modify-write the models table, preserving every other config key.
@@ -547,13 +539,13 @@ mod default_model_tests {
     }
 
     #[test]
-    fn set_default_thinking_writes_then_removes() {
+    fn set_default_thinking_preserves_an_explicit_provider_default() {
         let mut v = json!({"models": {"default": "a/b"}});
         set_default_thinking_in(&mut v, Some("xhigh"));
         assert_eq!(v["models"]["thinking"], json!("xhigh"));
         assert_eq!(v["models"]["default"], json!("a/b"));
         set_default_thinking_in(&mut v, None);
-        assert!(v["models"].get("thinking").is_none());
+        assert_eq!(v["models"]["thinking"], json!("default"));
     }
 
     #[test]

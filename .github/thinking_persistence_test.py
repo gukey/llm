@@ -20,11 +20,14 @@ from pathlib import Path
 
 
 class Handler(BaseHTTPRequestHandler):
+    efforts: list[str | None] = []
+
     def log_message(self, *args):
         pass
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        request = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        self.efforts.append(request.get("reasoning_effort"))
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -211,6 +214,37 @@ def main() -> int:
             assert switched and switched.get("success"), switched
             data = switched["data"]
             assert (data.get("model"), data.get("thinking")) == ("mock/other", "low"), data
+
+            # A fresh Flash configuration routes requests without a thinking setting.
+            flash = "mock/deepseek-flash"
+            routing_config = json.loads(config.read_text(encoding="utf-8"))
+            routing_config["providers"]["mock"]["models"].append("deepseek-flash")
+            routing_config["models"] = {
+                "default": flash,
+                "options": {flash: {
+                    "thinking_levels": '["low","high"]',
+                    "thinking_style": "deepseek",
+                }},
+            }
+            config.write_text(json.dumps(routing_config), encoding="utf-8")
+            cases = [
+                ("Translate hello", [], "auto", "low"),
+                ("Implement retry logic", [], "auto", "high"),
+                ("Implement retry logic", ["--thinking", "low"], "low", "low"),
+                ("Translate hello", ["--thinking", "default"], None, None),
+            ]
+            for message, flags, expected_state, expected_effort in cases:
+                Handler.efforts.clear()
+                events = run_rpc(binary, user, work, ["--no-session", *flags], [
+                    {"id": "auto-state", "type": "get_state"},
+                    {"id": "auto-prompt", "type": "prompt", "message": message},
+                    {"type": "quit"},
+                ])
+                state = response_for(events, "get_state")["data"]
+                assert (state.get("model"), state.get("thinking")) == (flash, expected_state), state
+                assert response_for(events, "prompt").get("success"), events
+                assert Handler.efforts == [expected_effort], (message, Handler.efforts)
+            print("DeepSeek Flash default automatic routing passed")
             print("conversation thinking persistence passed")
     finally:
         server.shutdown()

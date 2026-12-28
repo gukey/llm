@@ -326,6 +326,9 @@ impl Session {
             && let Some(pinned) = pin.thinking
         {
             let level = pinned?;
+            if matches!(level.as_str(), "off" | "default") {
+                return None;
+            }
             if let Some(normalized) = self.normalize_thinking(Some(&level)) {
                 return Some(normalized);
             }
@@ -335,7 +338,11 @@ impl Session {
             );
         }
         let raw = crate::agent::settings::from_value(&root).default_thinking;
-        self.normalize_thinking(raw.as_deref())
+        self.normalize_thinking(raw.as_deref().or_else(|| {
+            self.model
+                .as_ref()
+                .and_then(|model| model.default_thinking())
+        }))
     }
 
     /// Persist this conversation's current thinking effort to the thread
@@ -532,12 +539,19 @@ impl Session {
                 crate::agent::settings::from_value(&crate::core::config::read_root_or_die())
                     .context_window;
         }
-        if let Some(current) = &self.model
-            && current.qualified_id() != model.qualified_id()
-            && let Some(level) = &self.thinking
+        if self
+            .model
+            .as_ref()
+            .is_none_or(|current| current.qualified_id() != model.qualified_id())
         {
-            model.refresh_thinking_levels();
-            self.thinking = model.parse_thinking(level).ok().flatten();
+            if self.thinking.is_some() {
+                model.refresh_thinking_levels();
+            }
+            self.thinking = self
+                .thinking
+                .as_deref()
+                .and_then(|level| model.parse_thinking(level).ok().flatten())
+                .or_else(|| model.default_thinking().map(str::to_string));
         }
         self.model = Some(model.clone());
         // `model_request` frames from a `model: true` extension run on the

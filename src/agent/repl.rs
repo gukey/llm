@@ -1213,12 +1213,19 @@ fn repl_command(
                 }
             }
             let model = session.model.as_mut().expect("switched model");
-            model.refresh_thinking_levels();
+            let use_automatic_default = model.default_thinking().is_some();
+            if !use_automatic_default {
+                model.refresh_thinking_levels();
+            }
             let previous = session
                 .thinking
                 .as_deref()
                 .filter(|level| model.parse_thinking(level).is_ok());
-            let chosen = crate::commands::models::thinking_picker(model, previous);
+            let chosen = if use_automatic_default {
+                None
+            } else {
+                crate::commands::models::thinking_picker(model, previous)
+            };
             {
                 let thinking = chosen.unwrap_or_else(|| previous.map(str::to_string));
                 session.thinking = thinking.clone();

@@ -2,6 +2,11 @@
 
 本文件记录 `gukey/llm` 自维护增强版（`llm-yak` 分支）的对外发布变更。上游基线版本与增强修订号规则见 [docs/维护手册.md](docs/维护手册.md)。
 
+## v0.7.1-3
+
+- DeepSeek Flash 在没有显式思考偏好时默认使用 Auto。会话、目录和全局的手动档位仍可覆盖自动分流。
+- 在模型菜单中选中 DeepSeek Flash 后即可开始对话。Windows x64 安装文件见 [GitHub Release](https://github.com/gukey/llm/releases/tag/llm-yak-v0.7.1-3)。
+
 ## v0.7.1-2
 
 基于上游 `v0.7.1`（`34a3e6f`），增强修订号为 2。Windows x64 下载与校验文件见 [GitHub Release](https://github.com/gukey/llm/releases/tag/llm-yak-v0.7.1-2)。

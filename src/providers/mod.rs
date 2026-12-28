@@ -1096,16 +1096,24 @@ impl ResolvedModel {
 
     pub fn thinking_choices(&self) -> Vec<String> {
         let mut levels = self.thinking_levels();
-        if matches!(
+        if self.supports_auto_thinking(&levels) {
+            levels.insert(0, crate::agent::routing::AUTO.into());
+        }
+        levels
+    }
+
+    pub fn default_thinking(&self) -> Option<&'static str> {
+        self.supports_auto_thinking(&self.thinking_levels())
+            .then_some(crate::agent::routing::AUTO)
+    }
+
+    fn supports_auto_thinking(&self, levels: &[String]) -> bool {
+        matches!(
             self.model_id.as_str(),
             "deepseek-flash" | "deepseek-v4-flash" | "deepseek-v4.1-flash"
         ) && behavior_option(self, "thinking_style").as_deref() == Some("deepseek")
             && levels.iter().any(|level| level == "low")
             && levels.iter().any(|level| level == "high")
-        {
-            levels.insert(0, crate::agent::routing::AUTO.into());
-        }
-        levels
     }
 
     /// Where the official catalog publishes effort metadata, prefer it over presets.
