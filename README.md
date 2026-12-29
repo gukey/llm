@@ -2,7 +2,7 @@
 
 <img align="right" src="assets/yak-icon.png" width="96" alt="Yak 图标">
 
-基于原作者 [imjiaoyuan/yak v0.7.1](https://github.com/imjiaoyuan/yak) 开发。本分支是 `gukey/llm` 的独立维护分支，加入了思考强度快捷选择、任务运行期间实时追加指令，以及二进制内置并默认启用的 `providers` 与 `export` 插件；修订 7 进一步加入上下文自动压缩与持久化、会话 Token/缓存/费用统计、进程内多 Agent 协同、默认完整授权与可选权限模式及操作审计。发布前收尾进一步完善七种语义状态、压缩生命周期与防抖、带持有者信息的会话锁回收、协作取消与 worktree 保护、跨工具写入协调和逐请求用量账本。修订 10 正式集成用户提供牦牛线稿的高清图标（Windows 构建期嵌入 EXE）并完成附件管理长期运行审计与并发可靠性收尾。
+基于原作者 [imjiaoyuan/yak v0.7.2](https://github.com/imjiaoyuan/yak) 开发。本分支是 `gukey/llm` 的独立维护分支，加入了思考强度快捷选择、任务运行期间实时追加指令，以及二进制内置并默认启用的 `providers` 与 `export` 插件；修订 7 进一步加入上下文自动压缩与持久化、会话 Token/缓存/费用统计、进程内多 Agent 协同、默认完整授权与可选权限模式及操作审计。发布前收尾进一步完善七种语义状态、压缩生命周期与防抖、带持有者信息的会话锁回收、协作取消与 worktree 保护、跨工具写入协调和逐请求用量账本。修订 10 正式集成用户提供牦牛线稿的高清图标（Windows 构建期嵌入 EXE）并完成附件管理长期运行审计与并发可靠性收尾。
 
 - [main 分支](https://github.com/gukey/llm/tree/main)：同步原作者代码。
 - [llm-yak 分支](https://github.com/gukey/llm/tree/llm-yak)：自维护增强版完整源码。
@@ -10,7 +10,7 @@
 
 ## Windows 下载
 
-**[下载 yak.exe（v0.7.1-3，Windows x64）](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.1-3/yak.exe)** · [SHA-256 校验文件](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.1-3/yak.exe.sha256) · [GitHub Release](https://github.com/gukey/llm/releases/tag/llm-yak-v0.7.1-3) · [更新记录](CHANGELOG.md)
+**[下载 yak.exe（v0.7.2-1，Windows x64）](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.2-1/yak.exe)** · [SHA-256 校验文件](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.2-1/yak.exe.sha256) · [GitHub Release](https://github.com/gukey/llm/releases/tag/llm-yak-v0.7.2-1) · [更新记录](CHANGELOG.md)
 
 在 CMD 或 PowerShell 中运行 `yak.exe` 进入交互模式。通过 `yak --version` 确认版本。DeepSeek Flash 默认自动选择 Low 或 High，已有的显式档位继续生效。已有配置、会话及兼容插件可以继续使用。
 
@@ -133,6 +133,7 @@ DeepSeek Flash 在没有已保存档位时默认启用 Auto。普通问答、简
 
 ## 源码与测试
 
+- **0.7.2-1** 同步插件搜索、独立暴露与启动策略、历史输入搜索示例及压缩事件。详见[同步差异](docs/upstream-changelog/v0.7.2.md)。
 - **0.7.1-3** 基于上游 v0.7.1（`34a3e6f`），将 DeepSeek Flash 的自动思考设为默认。上游 v0.7.1 的首次同步已随 0.7.1-1 发布，包含 RPC V4 握手和目录级模型与思考参数。详见[上游同步记录](docs/upstream-changelog/v0.7.1.md)。
 - 正式发布增强修订 **10**（2026-12-26 正式发布，标签 `llm-yak-v0.7.0-10` = `9ce494e`，发布工作流 `fork-release` run `51821641645` 全绿；CI 正式资产 `yak.exe` 6,673,408 字节，SHA-256 `e65b6f7de30370d48a78156ec87e643ff54cef97df60a7a5c34abd9d8a3b144b`；`llm-yak-v0.7.0-9` 标签 `bf0b7f9` 与资产保持不动）：新增用户提供牦牛线稿高清重制图标（紧贴主体裁切、牛身占图标宽度约 96.5%、2048 主图、ICO 16/24/32/48/64/128/256 七尺寸），资源纳入 `assets/`，由纯 Rust `build.rs` 在 Windows x86_64 构建期转换为 COFF `.rsrc` 嵌入 EXE，不依赖 rc.exe/windres，Linux/macOS 构建跳过，保持单 EXE 无新增运行时依赖；发布/同步工作流新增 `check_exe_icon.py` 校验嵌入载荷与 ICO 一致并上传图标三件套。本版包含 v0.7.0-9 全部能力及发布后补充整改：附件引用感知生命周期（`tmp/attachments/registry.json`、活会话/压缩后旧回合永久保留、删除会话 7 天、孤立 orphan 30 天、未发送移出 24 小时、草稿/失败/旧版保留、路径越界与符号链接/Junction 防护）、原始图片会话副本、Ctrl+U/Ctrl+C 语义、Alt+V 备用粘贴。新增加固：registry 更新与 GC 增加进程内互斥 + 跨进程文件锁；补充损坏 registry 不误删/不覆写与 8 线程并发无损 2 项单元测试；8 进程并发创建附件实测无丢失。完成附件长期运行审计：100/500/1000/5000 会话真实交互启动约 110/150/177/451ms、RSS 约 10.8MiB、首次输入 <5ms、5000 条 registry（685KB）粘贴约 7.0ms，不修改现有扫描实现；异常退出遗留 draft/sending/failed/legacy 保守永久保留（已知磁盘占用限制）。真实 DeepSeek 小规模验收通过（7 次请求，输入 28,153 / 输出 1,089 Token）。详见[版本更新说明](docs/版本更新说明-v0.7.0-10.md)、[测试与验收报告](docs/测试与验收报告-v0.7.0-10.md)、[工程能力基线](docs/能力基线-v0.7.0-10.md)与 [CHANGELOG](CHANGELOG.md)。
 - 历史正式发布增强修订 **9**（`llm-yak-v0.7.0-9` = `bf0b7f9`，2026-12-25 发布，发布工作流 `fork-release` run `51811255611`；正式资产 `yak.exe` 6,481,408 字节，SHA-256 `afe98d7e0d499282a435db936c370540ae3398b7429644408b87a643a09882ee`）：修复 Windows 原生控制台中文输入光标跳动/异常重绘、IME `VK_PROCESSKEY` 阻塞、长会话上滚后输入不可见；长文本粘贴附件与 `read` 工具按需读取（默认 4000 字符/50 行）；图片粘贴（GDI/PNG 流/复制图片文件、多图混合、纯文本模型警告）。该标签发布后的补充整改（引用感知附件生命周期、Ctrl+U/Ctrl+C 语义、Alt+V、原始图片会话副本等）已正式纳入 v0.7.0-10；v0.7.0-9 标签/Release 资产保持未移动。详见[历史 v0.7.0-9 版本更新说明](docs/版本更新说明-v0.7.0-9.md)与[历史测试与验收报告](docs/测试与验收报告-v0.7.0-9.md)。

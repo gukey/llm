@@ -348,6 +348,9 @@ fn compaction_preservation_observes_the_actual_builtin_cut() {
     let frame: serde_json::Value =
         serde_json::from_str(std::fs::read_to_string(&log).unwrap().trim()).unwrap();
     assert_eq!(frame["params"]["keep_recent_tokens"], 500);
+    let prefix = frame["params"]["dropped_prefix"].as_str().unwrap();
+    assert!(prefix.contains("recoverable state"));
+    assert!(!prefix.contains("recent task"), "the kept tail stays out");
     assert_eq!(
         frame["params"]["dropped_tool_results"],
         json!([{
