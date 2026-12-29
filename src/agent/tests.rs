@@ -3766,6 +3766,66 @@ fn is_summary_call(input: &crate::providers::PromptInput<'_>) -> bool {
         .is_some_and(|system| system.contains("context summarization assistant"))
 }
 
+#[test]
+fn built_in_summaries_prefer_low_when_model_advertises_it() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    for (model_id, expected) in [("deepseek-flash", Some("low")), ("unknown-model", None)] {
+        let (tx, rx) = mpsc::channel();
+        let mut model = scripted_model(None, move |_, input, on_event| {
+            assert!(is_summary_call(input));
+            tx.send(input.reasoning.map(str::to_owned)).unwrap();
+            on_event(crate::core::http::Event::Delta("brief summary".into()));
+            Ok(())
+        });
+        model.model_id = model_id.into();
+        if expected.is_some() {
+            model.base_url = "https://api.deepseek.com".into();
+        }
+        let prefix = [Msg::user("Keep the project requirements")];
+        compact::summarize(&model, &prefix, None).unwrap();
+        let mut background = compact::BackgroundSummary::start(&model, &prefix, 1).unwrap();
+        assert!(
+            background
+                .wait_take(Duration::from_secs(3))
+                .unwrap()
+                .is_ok()
+        );
+        for _ in 0..2 {
+            assert_eq!(rx.try_recv().unwrap().as_deref(), expected);
+        }
+    }
+}
+
+#[test]
+fn run_end_cancels_stalled_background_summary_and_records_observed_usage() {
+    use std::time::{Duration, Instant};
+
+    let usage = compact_usage(88, 13);
+    let model = scripted_model(None, move |_, _, on_event| {
+        on_event(crate::core::http::Event::Usage(usage));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if crate::core::http::interrupted() {
+                return Err("interrupted".into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("speculative summary was not cancelled");
+    });
+    let mut background = compact::BackgroundSummary::start(&model, &[Msg::user("task")], 1)
+        .expect("start background worker");
+    let mut billed = Vec::new();
+    drain_background_usage(&mut background, &mut |update| {
+        if let AgentUpdate::Compacted { usage, .. } = update {
+            billed.push(usage);
+        }
+    });
+    assert_eq!(billed, [Some(usage)]);
+    assert!(!background.is_running());
+}
+
 fn compact_usage(input: u64, output: u64) -> Usage {
     Usage {
         input,

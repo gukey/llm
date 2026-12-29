@@ -1131,12 +1131,12 @@ fn drain_background_usage(
     background: &mut compact::BackgroundSummary,
     on_update: &mut dyn FnMut(AgentUpdate),
 ) {
-    // A background summarizer may still be streaming when the run ends. Its
-    // provider call is already paid for, so wait for the terminal result
-    // (bounded by the same budget as a trigger-time wait) and bill whatever
-    // usage it reported, successful or not. A timeout leaves the worker in
-    // place; that is the remaining unavoidable unknown for a hung provider.
-    if let Some(result) = background.wait_take(compact::BACKGROUND_WAIT) {
+    // Book any observed usage, but do not keep a completed task waiting for
+    // a speculative summary.
+    if let Some(result) = background
+        .wait_take(compact::BACKGROUND_DRAIN)
+        .or_else(|| background.cancel_and_take())
+    {
         emit_unapplied_usage(compact::summary_result_usage(&result), on_update);
     }
 }
@@ -1750,7 +1750,8 @@ fn compact_now(
     let prepared = if background_matches {
         let taken = background
             .try_take()
-            .or_else(|| background.wait_take(compact::BACKGROUND_WAIT));
+            .or_else(|| background.wait_take(compact::BACKGROUND_WAIT))
+            .or_else(|| background.cancel_and_take());
         match taken {
             Some(Ok((summary, usage))) if !summary.trim().is_empty() && bg_cut > 0 => {
                 Some((bg_cut, summary, usage))
@@ -1763,15 +1764,15 @@ fn compact_now(
                 merge_usage(&mut summary_usage, failure.usage);
                 None
             }
-            // The bounded wait timed out. Keep the worker and its receiver so
-            // a later drain can still bill the call it already made.
             None => None,
         }
     } else {
         None
     };
-    if prepared.is_none()
-        && let Some(result) = background.try_take()
+    if !background_matches
+        && let Some(result) = background
+            .try_take()
+            .or_else(|| background.cancel_and_take())
     {
         merge_usage(&mut summary_usage, compact::summary_result_usage(&result));
     }

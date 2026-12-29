@@ -427,9 +427,11 @@ pub(crate) fn summary_result_usage(result: &SummaryResult) -> Option<Usage> {
     }
 }
 
-/// How long a compaction check may wait for the worker it already launched,
-/// and how long a run-end drain waits to recover usage from an in-flight one.
-pub(crate) const BACKGROUND_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+/// Prefer reusing an almost-complete worker when a summary is needed.
+pub(crate) const BACKGROUND_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Give a finishing speculative request a brief chance to report usage.
+pub(crate) const BACKGROUND_DRAIN: std::time::Duration = std::time::Duration::from_millis(500);
+const BACKGROUND_CANCEL_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// A completed background summary stops immediate relaunches: a stale worker
 /// may have been made obsolete by a prefix rewrite, and replacing it with
@@ -447,6 +449,7 @@ struct BackgroundWorker {
     /// rounds do not reserialize and rehash an unchanged prefix.
     verified: bool,
     receiver: std::sync::mpsc::Receiver<SummaryResult>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl BackgroundWorker {
@@ -515,9 +518,14 @@ impl BackgroundSummary {
         let input = SummaryInput::from_prefix(&history[..cut]);
         let fingerprint = summary_input_fingerprint(&input);
         let model = model.clone();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
         let (tx, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            let _scope =
+                crate::core::http::cancel_scope_on(worker_cancel, crate::core::http::owned_agent());
             let result = summarize_prepared(&model, input, None);
+            crate::core::http::shutdown_local_agent();
             let _ = tx.send(result);
         });
         self.worker = Some(BackgroundWorker {
@@ -525,6 +533,7 @@ impl BackgroundSummary {
             fingerprint,
             verified: true,
             receiver,
+            cancel,
         });
         self.restart_after = None;
         self.restart_skip = 0;
@@ -623,6 +632,14 @@ impl BackgroundSummary {
 
     pub fn cut(&self) -> usize {
         self.worker.as_ref().map_or(0, |worker| worker.cut)
+    }
+
+    pub(crate) fn cancel_and_take(&mut self) -> Option<SummaryResult> {
+        self.worker
+            .as_ref()?
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.wait_take(BACKGROUND_CANCEL_GRACE)
     }
 }
 
@@ -958,7 +975,11 @@ fn summarize_prepared(
         prompt: &prompt,
         attachments: &[],
         tools: &[],
-        reasoning: None,
+        reasoning: model
+            .thinking_levels()
+            .iter()
+            .any(|level| level == "low")
+            .then_some("low"),
         cache_anchor: None,
         cache_key: None,
         cache_ttl: None,
@@ -1441,6 +1462,7 @@ mod tests {
                 fingerprint,
                 verified: true,
                 receiver,
+                cancel: Default::default(),
             }),
             restart_after: None,
             restart_skip: 0,
