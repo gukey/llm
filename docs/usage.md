@@ -392,6 +392,46 @@ A project can carry its own default: `models.default` in `<project>/.yak/config.
 
 Before the project pin sits a per-directory one: `extensions/model_pin/pins.json` in the user dir, where the nearest pinned ancestor of cwd wins; a pin on `~/projects` covers everything under it until a deeper pin shadows it, so cd-ing around picks the right model without editing per-project config. A pin is either the legacy `{"/abs/dir": "provider/model"}` string or `{"/abs/dir": {"model": "provider/model", "thinking": "high"}}`, with `thinking: null` remembering the model default; an invalid thinking value warns and leaves the configured default in place. The optional [`model_pin`](https://github.com/imjiaoyuan/yak/tree/main/extensions) example extension records the model and effective thinking depth from each non-subagent task (`agent_start`) for its directory, so a directory's default follows the last such task. `/model` changes the global default and the current session; it does not write a directory pin. With the extension enabled, the next non-subagent task records the chosen model and effort for its directory; without it, no directory pin is automatically written. To stop remembering in a project, delete its entry from the file. Pins apply to new sessions; an ongoing session keeps its model (`/model` switches live). The full model chain at startup: `-m` > `YAK_MODEL` > the session's own model > the directory pin > the project pin > the global default. Thinking precedence is `--thinking` > the conversation's saved effort for the resolved model > the directory pin's effort for that model > global `models.thinking` > the model default.
 
+## Model router
+
+Run `/r` (short for `/router`) for the current plan and last decision. `/router scope` opens
+the terminal picker. The equivalent commands are:
+
+| Command | Controls |
+| --- | --- |
+| `/router scope thinking` | Effort for the session's Flash model when set to Auto, or for the one model explicitly bound with `/router bind [provider/model]`. |
+| `/router scope full` | Selects a model from the pool and applies automatic effort using that model's supported levels. |
+| `/router scope model` | Selects a model from the pool and preserves the session's fixed effort, or uses the provider default if no fixed level is selected. |
+| `/router scope off` | Turns off automatic model and effort routing. |
+
+Thinking is the default scope. To enable model selection with the direct
+DeepSeek provider, add the models available to your account:
+
+```text
+/router pool add daily deepseek/deepseek-flash
+/router pool add strong deepseek/deepseek-v4-pro
+/router scope full
+```
+
+`/router pool add <daily|strong> <provider/model> [cost]` updates an entry.
+Cost is a relative priority within its tier, with lower values preferred.
+Remove an entry with `/router pool remove <provider/model>`. Simple requests
+use the Daily tier. Engineering and complex requests prefer Strong and can
+fall back to Daily. An empty or ineligible pool uses the session model.
+The chosen model stays fixed through that task's tools and retries; automatic
+effort can still increase after tool failures. Routing does not send an extra
+classification request.
+
+Manually selecting a model pauses automatic model selection for the current
+conversation. Manually selecting an effort pauses effort routing. The other
+dimension can continue independently. `/router resume` restores both.
+Explicit `-m` and `--thinking` take precedence on startup. Scope, binding and
+pool are stored under `agent.router`; manual pauses are conversation-scoped.
+Cross-provider routing is off by default. `/router cross allow` permits
+passing the prompt and compatible history to another pooled provider; the
+router keeps provider-specific reasoning or tool histories with the original
+provider.
+
 ## Tuning the agent
 
 Under the `"agent"` key of `config.json`:

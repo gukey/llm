@@ -32,6 +32,13 @@ requests and assistant records carry the resolved effort. When a transcript has
 a tool call without its reasoning trace, auto keeps thinking disabled so the
 provider can accept the replay.
 
+When the model router is enabled, the session resolves one pool model before
+starting a task and keeps its provider and wire format stable through that task's
+tool loop. The real model feeds the task display, extension context, usage
+accounting and persisted turn. A routed turn also records the session's base
+model so resuming does not silently replace the manually selected default.
+The automatic effort policy still runs at request boundaries inside the task.
+
 ### Error taxonomy
 
 `HttpError::class()` is deliberately lean:

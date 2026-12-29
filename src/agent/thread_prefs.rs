@@ -30,6 +30,30 @@ pub fn thinking_pref(thread: &str) -> Result<Option<ThinkingPref>, String> {
     Ok(decode_pref(&table, thread))
 }
 
+pub(crate) fn router_pauses(thread: &str) -> Result<Option<(bool, bool)>, String> {
+    let table = read_table_at(&table_path())?;
+    Ok(table.get(thread).and_then(|entry| {
+        let value = entry.get("router_pause")?;
+        Some((value.contains('m'), value.contains('t')))
+    }))
+}
+
+pub(crate) fn set_router_pauses(thread: &str, model: bool, thinking: bool) -> Result<(), String> {
+    let path = table_path();
+    let mut table = read_table_at(&path)?;
+    let entry = table.entry(thread.to_string()).or_default();
+    let value = format!(
+        "{}{}",
+        if model { "m" } else { "" },
+        if thinking { "t" } else { "" }
+    );
+    if entry.get("router_pause") == Some(&value) {
+        return Ok(());
+    }
+    entry.insert("router_pause".into(), value);
+    write_table_at(&path, &table)
+}
+
 fn decode_pref(
     table: &BTreeMap<String, BTreeMap<String, String>>,
     thread: &str,

@@ -14,6 +14,7 @@ pub(super) struct TaskFailure {
 pub(super) struct TaskIdentity<'a> {
     pub(super) task_id: Option<&'a str>,
     pub(super) model: &'a crate::providers::ResolvedModel,
+    pub(super) router_base_model: Option<&'a str>,
     pub(super) cwd: &'a std::path::Path,
     /// the assembled system prompt — stamped on the thread's first line only
     pub(super) system: Option<&'a str>,
@@ -63,6 +64,9 @@ pub(super) fn persist_round(
         "thinking".to_string(),
         identity.thinking.unwrap_or("default").to_string(),
     ));
+    if let Some(base) = identity.router_base_model {
+        turn_options.push(("router_base_model".into(), base.into()));
+    }
     if let Some(task_id) = identity.task_id {
         turn_options.push(("task_id".into(), task_id.into()));
     }
@@ -352,8 +356,10 @@ pub struct Rebuilt {
     /// the last recorded thinking effort on the active branch (`Some(None)`
     /// means the round ran on model default)
     pub thinking: Option<Option<String>>,
-    /// qualified `provider/model` of the last round on the active branch
+    /// The session's selected `provider/model` on the active branch.
     pub model: Option<String>,
+    /// The provider/model that actually produced the latest round.
+    pub history_model: Option<String>,
 }
 
 /// Rebuild a wire-level history (plus the original system prompt) from a
@@ -383,12 +389,19 @@ pub fn rebuild_chain(turns: &[StoredTurn], chain: &[usize]) -> Result<Rebuilt, S
     let mut usage = crate::core::http::Usage::default();
     let mut thinking: Option<Option<String>> = None;
     let mut model: Option<String> = None;
+    let mut history_model: Option<String> = None;
     for turn in chain.iter().map(|&i| &turns[i]) {
         if system.is_none() {
             system = turn.system.clone();
         }
         if !turn.model.is_empty() {
-            model = Some(turn.model.clone());
+            history_model = Some(turn.model.clone());
+            model = Some(
+                turn.options
+                    .iter()
+                    .find(|(key, _)| key == "router_base_model")
+                    .map_or_else(|| turn.model.clone(), |(_, base)| base.clone()),
+            );
         }
         if let Some((_, value)) = turn.options.iter().find(|(key, _)| key == "thinking") {
             thinking = Some(if value.is_empty() || value == "default" {
@@ -450,5 +463,6 @@ pub fn rebuild_chain(turns: &[StoredTurn], chain: &[usize]) -> Result<Rebuilt, S
         usage,
         thinking,
         model,
+        history_model,
     })
 }

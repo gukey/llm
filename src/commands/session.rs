@@ -49,13 +49,8 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
     if let Err(e) = crate::agent::ext::ensure_bundled_plugins() {
         eprintln!("Warning: could not install the bundled plugins: {e}");
     }
-    // extensions start connecting now, on a background thread: discovery is
-    // a few readdirs (synchronous), but the spawn+handshake is slow — the
-    // attachments, thread store and system prompt below load while the
-    // children boot. The join settles the handshake before the tool registry
-    let extensions_connecting = crate::agent::ext::Extensions::connect_async(&cwd)?;
-
     let root = crate::core::config::read_root_or_die();
+    let router_config = crate::agent::routing::Config::from_root(&root)?;
     let settings = crate::agent::settings::from_value(&root);
     settings.validate()?;
     let permission = crate::agent::permission::PermissionMode::from_config(&root)?;
@@ -95,6 +90,7 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
     let mut resumed = false;
     let mut conv_system: Option<String> = None;
     let mut conv_model: Option<String> = None;
+    let mut history_model: Option<String> = None;
     // The continued conversation's sidecar preference (thinking plus optional
     // owning model) and the last recorded turn effort. They are resolved
     // separately after the active model is known so an idle /model switch's
@@ -144,6 +140,7 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         conv_system = rebuilt.system;
         conv_usage = rebuilt.usage;
         conv_model = rebuilt.model;
+        history_model = rebuilt.history_model;
         conversation_id = Some(cid);
         resumed = true;
     } else if args.flag(&["continue"])
@@ -175,10 +172,17 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
             conv_system = rebuilt.system;
             conv_usage = rebuilt.usage;
             conv_model = rebuilt.model;
+            history_model = rebuilt.history_model;
             conversation_id = Some(cid);
             resumed = true;
         }
     }
+
+    let saved_router = conversation_id
+        .as_deref()
+        .map(crate::agent::thread_prefs::router_pauses)
+        .transpose()?
+        .flatten();
 
     // --fork: branch the loaded session onto a fresh thread id sharing the
     // same turns so far; the original keeps its own from here on
@@ -203,6 +207,9 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         }
         if let Some(pref) = &conv_pref {
             let _ = crate::agent::thread_prefs::set_preference(&forked, pref);
+        }
+        if let Some((model, thinking)) = saved_router {
+            crate::agent::thread_prefs::set_router_pauses(&forked, model, thinking)?;
         }
         conversation_id = Some(forked);
     }
@@ -267,6 +274,11 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         None => settings.max_rounds,
     };
 
+    // Only start resident extensions once startup has a valid request plan.
+    // Early model/configuration errors must not leave spawned Python processes
+    // holding the launcher pipes on Windows.
+    let extensions_connecting = crate::agent::ext::Extensions::connect_async(&cwd)?;
+
     // heavy attachments are the one thing that reaches that ceiling: say so
     // now, while the fix is still in the user's hands
     if let Some(warning) = crate::providers::attachment_weight(&attachments, max_request_bytes) {
@@ -293,6 +305,10 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
     };
     let conv_thinking = pref_thinking.or(recorded_thinking);
     let cli_thinking = args.opt(&["thinking"]);
+    let explicit_thinking = cli_thinking.is_some()
+        || conv_thinking.is_some()
+        || pin_thinking.is_some()
+        || settings.default_thinking.is_some();
     let using_pin = cli_thinking.is_none() && conv_thinking.is_none() && pin_thinking.is_some();
     let requested_thinking = requested_thinking(
         cli_thinking,
@@ -304,7 +320,7 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
             .or_else(|| model.as_ref().and_then(|model| model.default_thinking())),
     );
 
-    // extensions: the background connect from the top joins here. A failed
+    // The background extension connection joins here. A failed
     // extension warns and mounts nothing, never aborting the session. The
     // system prompt waits for the join: a plugin may contribute a section
     // (the skills plugin's <available_skills> block), and the prompt must
@@ -402,6 +418,22 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         thread_lock: None,
         branch_parent: None,
         seed,
+        router: crate::agent::routing::State {
+            config: router_config,
+            model_paused: args.opt(&["model"]).is_some()
+                || std::env::var_os("YAK_MODEL").is_some()
+                || saved_router.is_some_and(|(model, _)| model),
+            thinking_paused: if cli_thinking.is_some() {
+                thinking.as_deref() != Some(crate::agent::routing::AUTO)
+            } else {
+                saved_router.map_or(
+                    explicit_thinking && thinking.as_deref() != Some(crate::agent::routing::AUTO),
+                    |(_, thinking)| thinking,
+                )
+            },
+            last: None,
+            history_model,
+        },
         thinking,
         extensions,
         usage: conv_usage,

@@ -71,6 +71,8 @@ RPC 客户端可以通过 `steer` 追加指令，使用 `task_id` 和 `message_i
 
 DeepSeek Flash 在没有已保存档位时默认启用 Auto。普通问答、简短翻译和总结使用 Low，编程、排查和复杂任务使用 High。同一任务遇到至少两次工具失败也会升到 High，下一项任务重新判断。可以用 `/thinking low` 或 `/thinking high` 固定档位，再用 `/thinking auto` 恢复自动分流。
 
+`/router scope` 打开控制范围选择器，支持「模型＋思考」「思考」「模型」和关闭。启用自动选模型时，先用 `/router pool add daily <provider/model>` 和 `/router pool add strong <provider/model>` 设置日常与攻坚模型。直接输入 `/r`（`/router` 的简写）即可查看当前方案和上一次路由。详见[使用手册](docs/usage.md#model-router)。
+
 1. 输入 `/th`，按 Tab 自动补全为 `/thinking`。
 2. 按 Enter 打开当前模型的思考强度选择器。
 3. 使用方向键选择所需强度，再按 Enter 确认。

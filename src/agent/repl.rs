@@ -577,6 +577,8 @@ const SLASH_COMMANDS: &[&str] = &[
     "/exit",
     "/model",
     "/thinking",
+    "/r",
+    "/router",
     "/resume",
     "/tree",
     "/reload",
@@ -588,7 +590,7 @@ const SLASH_COMMANDS: &[&str] = &[
 ];
 
 /// The built-in command summary on the ctrl+o help page.
-const HELP_COMMANDS_LINE: &str = "commands   /model /thinking /compact /context /usage /permission /agents /resume /tree /clear /reload /exit · !cmd runs shell · /help lists all";
+const HELP_COMMANDS_LINE: &str = "commands   /model /thinking /router /compact /context /usage /permission /agents /resume /tree /clear /reload /exit · !cmd runs shell · /help lists all";
 
 /// Whether the line opens with a path rather than a command name. The first
 /// word carries a second `/` (`/home/me/shot.png`, `/tmp/x`), or it names an
@@ -689,6 +691,7 @@ fn help_lines(commands: &[String], skills: &[crate::agent::ext::SkillMeta]) -> V
     let mut lines: Vec<String> = [
         "/model         switch model and thinking effort, saved as the global default",
         "/thinking      choose the current model's thinking effort (or pass a level)",
+        "/r /router     查看或配置控制范围、模型池和自动接管",
         "/th + Tab      open the thinking picker with Enter; arrows and Enter select, Esc cancels",
         "during a task: Enter submits a supplement; /next <task> queues a separate task",
         "Esc / Ctrl+C  interrupt the running task",
@@ -1227,8 +1230,12 @@ fn repl_command(
                 crate::commands::models::thinking_picker(model, previous)
             };
             {
+                let picked_effort = chosen.is_some();
                 let thinking = chosen.unwrap_or_else(|| previous.map(str::to_string));
                 session.thinking = thinking.clone();
+                if picked_effort {
+                    session.mark_manual_thinking();
+                }
                 session.refresh_extension_context();
                 if let Err(e) = crate::core::config::try_set_default_thinking(thinking.as_deref()) {
                     eprintln!("Warning: could not save thinking: {e}");
@@ -1248,6 +1255,10 @@ fn repl_command(
                 eprintln!("Warning: could not save the default: {e}");
             }
         }
+        "/r" | "/router" => match session.router_command(arg) {
+            Ok(status) => eprintln!("{status}"),
+            Err(error) => eprintln!("Error: {error}"),
+        },
         "/thinking" => {
             let Some(model) = session.model.as_mut() else {
                 eprintln!("No model configured. Use /model first.");
@@ -1267,6 +1278,7 @@ fn repl_command(
             };
             if let Some(thinking) = selected {
                 session.thinking = thinking;
+                session.mark_manual_thinking();
                 session.refresh_extension_context();
                 if let Err(e) =
                     crate::core::config::try_set_default_thinking(session.thinking.as_deref())
@@ -2038,6 +2050,8 @@ mod tests {
         for kept in [
             "model",
             "thinking",
+            "r",
+            "router",
             "resume",
             "clear",
             "reload",

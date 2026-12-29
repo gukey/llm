@@ -1,9 +1,207 @@
 //! DeepSeek Flash effort policy. The Low/High split and tool-error escalation
 //! follow Neptune810/dsh-model-router's automatic effort policy.
 
-use crate::providers::Msg;
+use crate::providers::{Msg, ResolvedModel};
+use serde::{Deserialize, Serialize};
 
 pub(crate) const AUTO: &str = "auto";
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Scope {
+    Full,
+    #[default]
+    Thinking,
+    Model,
+    Off,
+}
+
+impl Scope {
+    pub(crate) fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "full" | "模型+思考" | "模型＋思考" => Ok(Self::Full),
+            "thinking" | "思考" => Ok(Self::Thinking),
+            "model" | "模型" => Ok(Self::Model),
+            "off" | "关闭" => Ok(Self::Off),
+            _ => Err("Usage: /router scope full|thinking|model|off".into()),
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Full => "模型＋思考",
+            Self::Thinking => "思考",
+            Self::Model => "模型",
+            Self::Off => "关闭",
+        }
+    }
+
+    pub(crate) fn controls_model(self) -> bool {
+        matches!(self, Self::Full | Self::Model)
+    }
+
+    pub(crate) fn controls_thinking(self) -> bool {
+        matches!(self, Self::Full | Self::Thinking)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Tier {
+    Daily,
+    Strong,
+}
+
+impl Tier {
+    pub(crate) fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "daily" | "日常" => Ok(Self::Daily),
+            "strong" | "攻坚" => Ok(Self::Strong),
+            _ => Err("Expected daily (日常) or strong (攻坚).".into()),
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Daily => "日常",
+            Self::Strong => "攻坚",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PoolEntry {
+    pub(crate) model: String,
+    pub(crate) tier: Tier,
+    #[serde(default = "default_cost")]
+    pub(crate) cost: u16,
+}
+
+fn default_cost() -> u16 {
+    1
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Config {
+    pub(crate) scope: Scope,
+    pub(crate) thinking_model: Option<String>,
+    pub(crate) pool: Vec<PoolEntry>,
+    pub(crate) cross_provider: bool,
+}
+
+impl Config {
+    pub(crate) fn from_root(root: &serde_json::Value) -> Result<Self, String> {
+        let Some(value) = root.get("agent").and_then(|agent| agent.get("router")) else {
+            return Ok(Self::default());
+        };
+        let config: Self = serde_json::from_value(value.clone())
+            .map_err(|error| format!("Invalid agent.router: {error}"))?;
+        let mut models = std::collections::HashSet::new();
+        for entry in &config.pool {
+            if !entry
+                .model
+                .split_once('/')
+                .is_some_and(|(provider, model)| {
+                    !provider.trim().is_empty() && !model.trim().is_empty()
+                })
+                || entry.cost == 0
+                || !models.insert(entry.model.as_str())
+            {
+                return Err(format!(
+                    "Invalid agent.router.pool entry {:?}: use a unique provider/model and a positive cost.",
+                    entry.model
+                ));
+            }
+        }
+        Ok(config)
+    }
+
+    /// Keep the low-cost tier on simple tasks. A hard task can fall back to
+    /// Daily when no Strong model can handle its input.
+    pub(crate) fn candidates(&self, tier: Tier) -> Vec<&PoolEntry> {
+        let mut candidates: Vec<_> = self
+            .pool
+            .iter()
+            .filter(|entry| tier == Tier::Strong || entry.tier == Tier::Daily)
+            .collect();
+        candidates.sort_by_key(|entry| (entry.tier != tier, entry.cost));
+        candidates
+    }
+
+    pub(crate) fn save(&self) -> Result<(), String> {
+        crate::core::config::edit_agent_value(
+            "router",
+            Some(serde_json::to_value(self).expect("router config serializes")),
+        )
+        .map_err(|error| error.to_string())
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct Decision {
+    pub(crate) model: String,
+    pub(crate) tier: Tier,
+    pub(crate) automatic_thinking: bool,
+    pub(crate) note: &'static str,
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    pub(crate) config: Config,
+    pub(crate) model_paused: bool,
+    pub(crate) thinking_paused: bool,
+    pub(crate) last: Option<Decision>,
+    pub(crate) history_model: Option<String>,
+}
+
+/// Opaque reasoning and active tool histories are tied to provider protocols.
+pub(crate) fn is_portable(history: &[Msg]) -> bool {
+    history.iter().all(|message| {
+        !matches!(message, Msg::ToolResult { .. })
+            && !matches!(message, Msg::Assistant { tool_calls, reasoning, reasoning_meta, .. }
+                if !tool_calls.is_empty() || reasoning.is_some() || reasoning_meta.is_some())
+    })
+}
+
+pub(crate) fn has_signed_history(history: &[Msg]) -> bool {
+    history.iter().any(|message| {
+        matches!(
+            message,
+            Msg::Assistant {
+                reasoning_meta: Some(_),
+                ..
+            }
+        )
+    })
+}
+
+pub(crate) fn allowed_model(
+    base: &ResolvedModel,
+    candidate: &ResolvedModel,
+    cross_provider: bool,
+    history: &[Msg],
+) -> bool {
+    if base.qualified_id() == candidate.qualified_id() {
+        return true;
+    }
+    if base.provider_name == candidate.provider_name {
+        return !has_signed_history(history);
+    }
+    cross_provider && is_portable(history)
+}
+
+pub(crate) fn wire_effort(levels: &[String], high: bool) -> Option<&'static str> {
+    let candidates = if high {
+        ["high", "medium", "low", "minimal"]
+    } else {
+        ["low", "minimal", "medium", "high"]
+    };
+    candidates
+        .into_iter()
+        .find(|candidate| levels.iter().any(|level| level == candidate))
+}
 
 pub(crate) fn classify(prompt: &str) -> &'static str {
     // Bound the classifier's work for large pasted input.

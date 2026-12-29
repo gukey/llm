@@ -344,6 +344,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
     } = cb;
     let mut reasoning_mode = opts.reasoning.clone();
     let mut auto_effort = None;
+    let mut auto_levels = None;
     let mut failed_tools = 0;
     let mut thinking_blocked = None;
     let mut tool_defs: Vec<ToolDef> = Vec::with_capacity(tools.len());
@@ -684,7 +685,9 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             opts.hooks.set_context_thinking(reasoning_mode.as_deref());
         }
         let reasoning = if reasoning_mode.as_deref() == Some(routing::AUTO) {
-            if *thinking_blocked.get_or_insert_with(|| routing::thinking_blocked(&history)) {
+            if *thinking_blocked.get_or_insert_with(|| {
+                model.uses_deepseek_thinking() && routing::thinking_blocked(&history)
+            }) {
                 Some("none".to_string())
             } else {
                 let effort = auto_effort.get_or_insert_with(|| routing::classify(prompt));
@@ -694,7 +697,11 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                 {
                     *effort = "high";
                 }
-                Some((*effort).to_string())
+                routing::wire_effort(
+                    auto_levels.get_or_insert_with(|| model.thinking_levels()),
+                    *effort == "high",
+                )
+                .map(str::to_string)
             }
         } else {
             reasoning_mode.clone()

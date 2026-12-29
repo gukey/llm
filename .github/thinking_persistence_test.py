@@ -21,6 +21,8 @@ from pathlib import Path
 
 class Handler(BaseHTTPRequestHandler):
     efforts: list[str | None] = []
+    models: list[str] = []
+    include_reasoning = False
 
     def log_message(self, *args):
         pass
@@ -28,11 +30,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
         self.efforts.append(request.get("reasoning_effort"))
+        self.models.append(request["model"])
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        delta = {"content": "ok\n"}
+        if self.include_reasoning:
+            delta["reasoning_content"] = "mock reasoning"
         chunk = {
-            "choices": [{"index": 0, "delta": {"content": "ok\n"}, "finish_reason": "stop"}],
+            "choices": [{"index": 0, "delta": delta, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 5, "completion_tokens": 1},
         }
         self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
@@ -245,6 +251,112 @@ def main() -> int:
                 assert response_for(events, "prompt").get("success"), events
                 assert Handler.efforts == [expected_effort], (message, Handler.efforts)
             print("DeepSeek Flash default automatic routing passed")
+
+            pro = "mock/deepseek-v4-pro"
+            routing_config["providers"]["mock"]["models"].append("deepseek-v4-pro")
+            routing_config["models"]["options"][pro] = {
+                "thinking_levels": '["low","high","max"]',
+                "thinking_style": "deepseek",
+            }
+            routing_config["agent"] = {"router": {"pool": [
+                {"model": flash, "tier": "daily", "cost": 1},
+                {"model": pro, "tier": "strong", "cost": 8},
+            ]}}
+            cases = [
+                ("thinking", "Implement retries", [], None, "deepseek-flash", "high"),
+                ("full", "Translate hello", [], None, "deepseek-flash", "low"),
+                ("full", "Implement retries", [], None, "deepseek-v4-pro", "high"),
+                ("model", "Implement retries", [], "low", "deepseek-v4-pro", "low"),
+                ("model", "Implement retries", [], None, "deepseek-v4-pro", None),
+                ("off", "Implement retries", [], None, "deepseek-flash", None),
+                ("full", "Implement retries", ["--thinking", "low"], None, "deepseek-v4-pro", "low"),
+                ("full", "Implement retries", ["-m", flash], None, "deepseek-flash", "high"),
+            ]
+            for scope, message, flags, configured, expected_model, expected_effort in cases:
+                routing_config["agent"]["router"]["scope"] = scope
+                if configured:
+                    routing_config["models"]["thinking"] = configured
+                else:
+                    routing_config["models"].pop("thinking", None)
+                config.write_text(json.dumps(routing_config), encoding="utf-8")
+                Handler.efforts.clear()
+                Handler.models.clear()
+                events = run_rpc(binary, user, work, ["--no-session", *flags], [
+                    {"id": "route", "type": "prompt", "message": message},
+                    {"type": "quit"},
+                ])
+                assert response_for(events, "prompt").get("success"), events
+                assert Handler.models == [expected_model], (scope, Handler.models)
+                assert Handler.efforts == [expected_effort], (scope, Handler.efforts)
+
+            # A routed task records Pro for usage while resume still starts
+            # from the user's Flash selection.
+            paths_before = set((user / "threads").glob("*.jsonl"))
+            Handler.models.clear()
+            events = run_rpc(binary, user, work, [], [
+                {"id": "strong-turn", "type": "prompt", "message": "Implement retries"},
+                {"type": "quit"},
+            ])
+            assert response_for(events, "prompt").get("success"), events
+            assert Handler.models == ["deepseek-v4-pro"], Handler.models
+            new_paths = set((user / "threads").glob("*.jsonl")) - paths_before
+            assert len(new_paths) == 1, new_paths
+            routed_thread = new_paths.pop()
+            Handler.models.clear()
+            events = run_rpc(binary, user, work, ["--session", routed_thread.stem], [
+                {"id": "resumed-base", "type": "get_state"},
+                {"id": "daily-turn", "type": "prompt", "message": "Translate hello"},
+                {"type": "quit"},
+            ])
+            state = response_for(events, "get_state")["data"]
+            assert state.get("model") == flash, state
+            assert Handler.models == ["deepseek-flash"], Handler.models
+
+            # A different provider needs opt-in. Once it creates provider
+            # reasoning, the following task must stay with that provider.
+            foreign = "other/remote-strong"
+            routing_config["providers"]["other"] = {
+                "kind": "openai-compat",
+                "api_key": "test",
+                "base_url": f"http://127.0.0.1:{server.server_port}/other",
+                "models": ["remote-strong"],
+            }
+            routing_config["models"]["options"][foreign] = {
+                "thinking_levels": '["low","high"]',
+                "thinking_style": "deepseek",
+            }
+            router = routing_config["agent"]["router"]
+            router["pool"] = [{"model": foreign, "tier": "strong"}]
+            config.write_text(json.dumps(routing_config), encoding="utf-8")
+            Handler.models.clear()
+            events = run_rpc(binary, user, work, ["--no-session"], [
+                {"id": "cross-disabled", "type": "prompt", "message": "Implement retries"},
+                {"type": "quit"},
+            ])
+            assert response_for(events, "prompt").get("success"), events
+            assert Handler.models == ["deepseek-flash"], Handler.models
+            router["cross_provider"] = True
+            config.write_text(json.dumps(routing_config), encoding="utf-8")
+            Handler.models.clear()
+            Handler.include_reasoning = True
+            paths_before = set((user / "threads").glob("*.jsonl"))
+            events = run_rpc(binary, user, work, [], [
+                {"id": "cross-allowed", "type": "prompt", "message": "Implement retries"},
+                {"type": "quit"},
+            ])
+            assert response_for(events, "prompt").get("success"), events
+            assert Handler.models == ["remote-strong"], Handler.models
+            new_paths = set((user / "threads").glob("*.jsonl")) - paths_before
+            assert len(new_paths) == 1, new_paths
+            Handler.models.clear()
+            events = run_rpc(binary, user, work, ["--session", new_paths.pop().stem], [
+                {"id": "cross-resume", "type": "prompt", "message": "Translate hello"},
+                {"type": "quit"},
+            ])
+            assert response_for(events, "prompt").get("success"), events
+            assert Handler.models == ["remote-strong"], Handler.models
+            Handler.include_reasoning = False
+            print("Router control scopes and manual overrides passed")
             print("conversation thinking persistence passed")
     finally:
         server.shutdown()

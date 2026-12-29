@@ -11,6 +11,9 @@ use crate::agent::{
 };
 use crate::core::threads::{self, StoredTurn, ThreadLock};
 use crate::providers::{Msg, ResolvedModel};
+use route::RoutedTask;
+
+mod route;
 
 /// Metadata stamped onto RPC-mode events for the live round: the thread and
 /// the preallocated turn id every persisted round under it uses.
@@ -147,6 +150,7 @@ pub struct Session {
     pub branch_parent: Option<String>,
     /// reasoning effort level; None sends no parameter
     pub thinking: Option<String>,
+    pub(crate) router: crate::agent::routing::State,
     /// the extension host: user executables registering tools (and, later,
     /// commands and event hooks); re-mounted by [`Session::rebuild_tools`]
     pub extensions: crate::agent::ext::Extensions,
@@ -288,6 +292,13 @@ impl Session {
         self.context_marker = None;
         // A new conversation starts from the directory or configured default.
         self.thinking = self.configured_default_thinking();
+        self.router.model_paused = false;
+        self.router.thinking_paused = self
+            .thinking
+            .as_deref()
+            .is_some_and(|level| level != "auto");
+        self.router.last = None;
+        self.router.history_model = None;
         self.usage_stats = crate::agent::usage::SessionUsage::default();
         // A cleared conversation starts with no sub-agent history; reset the
         // thread-less board and repoint the coordinator.
@@ -444,6 +455,12 @@ impl Session {
             "tools": self.tools.len(),
             "tool_names": self.tools.iter().map(|tool| tool.name()).collect::<Vec<_>>(),
             "thinking": self.thinking.as_deref(),
+            "router": {
+                "scope": self.router.config.scope,
+                "model_paused": self.router.model_paused,
+                "thinking_paused": self.router.thinking_paused,
+                "last": self.router.last,
+            },
             "plugins": self.extensions.rows().into_iter().map(|(name, target, tools, commands, reason)| {
                 serde_json::json!({
                     "name": name,
@@ -477,9 +494,11 @@ impl Session {
         let rebuilt = rebuild_turns(turns)?;
         let rebuilt_thinking = rebuilt.thinking;
         let rebuilt_model = rebuilt.model;
+        let history_model = rebuilt.history_model;
         let active_model = self.model.as_ref().map(|model| model.qualified_id());
         let same_model = active_model.is_some() && active_model == rebuilt_model;
         let saved_pref = crate::agent::thread_prefs::thinking_pref(cid)?;
+        let saved_router = crate::agent::thread_prefs::router_pauses(cid)?;
         self.seed = rebuilt.messages;
         self.system = rebuilt.system;
         self.usage = rebuilt.usage;
@@ -501,6 +520,14 @@ impl Session {
             },
             None => self.configured_default_thinking(),
         };
+        (self.router.model_paused, self.router.thinking_paused) = saved_router.unwrap_or((
+            false,
+            self.thinking
+                .as_deref()
+                .is_some_and(|level| level != "auto"),
+        ));
+        self.router.last = None;
+        self.router.history_model = history_model;
         self.usage_stats = crate::agent::usage::load_in(&self.usage_dir(), cid);
         if self.usage_stats.input == 0 && self.usage_stats.requests == 0 {
             // no sidecar yet (a thread from an older build): seed the totals
@@ -554,6 +581,8 @@ impl Session {
                 .or_else(|| model.default_thinking().map(str::to_string));
         }
         self.model = Some(model.clone());
+        self.router.model_paused = true;
+        self.persist_router_pauses();
         // `model_request` frames from a `model: true` extension run on the
         // session's own model: attach it the moment it exists
         self.extensions.set_model(Some(model));
@@ -582,6 +611,10 @@ impl Session {
     /// ceiling, thread board) to the `subagent` coordinator. Called at every
     /// task boundary and after tool-registry rebuilds.
     pub fn sync_subagent_context(&self) {
+        self.sync_subagent_context_for(self.model.as_ref(), self.thinking.as_deref());
+    }
+
+    fn sync_subagent_context_for(&self, model: Option<&ResolvedModel>, thinking: Option<&str>) {
         let root = crate::core::config::read_root_or_die();
         let config = crate::agent::multi::SubAgentConfig::from_root(&root).unwrap_or_default();
         let context_window = crate::agent::settings::from_value(&root).context_window;
@@ -627,7 +660,7 @@ impl Session {
             None => crate::agent::multi::board_for(None),
         };
         let ctx = crate::agent::multi::AgentContext {
-            model: self.model.clone(),
+            model: model.cloned(),
             resolved_models,
             context_window,
             cwd: self.cwd.clone(),
@@ -638,7 +671,7 @@ impl Session {
             stream: self.stream,
             compact: self.compact.clone(),
             cache_ttl: self.cache_ttl,
-            thinking: self.thinking.clone(),
+            thinking: thinking.map(str::to_string),
             permission: self.permission,
             thread: self.conversation_id.clone(),
             config,
@@ -720,9 +753,8 @@ impl Session {
             model.refresh_thinking_levels();
         }
         // no model yet: /model configures one, but a task cannot run without it
-        let Some(model) = self.model.as_ref() else {
-            return Err("No model configured. Use /model to pick one.".to_string());
-        };
+        let task = self.route_task(prompt, attachments)?;
+        let model = &task.model;
         let model_id = model.model_id.clone();
         // the shared TaskView owns the answer stream, spinner, thinking
         // trace and footer (indent 2); tool chrome stays local
@@ -1118,8 +1150,7 @@ impl Session {
             change
         };
         let result = self.run_task_core(
-            prompt,
-            attachments,
+            Ok(task),
             RunCallbacks {
                 on_update: &mut on_update,
                 on_round_start: &mut || {},
@@ -1138,6 +1169,7 @@ impl Session {
             let selected = input.selected_effort();
             if self.thinking != selected {
                 self.thinking = selected;
+                self.mark_manual_thinking();
                 self.refresh_extension_context();
             }
             // The last selection can arrive after the last request, even
@@ -1236,6 +1268,7 @@ impl Session {
         let identity = TaskIdentity {
             task_id: None,
             model,
+            router_base_model: None,
             cwd: &self.cwd,
             system: self.system.as_deref(),
             thinking: self.thinking.as_deref(),
@@ -1543,9 +1576,9 @@ impl Session {
             event_meta.borrow_mut().thread = id.map(str::to_string);
             wire.borrow_mut()(&session_json(id, &cwd));
         };
+        let task = self.route_task(prompt, attachments);
         let result = self.run_task_core(
-            prompt,
-            attachments,
+            task,
             RunCallbacks {
                 on_update: &mut on_update,
                 on_round_start: &mut || {},
@@ -1589,31 +1622,19 @@ impl Session {
     /// accounting, persistence, cancellation cleanup and seed ownership live here.
     fn run_task_core(
         &mut self,
-        prompt: &str,
-        attachments: Vec<crate::providers::Attachment>,
+        task: Result<RoutedTask<'_>, String>,
         callbacks: RunCallbacks<'_>,
         on_session: &mut dyn FnMut(Option<&str>),
         event_meta: Option<&std::cell::RefCell<EventMeta>>,
         live_input: Option<&crate::term::lineedit::LiveInput>,
     ) -> Result<crate::agent::AgentOutcome, TaskFailure> {
-        // the declared hard dependencies are re-proven at every task
-        // boundary: a `/reload` that broke or removed one, or a required
-        // plugin that died since, stops the task instead of letting the
-        // round run without the surface the user called mandatory. The
-        // marks come from startup and `/reload`, so nothing is re-read here.
-        if let Err(reason) = self.extensions.ensure_required() {
-            return Err(TaskFailure {
-                message: reason,
-                text: String::new(),
-            });
-        }
-        self.sync_subagent_context();
-        let Some(model) = self.model.as_ref() else {
-            return Err(TaskFailure {
-                message: "No model configured. Use /model to pick one.".into(),
-                text: String::new(),
-            });
-        };
+        let task = task.map_err(|message| TaskFailure {
+            message,
+            text: String::new(),
+        })?;
+        let fresh_thread = self.conversation_id.is_none();
+        let model = &task.model;
+        self.sync_subagent_context_for(Some(model), task.thinking.as_deref());
         let opts = agent_opts(
             self.max_request_bytes,
             self.max_rounds,
@@ -1622,10 +1643,14 @@ impl Session {
             &self.cwd,
             self.stream,
             &self.compact,
-            self.thinking.as_deref(),
+            task.thinking.as_deref(),
             &self.extensions,
             &self.cache_key,
-            self.cache_anchor(),
+            if task.reset_cache_anchor {
+                None
+            } else {
+                self.cache_anchor()
+            },
             self.cache_ttl,
             self.permission,
         );
@@ -1656,14 +1681,21 @@ impl Session {
         let identity = TaskIdentity {
             task_id: task_id.as_deref(),
             model,
+            router_base_model: task.base_model.as_deref(),
             cwd: &self.cwd,
             system: self.system.as_deref(),
             thinking: self.thinking.as_deref(),
         };
         on_session(self.conversation_id.as_deref());
-        self.refresh_extension_context();
+        let mut context = self.context_json();
+        context["model"] = serde_json::json!(model.model_id);
+        context["qualified_model"] = serde_json::json!(model.qualified_id());
+        context["thinking"] = serde_json::json!(task.thinking);
+        context["images"] = serde_json::json!(model.supports_images());
+        self.extensions.set_context(context);
+        self.extensions.set_model(Some(model.clone()));
         let stats_model = model.qualified_id();
-        let metrics_window = self.model.as_ref().and_then(|m| m.context_window);
+        let metrics_window = model.context_window;
         let (metrics_window, metrics_window_source) =
             crate::agent::compact::effective_window(metrics_window);
         let metrics_trigger = self.compact.effective_trigger(Some(metrics_window));
@@ -1795,8 +1827,8 @@ impl Session {
             RunRequest {
                 model,
                 tools: &self.tools,
-                prompt,
-                attachments,
+                prompt: task.prompt,
+                attachments: task.attachments,
                 seed: std::mem::take(&mut self.seed),
                 opts: &opts,
             },
@@ -1814,6 +1846,7 @@ impl Session {
         // session-level state below
         drop(on_round_end);
         drop(record_update);
+        self.extensions.set_model(self.model.clone());
         // a helper round that finished after the loop's last drain still bills
         // to this task: its usage joins the leftover below, never the next task
         let late_helper = self.extensions.take_model_request_usage();
@@ -1866,7 +1899,7 @@ impl Session {
         // the thread id may only exist now (first persisted round): republish
         // the agent context so the board is persisted under the real id
         self.sync_subagent_context();
-        match result {
+        let result = match result {
             Ok(mut outcome) => {
                 let leftover = pending_billing.take();
                 if leftover != crate::core::http::Usage::default() {
@@ -1893,8 +1926,13 @@ impl Session {
                         on_session(self.conversation_id.as_deref());
                     }
                 }
-                self.context_marker = outcome.context_marker;
+                self.context_marker = if task.base_model.is_some() {
+                    None
+                } else {
+                    outcome.context_marker
+                };
                 self.seed = std::mem::take(&mut outcome.history);
+                self.router.history_model = Some(model.qualified_id());
                 self.refresh_extension_context();
                 Ok(outcome)
             }
@@ -1929,7 +1967,11 @@ impl Session {
                     text: failure.final_text,
                 })
             }
+        };
+        if fresh_thread && self.router.config.scope.controls_model() {
+            self.persist_router_pauses();
         }
+        result
     }
 }
 

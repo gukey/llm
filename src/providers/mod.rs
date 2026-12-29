@@ -1107,11 +1107,15 @@ impl ResolvedModel {
             .then_some(crate::agent::routing::AUTO)
     }
 
+    pub(crate) fn uses_deepseek_thinking(&self) -> bool {
+        behavior_option(self, "thinking_style").as_deref() == Some("deepseek")
+    }
+
     fn supports_auto_thinking(&self, levels: &[String]) -> bool {
         matches!(
             self.model_id.as_str(),
             "deepseek-flash" | "deepseek-v4-flash" | "deepseek-v4.1-flash"
-        ) && behavior_option(self, "thinking_style").as_deref() == Some("deepseek")
+        ) && self.uses_deepseek_thinking()
             && levels.iter().any(|level| level == "low")
             && levels.iter().any(|level| level == "high")
     }
@@ -1237,13 +1241,18 @@ impl ResolvedModel {
         let routed;
         let input = if input.reasoning == Some(crate::agent::routing::AUTO) {
             // A helper request outside run_agent can inherit the session mode.
-            let effort = if crate::agent::routing::thinking_blocked(input.history) {
-                "none"
+            let effort = if self.uses_deepseek_thinking()
+                && crate::agent::routing::thinking_blocked(input.history)
+            {
+                Some("none")
             } else {
-                crate::agent::routing::classify(input.prompt)
+                crate::agent::routing::wire_effort(
+                    &self.thinking_levels(),
+                    crate::agent::routing::classify(input.prompt) == "high",
+                )
             };
             routed = PromptInput {
-                reasoning: Some(effort),
+                reasoning: effort,
                 ..*input
             };
             &routed
