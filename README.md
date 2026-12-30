@@ -10,7 +10,7 @@
 
 ## Windows 下载
 
-**[下载 yak.exe（v0.7.2-1，Windows x64）](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.2-1/yak.exe)** · [SHA-256 校验文件](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.2-1/yak.exe.sha256) · [GitHub Release](https://github.com/gukey/llm/releases/tag/llm-yak-v0.7.2-1) · [更新记录](CHANGELOG.md)
+**[下载 yak.exe（v0.7.2-2，Windows x64）](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.2-2/yak.exe)** · [SHA-256 校验文件](https://github.com/gukey/llm/releases/download/llm-yak-v0.7.2-2/yak.exe.sha256) · [GitHub Release](https://github.com/gukey/llm/releases/tag/llm-yak-v0.7.2-2) · [更新记录](CHANGELOG.md)
 
 在 CMD 或 PowerShell 中运行 `yak.exe` 进入交互模式。通过 `yak --version` 确认版本。DeepSeek Flash 默认自动选择 Low 或 High，已有的显式档位继续生效。已有配置、会话及兼容插件可以继续使用。
 

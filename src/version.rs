@@ -7,7 +7,7 @@
 //! when published. The sync automation rewrites this constant together with
 //! `.github/upstream-baseline.json`.
 
-pub const ENHANCEMENT_REVISION: &str = "1";
+pub const ENHANCEMENT_REVISION: &str = "2";
 
 /// The user-facing version: `<upstream base>-<enhancement revision>`.
 pub fn full_version() -> String {
