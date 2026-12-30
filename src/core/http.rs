@@ -515,6 +515,7 @@ fn next_delay(retry: &mut Retry, e: &HttpError) -> Option<Duration> {
 
 /// Sleep in short slices so esc/ctrl-c still interrupts a backoff wait.
 fn sleep_interruptible(d: Duration) {
+    let _retry = crate::agent::perf::span(crate::agent::perf::Phase::Retry, "HTTP 重试等待");
     let deadline = Instant::now() + d;
     while Instant::now() < deadline {
         if interrupted() {

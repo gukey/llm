@@ -416,7 +416,9 @@ pub fn run(
         headers.extend(super::auth_headers(&m.kind, key));
     }
     headers.extend(super::provider_headers(m));
-    let body = build_body(m, input, stream)?.to_string();
+    let value = build_body(m, input, stream)?;
+    crate::agent::perf::wire(&value);
+    let body = value.to_string();
     super::check_request_body(&body, input)?;
     // reasoning streams as a sequence of ReasoningDelta events; the glued-
     // heading repair needs the accumulated trace so far, which the stateless

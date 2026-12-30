@@ -20,6 +20,7 @@ Everything beyond the quick start: tools, approvals, the session store, models a
 - [Prompt templates](#prompt-templates)
 - [Providers and models](#providers-and-models)
 - [Tuning the agent](#tuning-the-agent)
+- [Task performance](#task-performance)
 - [The --json interface](#the---json-interface)
 - [The --rpc control mode](#the---rpc-control-mode)
 - [Session names](#session-names)
@@ -645,3 +646,28 @@ cp extensions/subagent/main.py ~/.yak/extensions/subagent/main.py
 Agent definitions are markdown with frontmatter (`~/.yak/extensions/subagent/agents/scout.md`, or the project's `.yak/agents/scout.md` where the nearest wins), with `tools`, `model` and `thinking` optional; four ship in [`extensions/subagent/agents/`](../extensions/subagent/agents/). The tool takes `task` (+ `agent`), a parallel `tasks` batch, or a `chain` where each step gets the previous answer, or a single `task` with `fork: true`, which runs the child on a **forked branch of this conversation** (`--session <id> --fork`): the child inherits the discussion so far and appends only its own branch, the parent transcript untouched; the thread is found newest-first among recent threads whose tail records this working directory. The child's tool calls show up in your session as it works (each child owns one rewritten status row while it runs, so a parallel batch reads as N ticking lanes). The child is a plain `yak --json` process: its own tools, its own system prompt, its own budget (the extension asks the host for a longer deadline), stopped if you press ctrl+c. The extension's own `subagent` tool is kept out of its children's tool whitelists, and `YAK_SUBAGENT_DEPTH` guards against recursive launches. Copy the file or don't: the core's `subagents` coordinator runs without it, and installing this extension does not shadow that coordinator.
 
 A one-shot subagent whose definition names a mutating tool (`write`, `edit`, `bash`) runs in a **git worktree** from a pinned `HEAD` commit. If the worktree cannot be created, the writer does not start. Its changes are committed to a `yak/subagent-*` branch and merged back when it finishes. Parallel writers merge one at a time; a conflicting merge is aborted and the branch is kept for you to resolve. `YAK_SUBAGENT_WORKTREES=0` explicitly runs writers in place instead.
+
+## Task performance
+
+`/perf` shows the most recent task. Use `/perf current` during a task to
+inspect it without sending another prompt. Other views are `/perf session`,
+`/perf tools` (or `/perf tools all`), `/perf models`, `/perf timeline [page]`
+and `/perf export`. Export writes a new JSON file in the working directory.
+
+The stacked bar partitions wall time. Concurrent tool and child lanes may
+accumulate more total work time than the elapsed task. Retry is measured at the
+HTTP backoff and stream recovery boundaries. The first response measures
+the first visible stream data, including reasoning or tool arguments, and
+is distinct from the first answer text. Unreported token usage and
+unobservable wire effort are shown as unavailable. A request may still
+be in progress when a live report is printed. Requests still in flight when
+a task ends count toward its total and are marked unfinished. The model view
+shows the model selection reason and the thinking-effort reason separately.
+
+The recorder stores usage counters, bounded event summaries and tool names.
+Repeat detection compares a bounded set of in-memory fingerprints. It
+does not persist command arguments or request text. Set `YAK_PERF=0` to
+disable collection or `YAK_PERF_BRIEF=0` to hide the completion summary.
+`YAK_PERF_ASCII=1` uses ASCII bar and divider characters. `NO_COLOR` or
+`TERM=dumb` disables color, and `TERM=dumb` also selects the ASCII layout.
+Set `YAK_PERF_COLOR=16` or `YAK_PERF_COLOR=256` to choose a report palette.

@@ -10,6 +10,7 @@ pub(super) struct RoutedTask<'a> {
     pub(super) model: ResolvedModel,
     pub(super) thinking: Option<String>,
     pub(super) base_model: Option<String>,
+    pub(super) model_reason: &'static str,
     pub(super) reset_cache_anchor: bool,
 }
 
@@ -135,6 +136,7 @@ impl Session {
             model,
             thinking,
             base_model: (qualified_base != id).then_some(qualified_base),
+            model_reason: note,
             reset_cache_anchor,
         })
     }

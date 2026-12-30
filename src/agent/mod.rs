@@ -9,6 +9,7 @@ pub mod context;
 pub mod ext;
 pub mod multi;
 pub mod names;
+pub(crate) mod perf;
 pub mod permission;
 pub mod repl;
 pub(crate) mod routing;
@@ -345,6 +346,8 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
     let mut reasoning_mode = opts.reasoning.clone();
     let mut auto_effort = None;
     let mut auto_levels = None;
+    let mut auto_reason = "任务分类";
+    let mut recovery_request = false;
     let mut failed_tools = 0;
     let mut thinking_blocked = None;
     let mut tool_defs: Vec<ToolDef> = Vec::with_capacity(tools.len());
@@ -684,10 +687,16 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
             thinking_blocked = None;
             opts.hooks.set_context_thinking(reasoning_mode.as_deref());
         }
+        let mut route_reason = if reasoning_mode.is_some() {
+            "固定思考档位"
+        } else {
+            "模型默认"
+        };
         let reasoning = if reasoning_mode.as_deref() == Some(routing::AUTO) {
             if *thinking_blocked.get_or_insert_with(|| {
                 model.uses_deepseek_thinking() && routing::thinking_blocked(&history)
             }) {
+                route_reason = "兼容历史思考消息";
                 Some("none".to_string())
             } else {
                 let effort = auto_effort.get_or_insert_with(|| routing::classify(prompt));
@@ -696,7 +705,13 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                         || (pending_steering && routing::classify(pending_prompt) == "high"))
                 {
                     *effort = "high";
+                    auto_reason = if failed_tools >= 2 {
+                        "工具连续失败"
+                    } else {
+                        "收到复杂补充"
+                    };
                 }
+                route_reason = auto_reason;
                 routing::wire_effort(
                     auto_levels.get_or_insert_with(|| model.thinking_levels()),
                     *effort == "high",
@@ -722,7 +737,12 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
         if !crate::core::http::interrupted() {
             let _ = steer(SteerPoint::Dispatch);
         }
-        let mut round = stream_round(model, &input, opts.stream, on_update);
+        let mut round = {
+            let _route = perf::route(reasoning_mode.as_deref(), route_reason);
+            let _retry = std::mem::take(&mut recovery_request)
+                .then(|| perf::span(perf::Phase::Retry, "恢复模型流"));
+            stream_round(model, &input, opts.stream, on_update)
+        };
         if let Some(e) = round.error.take() {
             // Count the failed attempt once using only reported values.
             if round.usage.is_some() {
@@ -867,6 +887,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                     text: CONTINUATION_NOTE.to_string(),
                     attachments: Vec::new(),
                 });
+                recovery_request = true;
                 continue;
             }
             if thinking_cut {
@@ -885,6 +906,7 @@ pub fn run_agent(req: RunRequest<'_>, cb: RunCallbacks<'_>) -> Result<AgentOutco
                 chars: dropped,
                 error: e,
             });
+            recovery_request = true;
             continue;
         }
 
@@ -1133,6 +1155,9 @@ fn drain_background_usage(
 ) {
     // Book any observed usage, but do not keep a completed task waiting for
     // a speculative summary.
+    let _waiting = background
+        .is_running()
+        .then(|| perf::span(perf::Phase::Compact, "等待后台摘要"));
     if let Some(result) = background
         .wait_take(compact::BACKGROUND_DRAIN)
         .or_else(|| background.cancel_and_take())
@@ -1634,6 +1659,36 @@ struct CompactHooks<'a> {
 /// prevent.
 #[allow(clippy::too_many_arguments)] // compaction threads model/history/config/sinks
 fn compact_now(
+    model: &crate::providers::ResolvedModel,
+    history: &mut Vec<Msg>,
+    cfg: &compact::CompactConfig,
+    trigger: u64,
+    request_overhead: u64,
+    after: &mut AfterTurn,
+    on_update: &mut dyn FnMut(AgentUpdate),
+    ch: &mut CompactHooks<'_>,
+    background: &mut compact::BackgroundSummary,
+) -> Result<(), String> {
+    let mut span = perf::span(perf::Phase::Compact, "上下文压缩");
+    let result = compact_now_measured(
+        model,
+        history,
+        cfg,
+        trigger,
+        request_overhead,
+        after,
+        on_update,
+        ch,
+        background,
+    );
+    if let Some(span) = span.as_mut() {
+        span.error(result.is_err());
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compact_now_measured(
     model: &crate::providers::ResolvedModel,
     history: &mut Vec<Msg>,
     cfg: &compact::CompactConfig,
@@ -2158,6 +2213,7 @@ fn run_tool_calls(
         // the batch's wall-clock span: every call in it ran concurrently, so
         // this is both the batch total and each call's observed duration
         let started = std::time::Instant::now();
+        let observer = perf::observe();
         let outs: Vec<(tools::ToolOutput, Vec<String>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = prepared
                 .iter()
@@ -2165,7 +2221,9 @@ fn run_tool_calls(
                     Ok(cleared) => {
                         let tool = cleared.tool;
                         let cwd = opts.cwd.as_path();
+                        let observer = observer.as_ref().map(|task| task.child(false));
                         Some(scope.spawn(move || {
+                            let _scope = perf::attach(observer);
                             // Cancellation can arrive after the read-only
                             // batch was prepared: never start the tool call.
                             if crate::core::http::interrupted() {
@@ -2174,7 +2232,7 @@ fn run_tool_calls(
                             // read-only tools do not stream: buffer any lines and
                             // replay them in order below
                             let mut logs: Vec<String> = Vec::new();
-                            let out = tool.execute_call(call, cwd, &mut |l| {
+                            let out = measured_tool(tool, call, cwd, &mut |l| {
                                 if let tools::ToolProgress::Line(line) = l {
                                     logs.push(line)
                                 }
@@ -2262,7 +2320,7 @@ fn run_tool_calls(
                             }
                         };
                         let started = std::time::Instant::now();
-                        let out = cleared.tool.execute_call(&call, &opts.cwd, &mut log);
+                        let out = measured_tool(cleared.tool, &call, &opts.cwd, &mut log);
                         took = Some(started.elapsed());
                         out
                     }
@@ -2286,6 +2344,20 @@ fn run_tool_calls(
         }
     }
     interrupted
+}
+
+fn measured_tool(
+    tool: &dyn tools::Tool,
+    call: &ToolCall,
+    cwd: &std::path::Path,
+    progress: &mut dyn FnMut(tools::ToolProgress),
+) -> tools::ToolOutput {
+    let mut measurement = perf::tool(&call.name, &call.arguments);
+    let output = tool.execute_call(call, cwd, progress);
+    if let Some(span) = measurement.as_mut() {
+        span.error(output.error.is_some());
+    }
+    output
 }
 
 /// Terminal preview of a tool result: the first ten non-empty lines, each
@@ -2529,6 +2601,7 @@ fn gate_call<'a>(
             }
             hooks.fire("approval", &payload);
         }
+        let _approval = perf::span(perf::Phase::Approval, &ask_tool);
         let answer = on_approval(ApprovalRequest {
             call_id: &call.id,
             tier: tier_name(ask_tier),
@@ -2538,6 +2611,7 @@ fn gate_call<'a>(
             reason: &reason,
             pattern: pattern.as_deref(),
         });
+        drop(_approval);
         match answer {
             ApprovalResponse::Allow => {}
             ApprovalResponse::AllowSession => {

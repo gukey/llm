@@ -520,8 +520,10 @@ impl BackgroundSummary {
         let model = model.clone();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_cancel = cancel.clone();
+        let observer = super::perf::observe().map(|task| task.child(true));
         let (tx, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            let _scope = super::perf::attach(observer);
             let _scope =
                 crate::core::http::cancel_scope_on(worker_cancel, crate::core::http::owned_agent());
             let result = summarize_prepared(&model, input, None);

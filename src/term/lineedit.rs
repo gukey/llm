@@ -2217,6 +2217,8 @@ struct LiveInputState {
     next_tasks: std::collections::VecDeque<String>,
     accepting: bool,
     receipt: String,
+    performance: Option<crate::agent::perf::Observer>,
+    performance_requested: bool,
     task_status: TaskPhase,
     /// concise bottom-row metrics (context / cache / tokens), published by
     /// the session at task boundaries
@@ -2235,6 +2237,30 @@ struct LiveInputState {
 }
 
 impl LiveInput {
+    pub(crate) fn set_performance(&self, observer: Option<crate::agent::perf::Observer>) {
+        crate::core::sync::lock(&self.state).performance = observer;
+    }
+
+    fn render_performance_query(&self) {
+        let observer = {
+            let mut state = crate::core::sync::lock(&self.state);
+            if !std::mem::take(&mut state.performance_requested) {
+                return;
+            }
+            state.performance.clone()
+        };
+        let report = observer
+            .as_ref()
+            .map(crate::agent::perf::Observer::snapshot);
+        let text = crate::agent::perf::report(
+            &crate::agent::perf::History::default(),
+            report.as_ref(),
+            "current",
+            super::columns(),
+        );
+        crate::term::live::write_stderr(&format!("\n{text}\n"));
+    }
+
     pub fn set_commands(&self, commands: &[String], skills: &[String]) {
         let mut state = crate::core::sync::lock(&self.state);
         state.commands = commands.to_vec();
@@ -2527,7 +2553,10 @@ impl LiveInputState {
                 append_history(&expanded);
             }
             let text = expanded.trim();
-            if self.thinking_command(text) {
+            if text.split_whitespace().eq(["/perf", "current"]) {
+                self.performance_requested = true;
+                self.receipt.clear();
+            } else if self.thinking_command(text) {
                 // Local controls never enter either task queue.
             } else if let Some(next) = text.strip_prefix("/next ") {
                 self.receipt = format!("Next task: {next}");
@@ -2652,6 +2681,14 @@ impl LiveInputState {
         if self.draft == "/th" {
             self.draft = "/thinking".into();
             self.cursor = self.draft.len();
+            return;
+        }
+        if let Some(choices) = crate::agent::perf::completions(&self.draft) {
+            let prefix = common_prefix(&choices);
+            if prefix.len() > self.draft.len() {
+                self.draft = prefix;
+                self.cursor = self.draft.len();
+            }
             return;
         }
         if !self.draft.starts_with('/') || self.draft.contains(char::is_whitespace) {
@@ -3023,6 +3060,7 @@ impl KeyWatcher {
                         }
                         RawByte::Timeout => {}
                     }
+                    input.render_performance_query();
                     footer.draw();
                     continue;
                 }

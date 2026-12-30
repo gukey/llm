@@ -127,6 +127,7 @@ jobs:
           python .github/ci_windows_conhost_stability.py target/release/yak.exe
           python .github/ci_windows_thinking_resume.py target/release/yak.exe
           python .github/ci_windows_compact_console.py target/release/yak.exe
+          python .github/ci_windows_perf.py target/release/yak.exe
           python .github/ci_windows_input_paste.py target/release/yak.exe
           python .github/ci_windows_shortcuts_attachments.py target/release/yak.exe
           python .github/ci_windows_long_session.py target/release/yak.exe

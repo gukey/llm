@@ -4777,3 +4777,383 @@ fn overflow_without_a_beneficial_fold_reports_reason_and_does_not_retry_forever(
         "the overflow fold reports why it could not help"
     );
 }
+
+// ---- performance recorder integration coverage -------------------------
+
+fn perf_status(result: &Result<AgentOutcome, AgentFailure>) -> crate::agent::perf::Status {
+    use crate::agent::perf::Status;
+    match result {
+        Ok(outcome) if outcome.interrupted => Status::Interrupted,
+        Ok(_) => Status::Completed,
+        Err(_) => Status::Failed,
+    }
+}
+
+fn perf_callbacks<'a>(
+    on_approval: &'a mut dyn FnMut(ApprovalRequest<'_>) -> ApprovalResponse,
+) -> RunCallbacks<'a> {
+    RunCallbacks {
+        on_update: Box::leak(Box::new(|_| {})),
+        on_round_start: Box::leak(Box::new(|| {})),
+        on_round_end: Box::leak(Box::new(|_, _| {})),
+        on_approval,
+        steer: Box::leak(Box::new(|_| SteerResult::Empty)),
+        take_effort: None,
+    }
+}
+
+fn perf_json(report: &crate::agent::perf::Report) -> serde_json::Value {
+    serde_json::to_value(report).unwrap()
+}
+
+fn perf_phase_index(phase: crate::agent::perf::Phase) -> usize {
+    phase.index()
+}
+
+/// The HTTP retry loop runs inside one logical model span: the failed attempt
+/// and its backoff are charged to Retry, not counted as a second model call.
+#[test]
+fn perf_counts_http_retry_backoff_inside_one_model_request() {
+    use std::io::Write as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let mut hits = 0;
+        for conn in listener.incoming().flatten() {
+            let mut c = conn;
+            read_request(&mut c);
+            hits += 1;
+            if hits == 1 {
+                let _ = c.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"error\":\"x\"}",
+                );
+            } else {
+                let out = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let _ = c.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                        out.len()
+                    )
+                    .as_bytes(),
+                );
+                break;
+            }
+        }
+        hits
+    });
+    let model = mock_model(port);
+    let observer = crate::agent::perf::Observer::new(Some("retry"));
+    let _scope = crate::agent::perf::attach(Some(observer.clone()));
+    let opts = test_opts();
+    let mut approve = |_: ApprovalRequest<'_>| ApprovalResponse::Allow;
+    let result = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &[],
+            prompt: "go",
+            attachments: vec![],
+            seed: vec![],
+            opts: &opts,
+        },
+        perf_callbacks(&mut approve),
+    );
+    let report = perf_json(&observer.finish(perf_status(&result), None));
+    assert_eq!(server.join().unwrap(), 2);
+    assert_eq!(result.expect("retry succeeds").final_text, "recovered");
+    assert_eq!(report["requests"]["calls"], 1, "one logical model request");
+    assert_eq!(report["retries"], 1);
+    assert!(report["wall"][perf_phase_index(crate::agent::perf::Phase::Retry)].as_u64() > Some(0));
+    assert_eq!(report["requests"]["errors"], 0);
+}
+
+/// Waits at the approval prompt are their own wall category and timeline
+/// entry, even when the user allows the call and the task completes.
+#[test]
+fn perf_measures_user_approval_wait_for_a_write_tool() {
+    use std::io::Write as _;
+    struct WriteProbe;
+    impl tools::Tool for WriteProbe {
+        fn name(&self) -> &str {
+            "writeprobe"
+        }
+        fn tier(&self) -> super::approval::Tier {
+            super::approval::Tier::Write
+        }
+        fn description(&self) -> &str {
+            "write probe"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({"type": "object", "properties": {}})
+        }
+        fn preview(&self, _args: &serde_json::Value) -> String {
+            "writeprobe".into()
+        }
+        fn execute(
+            &self,
+            _args: &serde_json::Value,
+            _cwd: &std::path::Path,
+            _log: &mut dyn FnMut(tools::ToolProgress),
+        ) -> tools::ToolOutput {
+            tools::ToolOutput::ok("written")
+        }
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        for (n, conn) in listener.incoming().flatten().enumerate() {
+            let mut c = conn;
+            read_request(&mut c);
+            let sse = if n == 0 {
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w1\",\"function\":{\"name\":\"writeprobe\",\"arguments\":\"{}\"}}]}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n".to_string()
+            } else {
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"finished\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string()
+            };
+            let _ = c.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                )
+                .as_bytes(),
+            );
+            if n >= 1 {
+                break;
+            }
+        }
+    });
+    let model = mock_model(port);
+    let tools: Vec<Box<dyn tools::Tool>> = vec![Box::new(WriteProbe)];
+    let mut opts = test_opts();
+    opts.permission = crate::agent::permission::PermissionMode::Confirm;
+    let observer = crate::agent::perf::Observer::new(Some("approval"));
+    let _scope = crate::agent::perf::attach(Some(observer.clone()));
+    let mut approve = |_: ApprovalRequest<'_>| {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        ApprovalResponse::Allow
+    };
+    let result = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &tools,
+            prompt: "write it",
+            attachments: vec![],
+            seed: vec![],
+            opts: &opts,
+        },
+        perf_callbacks(&mut approve),
+    );
+    let report = perf_json(&observer.finish(perf_status(&result), None));
+    server.join().unwrap();
+    assert_eq!(
+        result.expect("approved task completes").final_text,
+        "finished"
+    );
+    assert_eq!(report["tool_stats"]["calls"], 1);
+    assert_eq!(report["tool_stats"]["errors"], 0);
+    let approval_us = report["wall"][perf_phase_index(crate::agent::perf::Phase::Approval)]
+        .as_u64()
+        .unwrap();
+    assert!(
+        approval_us >= 50_000,
+        "approval wait was not measured: {}",
+        report["wall"]
+    );
+    assert!(
+        report["timeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| { entry["phase"] == "Approval" && entry["name"] == "writeprobe" })
+    );
+}
+
+/// Cancellation through the per-run cancellation scope ends the model wait
+/// without touching the process-wide interrupt flag used by parallel tests.
+#[test]
+fn perf_records_interrupted_run_when_cancel_closes_the_request() {
+    use std::io::Write as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let Ok((mut c, _)) = listener.accept() else {
+            return;
+        };
+        read_request(&mut c);
+        let _ = arrived_tx.send(());
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    });
+    let token = Arc::new(AtomicBool::new(false));
+    let cancel = token.clone();
+    let worker = std::thread::spawn(move || {
+        let model = mock_model(port);
+        let observer = crate::agent::perf::Observer::new(Some("cancel"));
+        let _cancel_scope = crate::core::http::cancel_scope(token);
+        let _perf = crate::agent::perf::attach(Some(observer.clone()));
+        let opts = test_opts();
+        let mut approve = |_: ApprovalRequest<'_>| ApprovalResponse::Allow;
+        let result = run_agent(
+            RunRequest {
+                model: &model,
+                tools: &[],
+                prompt: "slow",
+                attachments: vec![],
+                seed: vec![],
+                opts: &opts,
+            },
+            perf_callbacks(&mut approve),
+        );
+        let status = perf_status(&result);
+        let stopped = match &result {
+            Ok(outcome) => outcome.interrupted,
+            Err(_) => true,
+        };
+        let report = observer.finish(status, None);
+        (stopped, status, report)
+    });
+    arrived_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("request reached the mock server");
+    cancel.store(true, Ordering::Relaxed);
+    let (stopped, status, report) = worker.join().unwrap();
+    let report = perf_json(&report);
+    server.join().unwrap();
+    assert!(stopped, "the cancelled request must stop the run");
+    assert_eq!(status, crate::agent::perf::Status::Interrupted);
+    assert_eq!(report["active_requests"], 0);
+    assert_eq!(report["requests"]["calls"], 1);
+    assert_eq!(report["requests"]["errors"], 1);
+    assert!(report["wall_us"].as_u64() > Some(0));
+}
+
+/// A provider that reports no usage leaves token fields unavailable instead
+/// of inventing zeros that look like measured usage.
+#[test]
+fn perf_keeps_unreported_provider_usage_as_unavailable() {
+    use std::io::Write as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let Ok((mut c, _)) = listener.accept() else {
+            return;
+        };
+        read_request(&mut c);
+        let out = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"no usage\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let _ = c.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                out.len()
+            )
+            .as_bytes(),
+        );
+    });
+    let model = mock_model(port);
+    let observer = crate::agent::perf::Observer::new(Some("usage"));
+    let _scope = crate::agent::perf::attach(Some(observer.clone()));
+    let opts = test_opts();
+    let mut approve = |_: ApprovalRequest<'_>| ApprovalResponse::Allow;
+    let result = run_agent(
+        RunRequest {
+            model: &model,
+            tools: &[],
+            prompt: "go",
+            attachments: vec![],
+            seed: vec![],
+            opts: &opts,
+        },
+        perf_callbacks(&mut approve),
+    );
+    let report = observer.finish(perf_status(&result), None);
+    server.join().unwrap();
+    assert_eq!(result.expect("task completes").final_text, "no usage");
+    let json = perf_json(&report);
+    assert_eq!(json["requests"]["calls"], 1);
+    assert_eq!(json["requests"]["usage_samples"], 0);
+    assert_eq!(json["requests"]["input"], 0);
+    assert_eq!(json["requests"]["output"], 0);
+    let mut history = crate::agent::perf::History::default();
+    history.add(report);
+    let overview = crate::agent::perf::report(&history, None, "", 100);
+    assert!(overview.contains("N/A"), "{overview}");
+    let models = crate::agent::perf::report(&history, None, "models", 100);
+    assert!(models.contains("N/A"), "{models}");
+}
+
+/// A background summary runs on its own lane: work the task keeps doing
+/// while the summarizer streams counts as overlap, and the summarizer's
+/// wait is attributed to the Background category.
+#[test]
+fn perf_records_background_summary_overlap_with_foreground_work() {
+    use std::io::Write as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let Ok((mut c, _)) = listener.accept() else {
+            return;
+        };
+        read_request(&mut c);
+        let _ = arrived_tx.send(());
+        std::thread::sleep(std::time::Duration::from_millis(180));
+        let out = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"summary\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let _ = c.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                out.len()
+            )
+            .as_bytes(),
+        );
+    });
+    let model = mock_model(port);
+    let observer = crate::agent::perf::Observer::new(None);
+    let _scope = crate::agent::perf::attach(Some(observer.clone()));
+    let history = vec![Msg::user("first part to summarize"), Msg::user("kept tail")];
+    let mut background = compact::BackgroundSummary::new();
+    assert!(background.start_worker(&model, &history, 1));
+    arrived_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("summarizer request reached the server");
+    let foreground = crate::agent::perf::span(crate::agent::perf::Phase::Tool, "read");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    drop(foreground);
+    let waiting = crate::agent::perf::span(crate::agent::perf::Phase::Compact, "等待后台摘要");
+    let result = background
+        .wait_take(std::time::Duration::from_secs(5))
+        .expect("background summary finishes");
+    drop(waiting);
+    assert!(
+        result.is_ok(),
+        "summary failed: {:?}",
+        result.err().map(|e| e.message)
+    );
+    server.join().unwrap();
+    let report = perf_json(&observer.finish(crate::agent::perf::Status::Completed, None));
+    let background_us = report["cumulative_us"]
+        [perf_phase_index(crate::agent::perf::Phase::Background)]
+    .as_u64()
+    .unwrap();
+    assert!(
+        background_us > 0,
+        "background cumulative work missing: {}",
+        report["cumulative_us"]
+    );
+    assert!(
+        report["wall"][perf_phase_index(crate::agent::perf::Phase::Compact)].as_u64() > Some(0),
+        "waiting for the background summary must be attributed to compaction: {}",
+        report["wall"]
+    );
+    assert!(
+        report["overlap_us"].as_u64() > Some(0),
+        "background and foreground did not overlap"
+    );
+    assert!(
+        report["timeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["lane"].as_u64() > Some(0))
+    );
+    assert_eq!(report["requests"]["calls"], 1);
+}

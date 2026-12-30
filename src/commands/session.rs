@@ -418,6 +418,7 @@ pub(super) fn open(args: &ParsedArgs, mode: Mode) -> Result<OpenedSession, Strin
         thread_lock: None,
         branch_parent: None,
         seed,
+        performance: Default::default(),
         router: crate::agent::routing::State {
             config: router_config,
             model_paused: args.opt(&["model"]).is_some()

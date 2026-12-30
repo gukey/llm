@@ -1238,6 +1238,7 @@ impl ResolvedModel {
         stream: bool,
         on_event: &mut dyn FnMut(Event),
     ) -> Result<(), String> {
+        let configured = input.reasoning;
         let routed;
         let input = if input.reasoning == Some(crate::agent::routing::AUTO) {
             // A helper request outside run_agent can inherit the session mode.
@@ -1259,6 +1260,27 @@ impl ResolvedModel {
         } else {
             input
         };
+        let Some(mut measurement) =
+            crate::agent::perf::model(&self.provider_name, &self.model_id, configured)
+        else {
+            return self.stream_prepared(input, stream, on_event);
+        };
+        let _wire = crate::agent::perf::Wire::start(&measurement);
+        let result = self.stream_prepared(input, stream, &mut |event| {
+            measurement.event(&event, stream);
+            on_event(event);
+        });
+        measurement.error(result.is_err());
+        measurement.apply_wire();
+        result
+    }
+
+    fn stream_prepared(
+        &self,
+        input: &PromptInput,
+        stream: bool,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<(), String> {
         if let Some(backend) = &self.backend {
             let extra = provider_headers(self);
             return match backend.wire() {
@@ -1285,6 +1307,10 @@ impl ResolvedModel {
                         // event is safe to replay once; a second refusal
                         // (or any error after output started) surfaces as-is.
                         Err(error) if !delivered && error.starts_with("HTTP 401:") => {
+                            let _retry = crate::agent::perf::span(
+                                crate::agent::perf::Phase::Retry,
+                                "凭据刷新重试",
+                            );
                             let prepared = backend.prepare(self, input, stream, &extra, true)?;
                             responses::run_prepared(self, input, stream, prepared, on_event)
                         }

@@ -273,6 +273,7 @@ fn tight_session(seed: Vec<Msg>) -> Session {
         context_marker: None,
         branch_parent: None,
         thinking: None,
+        performance: Default::default(),
         router: Default::default(),
         extensions: crate::agent::ext::Extensions::empty(),
         usage: crate::core::http::Usage::default(),
@@ -1409,6 +1410,7 @@ fn a_multi_round_task_persists_one_line_per_round_and_resumes_whole() {
         seed: Vec::new(),
         branch_parent: None,
         thinking: None,
+        performance: Default::default(),
         router: Default::default(),
         extensions: crate::agent::ext::Extensions::empty(),
         usage: crate::core::http::Usage::default(),
@@ -1542,6 +1544,7 @@ done
         seed: Vec::new(),
         branch_parent: None,
         thinking: None,
+        performance: Default::default(),
         router: Default::default(),
         extensions,
         usage: crate::core::http::Usage::default(),
@@ -2006,6 +2009,7 @@ fn a_failed_round_persists_its_tool_rounds() {
         seed: Vec::new(),
         branch_parent: None,
         thinking: None,
+        performance: Default::default(),
         router: Default::default(),
         extensions: crate::agent::ext::Extensions::empty(),
         usage: crate::core::http::Usage::default(),
@@ -2091,6 +2095,7 @@ fn a_persist_failure_is_kept_visible() {
         seed: Vec::new(),
         branch_parent: None,
         thinking: None,
+        performance: Default::default(),
         router: Default::default(),
         extensions: crate::agent::ext::Extensions::empty(),
         usage: crate::core::http::Usage::default(),
@@ -3001,4 +3006,56 @@ fn compaction_notices_use_the_concise_chinese_success_failure_and_cancel_shapes(
         crate::agent::session::compaction_cancelled_notice(),
         "上下文压缩已取消，原始上下文已保留"
     );
+}
+
+#[test]
+fn performance_command_exports_latest_report_and_reloads_by_owner() {
+    let dir = crate::core::testutil::scratch_path("perf-export");
+    let store = threads::Store::open_path(&dir.join("threads")).unwrap();
+    let cwd = dir.join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let owner = "cid-123/bad?name";
+    let mut session = tight_session(Vec::new());
+    session.store = Some(store);
+    session.conversation_id = Some(owner.into());
+    session.cwd = cwd.clone();
+    assert!(
+        session
+            .performance_command("export")
+            .starts_with("暂无任务性能记录")
+    );
+
+    let observer = crate::agent::perf::Observer::new(Some("task-1"));
+    let _scope = crate::agent::perf::attach(Some(observer.clone()));
+    let span = crate::agent::perf::model("mock", "m", Some("auto")).unwrap();
+    drop(span);
+    let report = observer.finish(crate::agent::perf::Status::Completed, Some(owner));
+    session.performance.owner = Some(owner.into());
+    session.performance.add(report);
+    let sidecar = session.performance_path().unwrap();
+    assert!(
+        sidecar.ends_with("performance/cid-123badname.json"),
+        "{sidecar:?}"
+    );
+    session.performance.save(&sidecar).unwrap();
+
+    let exported = session.performance_command("export");
+    assert!(exported.starts_with("已导出 "), "{exported}");
+    let exported_path = std::path::PathBuf::from(exported.trim_start_matches("已导出 "));
+    assert!(exported_path.exists(), "{exported_path:?}");
+    let exported_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&exported_path).unwrap()).unwrap();
+    assert_eq!(exported_json["task_id"], "task-1");
+    assert_eq!(exported_json["status"], "Completed");
+
+    let mut fresh = tight_session(Vec::new());
+    fresh.store = Some(threads::Store::open_path(&dir.join("threads")).unwrap());
+    fresh.conversation_id = Some(owner.into());
+    assert!(fresh.performance.latest().is_none());
+    fresh.load_performance();
+    let loaded = serde_json::to_value(fresh.performance.latest().unwrap()).unwrap();
+    assert_eq!(loaded["task_id"], "task-1");
+    fresh.conversation_id = Some("another-owner".into());
+    fresh.load_performance();
+    assert!(fresh.performance.latest().is_none());
 }

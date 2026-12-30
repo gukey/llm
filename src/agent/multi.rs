@@ -1303,9 +1303,13 @@ fn run_batch(
             let scope_id = claim_id(&id);
             let scope_for_child = scope_id.clone();
             let cwd_owned = cwd.to_path_buf();
+            let observer = crate::agent::perf::observe().map(|task| task.child(false));
             let handle = std::thread::Builder::new()
                 .name(format!("yak-agent-{id}"))
                 .spawn(move || {
+                    let _scope = crate::agent::perf::attach(observer);
+                    let mut span =
+                        crate::agent::perf::span(crate::agent::perf::Phase::Other, "子 Agent");
                     let outcome = run_one(
                         &ctx_clone,
                         &task_clone,
@@ -1316,6 +1320,9 @@ fn run_batch(
                         &child_cancel,
                         &agent_for_child,
                     );
+                    if let Some(span) = span.as_mut() {
+                        span.error(outcome.status != TaskStatus::Done);
+                    }
                     // Mark completion before sending: a timeout/cancel that
                     // observes this must leave the queued result for the
                     // scheduler's drain to settle normally.
@@ -2539,6 +2546,39 @@ mod tests {
             "requests did not overlap"
         );
         server.shutdown();
+    }
+
+    #[test]
+    fn perf_records_parallel_subagent_lanes_and_overlap() {
+        let server = MockServer::start();
+        let observer = crate::agent::perf::Observer::new(None);
+        let _scope = crate::agent::perf::attach(Some(observer.clone()));
+        let out = run(
+            test_ctx(server.port),
+            json!({"tasks": [
+                {"id": "a", "name": "A", "task": "TAG:alpha SLOW:180"},
+                {"id": "b", "name": "B", "task": "TAG:beta SLOW:180"}
+            ]}),
+        );
+        let report =
+            serde_json::to_value(observer.finish(crate::agent::perf::Status::Completed, None))
+                .unwrap();
+        server.shutdown();
+        assert!(!out.is_error(), "{}", out.content);
+        assert_eq!(report["requests"]["calls"], 2);
+        assert_eq!(report["requests"]["errors"], 0);
+        assert!(
+            report["overlap_us"].as_u64() > Some(0),
+            "parallel child model waits were not reported as overlap: {}",
+            report["wall"]
+        );
+        assert!(
+            report["timeline"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["lane"].as_u64() > Some(0) && entry["name"] == "子 Agent")
+        );
     }
 
     #[test]

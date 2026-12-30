@@ -1507,6 +1507,7 @@ pub(crate) struct ModelCellState {
     model: Option<crate::providers::ResolvedModel>,
     usage: crate::core::http::Usage,
     active_requests: usize,
+    performance: Option<super::perf::Observer>,
 }
 
 /// The shared model cell behind `model_request`: the session writes the
@@ -1520,6 +1521,7 @@ pub(crate) fn empty_model_cell() -> ModelCell {
         model: None,
         usage: crate::core::http::Usage::default(),
         active_requests: 0,
+        performance: None,
     }))
 }
 
@@ -1628,8 +1630,13 @@ fn handle_model_request_with_timeout(
     let worker_cancel = Arc::clone(&cancel);
     // one agent per round: cancelling it closes this round's sockets alone
     let http_agent = crate::core::http::owned_agent();
+    let observer = crate::core::sync::lock(model)
+        .performance
+        .as_ref()
+        .map(|task| task.child(false));
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        let _performance = super::perf::attach(observer);
         let _slot = ModelRequestSlot(Arc::clone(&cell));
         let _guard = ModelCancelGuard {
             token: Arc::clone(&worker_cancel),
@@ -2012,6 +2019,10 @@ impl Extensions {
     /// a model has nothing to run them on.
     pub fn set_model(&self, model: Option<crate::providers::ResolvedModel>) {
         crate::core::sync::lock(&self.model).model = model;
+    }
+
+    pub(crate) fn set_performance(&self, observer: Option<super::perf::Observer>) {
+        crate::core::sync::lock(&self.model).performance = observer;
     }
 
     /// Drain usage reported by extension-initiated `model_request` rounds

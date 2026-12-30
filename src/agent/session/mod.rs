@@ -151,6 +151,7 @@ pub struct Session {
     /// reasoning effort level; None sends no parameter
     pub thinking: Option<String>,
     pub(crate) router: crate::agent::routing::State,
+    pub(crate) performance: crate::agent::perf::History,
     /// the extension host: user executables registering tools (and, later,
     /// commands and event hooks); re-mounted by [`Session::rebuild_tools`]
     pub extensions: crate::agent::ext::Extensions,
@@ -299,6 +300,7 @@ impl Session {
             .is_some_and(|level| level != "auto");
         self.router.last = None;
         self.router.history_model = None;
+        self.performance = Default::default();
         self.usage_stats = crate::agent::usage::SessionUsage::default();
         // A cleared conversation starts with no sub-agent history; reset the
         // thread-less board and repoint the coordinator.
@@ -1197,7 +1199,11 @@ impl Session {
                 // interrupt already shows its own "interrupted" line and
                 // should not dump a long-running elapsed/footer after it.
                 if !outcome.interrupted {
-                    view.borrow_mut().footer(task_start.elapsed().as_secs_f64());
+                    let summary = crate::agent::perf::brief_enabled()
+                        .then(|| self.performance.latest().map(crate::agent::perf::brief))
+                        .flatten();
+                    view.borrow_mut()
+                        .footer(task_start.elapsed().as_secs_f64(), summary.as_deref());
                 }
                 let reasoning = view.into_inner().into_renderer().reasoning;
                 Ok((outcome, reasoning))
@@ -1628,6 +1634,54 @@ impl Session {
         event_meta: Option<&std::cell::RefCell<EventMeta>>,
         live_input: Option<&crate::term::lineedit::LiveInput>,
     ) -> Result<crate::agent::AgentOutcome, TaskFailure> {
+        use crate::agent::perf::{self, Observer, Status};
+        if !perf::enabled() {
+            return self.run_task_core_inner(task, callbacks, on_session, event_meta, live_input);
+        }
+        self.load_performance();
+        let task_id = event_meta.and_then(|meta| meta.borrow().task_id.clone());
+        let observer = Observer::new(task_id.as_deref());
+        if let Some(input) = live_input {
+            input.set_performance(Some(observer.clone()));
+        }
+        let scope = perf::attach_model(
+            Some(observer.clone()),
+            task.as_ref().ok().map(|task| task.model_reason),
+        );
+        self.extensions.set_performance(Some(observer.clone()));
+        let result = self.run_task_core_inner(task, callbacks, on_session, event_meta, live_input);
+        self.extensions.set_performance(None);
+        drop(scope);
+        let status = match &result {
+            Ok(outcome) if outcome.interrupted => Status::Interrupted,
+            Ok(_) => Status::Completed,
+            Err(_) => Status::Failed,
+        };
+        let owner = self.conversation_id.as_deref();
+        let report = observer.finish(status, owner);
+        self.performance.owner = owner.map(str::to_owned);
+        self.performance.add(report);
+        if let Some(path) = self.performance_path()
+            && let Err(error) = self.performance.save(&path)
+        {
+            crate::term::live::write_stderr(&format!(
+                "Warning: could not save task performance: {error}\n"
+            ));
+        }
+        if let Some(input) = live_input {
+            input.set_performance(None);
+        }
+        result
+    }
+
+    fn run_task_core_inner(
+        &mut self,
+        task: Result<RoutedTask<'_>, String>,
+        callbacks: RunCallbacks<'_>,
+        on_session: &mut dyn FnMut(Option<&str>),
+        event_meta: Option<&std::cell::RefCell<EventMeta>>,
+        live_input: Option<&crate::term::lineedit::LiveInput>,
+    ) -> Result<crate::agent::AgentOutcome, TaskFailure> {
         let task = task.map_err(|message| TaskFailure {
             message,
             text: String::new(),
@@ -1977,6 +2031,7 @@ impl Session {
 
 /// Presentation needs the received text on error; history stays in the session.
 mod images;
+mod performance;
 mod persistence;
 #[cfg(test)]
 mod tests;

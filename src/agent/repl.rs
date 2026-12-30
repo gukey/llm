@@ -585,6 +585,7 @@ const SLASH_COMMANDS: &[&str] = &[
     "/compact",
     "/context",
     "/usage",
+    "/perf",
     "/permission",
     "/agents",
 ];
@@ -692,6 +693,7 @@ fn help_lines(commands: &[String], skills: &[crate::agent::ext::SkillMeta]) -> V
         "/model         switch model and thinking effort, saved as the global default",
         "/thinking      choose the current model's thinking effort (or pass a level)",
         "/r /router     查看或配置控制范围、模型池和自动接管",
+        "/perf [current|session|tools [all]|models|timeline [页]|export]  查看任务性能",
         "/th + Tab      open the thinking picker with Enter; arrows and Enter select, Esc cancels",
         "during a task: Enter submits a supplement; /next <task> queues a separate task",
         "Esc / Ctrl+C  interrupt the running task",
@@ -1025,6 +1027,9 @@ fn history_entries(
 }
 
 fn completions(buf: &str, skill_names: &[String], cwd: &str) -> Vec<String> {
+    if let Some(choices) = super::perf::completions(buf) {
+        return choices;
+    }
     if let Some(rest) = buf.strip_prefix('!') {
         return shell_completions(rest, cwd);
     }
@@ -1353,6 +1358,7 @@ fn repl_command(
         "/usage" => {
             println!("{}", usage_report(session));
         }
+        "/perf" => println!("{}", session.performance_command(arg)),
         "/permission" => {
             if arg.is_empty() {
                 println!("{}", permission_report(session));

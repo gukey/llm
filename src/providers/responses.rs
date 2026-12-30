@@ -654,7 +654,9 @@ pub fn run_prepared(
     {
         headers.push(("Content-Type".into(), "application/json".into()));
     }
-    let body = build_body_with_force(m, input, stream, Some(force_stream))?.to_string();
+    let value = build_body_with_force(m, input, stream, Some(force_stream))?;
+    crate::agent::perf::wire(&value);
+    let body = value.to_string();
     super::check_request_body(&body, input)?;
     let req = HttpRequest {
         url: prepared.url,

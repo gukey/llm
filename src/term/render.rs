@@ -470,7 +470,7 @@ impl TaskView {
     /// same number. When the provider reported cache traffic, the read and
     /// write shares of that input ride along (`cache_label`), which is what
     /// prefix-cache health and the bill are made of.
-    pub fn footer(&mut self, secs: f64) {
+    pub fn footer(&mut self, secs: f64, performance: Option<&str>) {
         self.stop_ticker();
         self.stop_flusher();
         if self.streamed_any {
@@ -479,19 +479,27 @@ impl TaskView {
         let p = crate::theme::err();
         let pad = " ".repeat(self.indent);
         let total = self.total;
+        if let Some(summary) = performance {
+            eprintln!("{pad}{summary}");
+        }
         if total.input > 0 || total.output > 0 {
             let cache = match cache_label(total) {
                 Some(label) => format!(" · {label}"),
                 None => String::new(),
             };
+            let elapsed = if performance.is_none() {
+                format!("{secs:.1}s · ")
+            } else {
+                String::new()
+            };
             eprintln!(
-                "{}{pad}{secs:.1}s · this task: input {} · output {}{cache}{}",
+                "{}{pad}{elapsed}this task: input {} · output {}{cache}{}",
                 p.gray,
                 humanize_tokens(total.input),
                 humanize_tokens(total.output),
                 p.reset
             );
-        } else {
+        } else if performance.is_none() {
             eprintln!("{}{pad}{secs:.1}s{}", p.gray, p.reset);
         }
     }
